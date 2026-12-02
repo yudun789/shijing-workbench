@@ -1,0 +1,68 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>拾璟 · 制作工作台</title><link rel="stylesheet" href="/production.css?rev=2.8-files"><link rel="stylesheet" href="/production_workbench.css?rev=4.22-refine-columns"><link rel="stylesheet" href="/production_workflow.css?rev=5.0-safe-drag"><link rel="stylesheet" href="/production_agent_workflow.css?rev=2.5"><link rel="stylesheet" href="/production_layers.css?rev=5-storyboard"><link rel="stylesheet" href="/production_navigation.css?rev=4-agent"><link rel="stylesheet" href="/production_knowledge.css?rev=1"><body class="workbench-v4">
+<header id="workspace-header"><a class="brand" href="/production.html">拾璟<span>制作工作台</span></a><nav id="tabs"><button data-tab="materials" class="active">素材与声音</button><button data-tab="cuts">剪辑与文稿</button><button data-tab="design">设计稿审核</button><button data-tab="output">样片与导出</button><button data-tab="project_rules">项目规则</button><button data-tab="knowledge">项目资料</button><button data-tab="queue">队列与费用</button></nav><div id="save-state">本地保存</div><button id="open-agent-settings" type="button">Agent 设置</button><a href="/">参考与规则库</a></header>
+<div class="workspace">
+ <button id="workspace-rail-toggle" type="button" aria-expanded="false" aria-controls="workspace-rail"><strong>项目与课节</strong><span id="workspace-rail-current"></span></button>
+ <aside id="workspace-rail" class="workspace-rail" aria-label="项目侧栏">
+  <nav aria-labelledby="workspace-projects-heading">
+   <div class="workspace-rail-heading"><h2 id="workspace-projects-heading">我的项目</h2><button id="manage-projects" type="button" aria-haspopup="dialog">管理项目</button><button id="new-project" type="button" aria-label="新建项目">新建</button></div>
+   <select id="workspace-project-select" aria-labelledby="workspace-projects-heading" disabled><option>正在加载项目</option></select>
+  </nav>
+  <section id="workspace-lesson-section" aria-labelledby="workspace-lessons-heading" hidden>
+   <div class="workspace-rail-heading"><h2 id="workspace-lessons-heading">课节 <span id="workspace-lesson-count"></span></h2><button id="manage-lessons" type="button" aria-pressed="false">管理课节</button><button id="add-lesson" type="button" aria-label="添加课节">添加</button></div>
+   <ul id="lessons" class="workspace-items"></ul>
+   <details id="workspace-deleted-lessons" hidden><summary>已删除课节 <span id="workspace-deleted-count"></span></summary><ul id="workspace-deleted-list" class="workspace-items"></ul></details>
+  </section>
+  <div class="workspace-rail-footer"></div>
+ </aside>
+<main><div id="empty"><p class="eyebrow">从素材到成片</p><h1>把一门课放在同一个项目里制作</h1><p>新建项目并登记本次素材，从粗剪开始制作。</p></div><div id="project-work" hidden><div class="project-heading"><div><p class="eyebrow" id="project-name"></p><h1 id="lesson-name"></h1><p id="lesson-state"></p></div><span class="local-tag">本机项目</span></div>
+
+<p id="workspace-archive-note" hidden>此项目已归档。可查看课节和成片，到「管理项目 → 已归档」恢复后可继续制作。</p>
+<section id="tab-content"></section></div></main></div><div id="toast" role="status" hidden></div>
+<dialog id="project-manager" aria-labelledby="project-manager-title">
+ <div class="project-manager-head"><h2 id="project-manager-title">管理项目</h2><form method="dialog"><button>关闭</button></form></div>
+ <div class="project-manager-filters" role="group" aria-label="按项目状态筛选">
+  <button type="button" data-project-filter="active">制作列表</button>
+  <button type="button" data-project-filter="archived">已归档</button>
+  <button type="button" data-project-filter="deleted">已删除</button>
+ </div>
+ <p id="project-manager-feedback" role="status" hidden></p>
+ <ul id="project-manager-list" class="workspace-items" aria-label="项目列表"></ul>
+</dialog>
+<dialog id="text-dialog" aria-labelledby="dialog-title"><form method="dialog"><h2 id="dialog-title"></h2><input id="dialog-value" aria-labelledby="dialog-title" autofocus><div class="actions"><button value="cancel">取消</button><button class="primary" value="ok">确定</button></div></form></dialog>
+<dialog id="delete-item-dialog" aria-labelledby="delete-item-title" aria-describedby="delete-item-description">
+ <form method="dialog"><h2 id="delete-item-title"></h2><p id="delete-item-description"></p>
+ <div class="actions"><button value="cancel" autofocus>取消</button><button id="delete-item-confirm" value="delete"></button></div></form>
+</dialog>
+<dialog class="instruction-preview-dialog" id="instruction-preview-dialog" aria-labelledby="instruction-zoom-title">
+ <div class="instruction-zoom-tools"><h2 id="instruction-zoom-title">修改预览</h2>
+  <div class="instruction-zoom-actions">
+   <div class="instruction-zoom-variants" role="group" aria-label="选择修改版本"><button type="button" id="instruction-zoom-before" aria-pressed="false">修改前</button><button type="button" id="instruction-zoom-after" aria-pressed="true">修改后</button></div>
+   <label for="instruction-zoom-level">缩放<select id="instruction-zoom-level"><option value="fit">适合窗口</option><option value="100">100% 原尺寸</option><option value="150">150%</option></select></label>
+   <button type="button" id="instruction-zoom-close" autofocus>关闭</button>
+  </div>
+ </div>
+ <div id="instruction-zoom-view" class="instruction-zoom-view" tabindex="0" aria-label="设计稿大图，可滚动查看"><div id="instruction-zoom-art" class="instruction-zoom-art"></div></div>
+</dialog>
+<dialog id="agent-settings-dialog" aria-labelledby="agent-settings-title">
+<form><h2 id="agent-settings-title">Agent 后端设置</h2>
+<p>选择分析、设计审核与分镜生图的运行设置。型号和档位以对应 CLI 清单为准。</p>
+<fieldset data-agent-route="analysis"><legend>样片与公共视频分析</legend><div class="fields">
+<label>后端<select name="backend"><option value="">未配置</option><option value="codex">Codex CLI</option><option value="antigravity">Antigravity CLI</option></select></label>
+<label>型号 ID<input name="model" maxlength="128" autocomplete="off" spellcheck="false"></label>
+<label>推理强度<select name="reasoning_effort"><option value="">选择档位</option><option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option><option value="ultra">ultra</option><option value="fixed">fixed</option></select></label>
+</div></fieldset>
+<fieldset data-agent-route="design"><legend>设计稿与制作审核</legend><div class="fields">
+<label>后端<select name="backend"><option value="">未配置</option><option value="codex">Codex CLI</option><option value="antigravity">Antigravity CLI</option></select></label>
+<label>型号 ID<input name="model" maxlength="128" autocomplete="off" spellcheck="false"></label>
+<label>推理强度<select name="reasoning_effort"><option value="">选择档位</option><option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option><option value="ultra">ultra</option><option value="fixed">fixed</option></select></label>
+</div></fieldset>
+<fieldset data-agent-route="image_generation"><legend>分镜配图生成</legend><div class="fields">
+<label>后端<select name="backend"><option value="">未配置</option><option value="codex">Codex CLI 原生生图</option></select></label>
+<label>型号 ID<input name="model" maxlength="128" autocomplete="off" spellcheck="false"></label>
+<label>推理强度<select name="reasoning_effort"><option value="">选择档位</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option><option value="ultra">ultra</option></select></label>
+</div></fieldset>
+<p role="status" aria-live="polite"></p>
+<div class="actions"><button type="button" data-close-agent-settings>关闭</button><button type="submit" class="primary">保存 Agent 设置</button></div>
+</form></dialog>
+<script src="/production_agent_settings.js?rev=2-storyboard"></script>
+<script src="/production_text_editor.js?rev=1"></script><script src="/production_voice.js?rev=4.15-instruction-preview"></script><script src="/production_project_rules.js?rev=7.2-template-library"></script><script src="/production_design_skills.js?rev=1.1"></script><script src="/production_queue_context.js?rev=4.12-session-status"></script><script src="/production_settings.js?rev=4.11-project-scope"></script><script src="/production_ai.js?rev=4.5-shared-ai"></script><script src="/production_background_variants.js?rev=4.2"></script><script src="/production_assets.js?rev=4.14-resumable"></script><script src="/production_asset_management.js?rev=4.5-packaging"></script><script src="/production_navigation.js?rev=4-archive"></script><script src="/production_knowledge.js?rev=1"></script><script src="/production.js?rev=7.16-storyboard"></script><script src="/production_workflow.js?rev=7.0-layer-flow"></script><script src="/production_workbench.js?rev=7.6-storyboard"></script><script src="/production_agent_workflow.js?rev=7.1-session-queue"></script><script src="/production_layers.js?rev=2.3-storyboard"></script></body></html>

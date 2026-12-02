@@ -1,0 +1,711 @@
+"""Build native project objects using structures from a registered Premiere project."""
+import copy
+import json
+import re
+import uuid
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+from production_premiere_layers import CHAIN, CLIP_ITEMS, FRAME, SECOND, Graphics, index, read_project, ref, write_project
+from production_premiere_masks import OPACITY, add_mask
+
+
+ULTRA_KEY = 'AE.ADBE Ultra Key'
+
+
+def serialized_key_color(color):
+    if not isinstance(color,str) or not re.fullmatch(r'0x[\da-fA-F]{6}',color):
+        raise ValueError('请先确认本课原片的 Premiere 超级键取色')
+    channels=bytes.fromhex('ff'+color[2:])
+    return int.from_bytes(b''.join(bytes((channel,0)) for channel in channels),'big')
+
+
+def identity(element):
+    return element.get('ObjectID') or element.get('ObjectUID')
+
+
+def uuid_text():
+    return str(uuid.uuid4())
+
+
+def field(node,name,value):
+    child=node.find(name)
+    if child is None:
+        child=ET.SubElement(node,name)
+    child.text=str(value)
+    return child
+
+
+def clear(node,path):
+    parts=path.rsplit('/',1)
+    parent=node if len(parts)==1 else node.find(parts[0])
+    if parent is not None and (child:=parent.find(parts[-1])) is not None:
+        parent.remove(child)
+
+
+def references(node):
+    for linked in node.iter():
+        for key in ('ObjectRef','ObjectURef'):
+            if key in linked.attrib:
+                yield linked,key,linked.get(key)
+
+
+def root_items(root):
+    return root.find('ProjectItemContainer/Items')
+
+
+def link(container,tag,node,index_):
+    key='ObjectRef' if node.get('ObjectID') is not None else 'ObjectURef'
+    ET.SubElement(container,tag,{'Index':str(index_),key:identity(node)})
+
+
+class NativeTimeline:
+    def __init__(self,donor):
+        source=read_project(donor)
+        self.donors=index(source)
+        self.root=ET.Element(source.tag,source.attrib)
+        self.writer=Graphics(self.root)
+        root_ref=source.find('Project')
+        project=copy.deepcopy(self.donors[ref(root_ref)])
+        bin_ref=project.find('RootProjectItem')
+        root_bin=copy.deepcopy(self.donors[bin_ref.get('ObjectURef')])
+        root_items(root_bin).clear()
+        root_items(root_bin).set('Version','1')
+        clear(root_bin,'ProjectItem/Node/Properties')
+        properties=project.find('Node/Properties')
+        if properties is not None:
+            for item in list(properties):
+                if item.tag not in {'MZ.Project.GUID','MZ.BuildVersion.Created','MZ.BuildVersion.Modified',
+                                    'MZ.Project.ApplicationID','Project.Metadata.Schema'}:
+                    properties.remove(item)
+            field(properties,'MZ.Project.GUID',uuid_text())
+        memo={}
+        self.bin=self.writer.clone(root_bin,memo,self.donors)
+        self.project=self.writer.clone(project,memo,self.donors)
+        self.root.insert(0,ET.Element('Project',{'ObjectRef':identity(self.project)}))
+        self.clip_types={}
+        self.master_types={}
+        self.source_masters={}
+        self.sequence_donor=None
+        for item in source.findall('ClipProjectItem'):
+            master=self.donors[item.find('MasterClip').get('ObjectURef')]
+            clips={self.donors[ref(cl)].tag:self.donors[ref(cl)] for cl in master.findall('Clips/Clip')}
+            if not clips:
+                continue
+            content=self.donors[ref(next(iter(clips.values())).find('Clip/Source'))]
+            sequence=content.find('SequenceSource/Sequence')
+            if sequence is not None and {'VideoClip','AudioClip'}<=clips.keys():
+                sequence=self.donors[sequence.get('ObjectURef')]
+                if self.sequence_donor is None:
+                    self.sequence_donor=(item,master,clips,sequence)
+                continue
+            media_link=content.find('MediaSource/Media')
+            if media_link is None:
+                continue
+            media=self.donors[media_link.get('ObjectURef')]
+            path=media.findtext('FilePath','')
+            suffix=Path(path).suffix.casefold()
+            if suffix:
+                original=(item,master,clips,media)
+                self.source_masters.setdefault(Path(path).name.casefold(),[]).append(original)
+                video_stream=media.find('VideoStream')
+                alpha=video_stream is not None and self.donors[ref(video_stream)].findtext('AlphaType') in {'1','2'}
+                audio_stream=media.find('AudioStream')
+                if audio_stream is not None and len(self.audio_layout(media))!=2:
+                    continue
+                key=('still' if suffix in {'.png','.jpg','.jpeg','.webp','.tif','.bmp'} else 'movie',
+                     'VideoClip' in clips,'AudioClip' in clips,alpha)
+                self.master_types.setdefault(key,original)
+        for kind in ('Video','Audio'):
+            items=source.findall(kind+'ClipTrackItem')
+            candidate=next((item for item in items if not self.donors[ref(item.find(CHAIN))]
+                            .findall('ComponentChain/Components/Component')),None)
+            if candidate is None:
+                raise ValueError(f'样品工程未提供可复核的空 {kind} 片段组件链')
+            self.clip_types[kind]=candidate
+        self.track_types={name:source.find(name+'ClipTrack') for name in ('Video','Audio')}
+        self.marker_types=(source.find('Markers'),source.find('Marker'))
+        self.link_type=source.find('Link')
+        self.effects={}
+        for node in [*source.findall('VideoFilterComponent'),*source.findall('AudioFilterComponent')]:
+            name=node.findtext('MatchName') or node.findtext('FilterMatchName')
+            if not name or node.findall('.//SubComponent'):
+                continue
+            if any(self.donors[ref(param)].find('Keyframes') is not None for param in node.findall('.//Param')
+                   if ref(param) in self.donors):
+                continue
+            self.effects.setdefault(name,node)
+        self.assets={}
+        self.sequences={}
+
+    def add_bin_item(self,item):
+        items=root_items(self.bin)
+        link(items,'Item',item,len(items))
+
+    def audio_layout(self,media):
+        entry=media.find('AudioStream')
+        return json.loads(self.donors[ref(entry)].findtext('AudioChannelLayout','[]')) if entry is not None else []
+
+    def original_master(self,path,record):
+        audio=record['audio']
+        video=record.get('video')
+        for original in self.source_masters.get(path.name.casefold(),[]):
+            _,master,_,media=original
+            stream=media.find('VideoStream')
+            rate=media.findtext('ConformedAudioRate')
+            channels=self.audio_layout(media)
+            if (audio.get('streamChannels')!=[1]*len(channels) or not channels
+                    or any(channel!={'channellabel':0} for channel in channels)
+                    or len(master.findall('AudioComponentChains/AudioComponentChain'))!=len(channels)
+                    or rate!=str(round(SECOND/audio['sampleRate'])) or video is None or stream is None):
+                continue
+            video_stream=self.donors[ref(stream)]
+            if (video_stream.findtext('FrameRect')==f"0,0,{video['w']},{video['h']}"
+                    and video_stream.findtext('FrameRate')==str(round(SECOND/video['fps']))
+                    and int(video_stream.findtext('Duration'))==record['sourceDurationTicks']):
+                return original
+        raise ValueError(f'已登记样品缺同名且通道、帧率和时长一致的原生多轨媒体记录：{path.name}')
+
+    def append_remapped(self,node):
+        if 'ObjectID' in node.attrib:
+            self.writer.next_id+=1
+            node.set('ObjectID',str(self.writer.next_id))
+        if 'ObjectUID' in node.attrib:
+            node.set('ObjectUID',uuid_text())
+        self.root.append(node)
+        return node
+
+    def asset(self,record):
+        path=Path(record['path']).resolve(strict=True)
+        video,audio=record.get('video'),record.get('audio')
+        kind='still' if video and video.get('still') else 'movie'
+        alpha=bool((video or {}).get('alpha'))
+        key=(kind,bool(video),bool(audio),alpha)
+        multitrack=bool(audio and audio.get('streamChannels') and audio['streamChannels']!=[2])
+        original=self.original_master(path,record) if multitrack else self.master_types.get(key)
+        if original is None and not alpha:
+            original=self.master_types.get((kind,True,True,False))
+        if original is None:
+            raise ValueError(f'样品缺可复核的媒体对象结构：{path.name}')
+        item,master,clips,media=original
+        if not all(not present or k in clips for k,present in (('VideoClip',video),('AudioClip',audio))):
+            raise ValueError(f'样品缺对应音视频流结构：{path.name}')
+        m=copy.deepcopy(master)
+        chosen={'VideoClip':video,'AudioClip':audio}
+        clip_list=m.find('Clips')
+        for entry in list(clip_list):
+            if not chosen[self.donors[ref(entry)].tag]:
+                clip_list.remove(entry)
+        for i,entry in enumerate(clip_list):
+            entry.set('Index',str(i))
+        if not audio:
+            clear(m,'AudioComponentChains')
+            clear(m,'DefMappingID')
+        m.find('Name').text=record['name']
+        source_media=copy.deepcopy(media)
+        duration=record.get('sourceDurationTicks',record['durationFrames']*FRAME)
+        for entry in list(source_media):
+            if (entry.tag.startswith('MediaFileHistory') or entry.tag in {'ModificationState',
+                    'ContentAndMetadataState','ActualMediaFilePath','RelativePath'} or
+                    entry.tag=='ImplementationID' and not multitrack):
+                source_media.remove(entry)
+        field(source_media,'FilePath',str(path))
+        field(source_media,'Title',record['name'])
+        field(source_media,'FileKey',uuid_text())
+        memo={}
+        for tag,stream in (('VideoStream',video),('AudioStream',audio)):
+            if not stream:
+                clear(source_media,tag)
+                continue
+            parent=source_media.find(tag)
+            document=copy.deepcopy(self.donors[ref(parent)])
+            field(document,'Duration',duration)
+            if tag=='VideoStream':
+                field(document,'FrameRect',f"0,0,{stream['w']},{stream['h']}")
+                field(document,'IgnoreAlpha',str(not stream.get('alpha')).lower())
+                if not stream.get('still'):
+                    field(document,'FrameRate',round(SECOND/stream.get('fps',30)))
+            else:
+                rate=round(SECOND/stream['sampleRate'])
+                field(document,'FrameRate',rate)
+                field(source_media,'ConformedAudioRate',rate)
+                for stale in ('ConformedAudioPath','PeakFilePath'):
+                    clear(document,stale)
+                if stream['channels']!=2 and not multitrack:
+                    raise ValueError(f'需要已核验的 {stream["channels"]} 声道媒体结构：{path.name}')
+            self.writer.clone(document,memo,self.donors)
+        self.writer.clone(source_media,memo,self.donors)
+        for name,node in clips.items():
+            if not chosen[name]:
+                continue
+            donor=self.donors[ref(node.find('Clip/Source'))]
+            new=copy.deepcopy(donor)
+            field(new,'OriginalDuration',duration)
+            self.writer.clone(new,memo,self.donors)
+        obj=self.writer.clone(m,memo,self.donors)
+        node=copy.deepcopy(item)
+        node.find('ProjectItem/Name').text=record['name']
+        result=self.writer.clone(node,memo,self.donors)
+        self.add_bin_item(result)
+        self.assets[record['id']]=(obj,{name:memo[identity(node)] for name,node in clips.items() if chosen[name]},video)
+
+    def sequence_shell(self,record):
+        if self.sequence_donor is None:
+            raise ValueError('样品工程没有可复用的主序列和声音结构')
+        item,master,clips,original=self.sequence_donor
+        sequence=copy.deepcopy(original)
+        for path in ('Node/Properties','PersistentGroupContainer','LinkContainer','MarkerOwner'):
+            clear(sequence,path)
+        sequence.find('Name').text=record['name']
+        field(sequence,'ID',len(self.sequences)+1)
+        sources={}
+        for block in sequence.findall('TrackGroups/TrackGroup'):
+            group=self.donors[ref(block.find('Second'))]
+            new=copy.deepcopy(group)
+            track_settings=new.find('TrackGroup')
+            clear(track_settings,'Tracks')
+            field(track_settings,'NextTrackID',2)
+            if group.tag!='AudioTrackGroup':
+                field(track_settings,'FrameRate',FRAME)
+            if group.tag=='VideoTrackGroup':
+                field(new,'FrameRect',f"0,0,{record['width']},{record['height']}")
+            if group.tag=='AudioTrackGroup':
+                field(new,'ID',uuid_text())
+                mix=copy.deepcopy(self.donors[ref(new.find('MasterTrack'))])
+                field(mix.find('AudioTrack'),'ID',uuid_text())
+                inlet=copy.deepcopy(self.donors[ref(mix.find('Inlet'))])
+                clear(inlet,'Sources')
+                self.writer.clone(inlet,sources,self.donors)
+                self.writer.clone(mix,sources,self.donors)
+            self.writer.clone(new,sources,self.donors)
+        built=self.writer.clone(sequence,sources,self.donors)
+        duration=record['durationFrames']*FRAME
+        for clip in clips.values():
+            media=copy.deepcopy(self.donors[ref(clip.find('Clip/Source'))])
+            field(media,'OriginalDuration',duration)
+            self.writer.clone(media,sources,self.donors)
+        m=copy.deepcopy(master)
+        m.find('Name').text=record['name']
+        master_node=self.writer.clone(m,sources,self.donors)
+        project_item=copy.deepcopy(item)
+        project_item.find('ProjectItem/Name').text=record['name']
+        self.add_bin_item(self.writer.clone(project_item,sources,self.donors))
+        groups={node.tag:node for node in sources.values() if node.tag in
+                {'VideoTrackGroup','AudioTrackGroup','AudioTrackInlet'}}
+        self.assets[record['id']]=(master_node,{name:sources[identity(clip)] for name,clip in clips.items()},
+                                   {'w':record['width'],'h':record['height']})
+        self.sequences[record['id']]=(built,groups)
+
+    def timeline_clip(self,row,kind):
+        master,media,video=self.assets[row['fileId']]
+        donor=self.clip_types[kind]
+        item=copy.deepcopy(donor)
+        for field_name in ('HeadTransition','TailTransition','Link'):
+            clear(item,'ClipTrackItem/'+field_name)
+        timing=item.find('ClipTrackItem/TrackItem')
+        field(timing,'Start',row['start']*FRAME)
+        field(timing,'End',row['end']*FRAME)
+        if not row.get('enabled',True):
+            field(timing,'Enabled','false')
+        if kind=='Audio':
+            field(item,'ID',uuid_text())
+        else:
+            field(item,'FrameRect',f"0,0,{video['w']},{video['h']}")
+        sub=copy.deepcopy(self.donors[ref(item.find('ClipTrackItem/SubClip'))])
+        field(sub,'Name',row['name'])
+        clip=copy.deepcopy(media[kind+'Clip'])
+        clip_timing=clip.find('Clip')
+        field(clip_timing,'InPoint',row['in']*FRAME)
+        field(clip_timing,'OutPoint',row['out']*FRAME)
+        field(clip_timing,'InUse','true')
+        clip_timing.find('ClipID').text=uuid_text()
+        clip_node=self.append_remapped(clip)
+        sub.find('Clip').set('ObjectRef',identity(clip_node))
+        sub.find('MasterClip').set('ObjectURef',identity(master))
+        item.find('ClipTrackItem/SubClip').set('ObjectRef',identity(self.append_remapped(sub)))
+        chain=self.writer.clone(self.donors[ref(item.find(CHAIN))],{},self.donors)
+        item.find(CHAIN).set('ObjectRef',identity(chain))
+        if kind=='Video':
+            motion=row.get('motion')
+            if motion:
+                pos=motion['center']
+                self.apply_static(chain,'AE.ADBE Motion',{'位置':f"{.5+pos['h']}:{.5+pos['v']}",
+                                                          '缩放':motion['scale']})
+            if 'offline_key_color' in row:
+                self.apply_static(chain,ULTRA_KEY,{3:serialized_key_color(row['offline_key_color'])})
+            opacity=row.get('opacity',1)
+            if box:=row.get('native_mask'):
+                add_mask(self.writer,chain,box,opacity)
+            elif opacity!=1:
+                self.apply_static(chain,OPACITY,{'不透明度':opacity*100})
+        elif row.get('gain',1)!=1:
+            self.apply_static(chain,'Internal Volume Stereo',{'级别':row['gain']})
+        return self.append_remapped(item)
+
+    def apply_static(self,chain,name,settings):
+        if name not in self.effects:
+            raise ValueError(f'样品缺可复核的 Premiere 组件：{name}')
+        donor=self.effects[name]
+        memo={}
+        node=self.writer.clone(donor,memo,self.donors)
+        params={}
+        for param in (memo[ref(link)] for link in donor.findall('Component/Params/Param')):
+            params[param.findtext('Name')]=param
+            params[int(param.findtext('ParameterID'))]=param
+        for key,value in settings.items():
+            target=params.get(key)
+            tag=target.find('StartKeyframe') if target is not None else None
+            if tag is None or len(tag.text.split(','))<3:
+                raise ValueError(f'样品组件 {name} 缺可复核参数：{key}')
+            pieces=tag.text.split(',')
+            pieces[1]=str(value)
+            tag.text=','.join(pieces)
+        intrinsic={'AE.ADBE Motion':'DefaultMotion',OPACITY:'DefaultOpacity'}.get(name)
+        if intrinsic:
+            clear(chain,intrinsic)
+            clear(chain,intrinsic+'ComponentID')
+        parent=chain.find('ComponentChain')
+        components=parent.find('Components')
+        if components is None:
+            components=ET.SubElement(parent,'Components',{'Version':'1'})
+        link(components,'Component',node,len(components))
+        return node
+
+    def populate(self,record):
+        sequence,groups=self.sequences[record['id']]
+        linked={}
+        for kind in ('Video','Audio'):
+            group=groups[kind+'TrackGroup'].find('TrackGroup')
+            tracks=ET.SubElement(group,'Tracks',{'Version':'1'})
+            if kind=='Audio':
+                inlet=groups['AudioTrackInlet']
+                inputs=ET.SubElement(inlet,'Sources',{'Version':'1'})
+            for i,source in enumerate(record[kind.lower()]):
+                track=copy.deepcopy(self.track_types[kind])
+                for path in ('ClipTrack/ClipItems/TrackItems','ClipTrack/TransitionItems/TrackItems'):
+                    clear(track,path)
+                clip_track=track.find('ClipTrack')
+                settings=clip_track.find('Track')
+                field(settings,'Index',i)
+                field(settings,'ID',i+(2 if kind=='Audio' else 1))
+                properties=settings.find('Node/Properties')
+                if properties is None:
+                    properties=ET.SubElement(settings.find('Node'),'Properties',{'Version':'1'})
+                for option in list(properties):
+                    if option.tag.startswith(('TL.SQTrackShy','MZ.')):
+                        properties.remove(option)
+                field(properties,'TL.SQTrackName',source['name'])
+                for tag in ('ClipItems','TransitionItems'):
+                    field(clip_track.find(tag),'Index',i)
+                if kind=='Audio':
+                    field(track.find('AudioTrack'),'ID',uuid_text())
+                result=self.writer.clone(track,{},self.donors)
+                if kind=='Audio':
+                    link(inputs,'Source',result,i)
+                link(tracks,'Track',result,i)
+                items=ET.Element('TrackItems',{'Version':'1'})
+                result.find('ClipTrack/ClipItems').insert(0,items)
+                for number,row in enumerate(source['clips']):
+                    node=self.timeline_clip(row,kind)
+                    link(items,'TrackItem',node,number)
+                    if row.get('linkGroup'):
+                        linked.setdefault(row['linkGroup'],[]).append(node)
+            field(group,'NextTrackID',len(tracks)+(2 if kind=='Audio' else 1))
+        self.add_links(sequence,linked)
+        self.add_markers(sequence,record.get('markers',[]))
+
+    def add_links(self,sequence,linked):
+        groups=[items for items in linked.values() if len(items)>1]
+        if not groups:
+            return
+        if self.link_type is None:
+            raise ValueError('样品缺可复核的音画链接对象')
+        block=ET.SubElement(sequence,'LinkContainer',{'Version':'1'})
+        links=ET.SubElement(block,'Links',{'Version':'1'})
+        for i,items in enumerate(groups):
+            node=copy.deepcopy(self.link_type)
+            tree=node.find('TrackItemGroup/TrackItems')
+            for child in list(tree):
+                tree.remove(child)
+            for j,item in enumerate(items):
+                link(tree,'TrackItem',item,j)
+            result=self.append_remapped(node)
+            link(links,'Link',result,i)
+
+    def add_markers(self,sequence,records):
+        if not records:
+            return
+        container,marker=self.marker_types
+        if container is None or marker is None:
+            raise ValueError('样品缺可复核的课程标记对象')
+        node=copy.deepcopy(container)
+        clear(node,'Markers')
+        entries=ET.Element('Markers',{'Version':'1'})
+        node.insert(0,entries)
+        for i,row in enumerate(records):
+            marker_id=uuid_text()
+            item=copy.deepcopy(marker)
+            object_=json.loads(item.findtext('DVAMarker'))['DVAMarker']
+            object_.update(mMarkerID=marker_id,mStartTime={'ticks':row['at']*FRAME},
+                           mName=row['name'],mComment=row['comment'])
+            field(item,'DVAMarker',json.dumps({'DVAMarker':object_},ensure_ascii=False))
+            result=self.writer.clone(item,{},self.donors)
+            relation=ET.SubElement(entries,'Marker',{'Version':'1','Index':str(i)})
+            ET.SubElement(relation,'First').text=marker_id
+            ET.SubElement(relation,'Second',{'ObjectRef':identity(result)})
+        result=self.append_remapped(node)
+        owner=ET.SubElement(sequence,'MarkerOwner',{'Version':'1'})
+        ET.SubElement(owner,'Markers',{'ObjectRef':identity(result)})
+
+    def write(self,path,timeline):
+        for item in timeline['files']:
+            self.asset(item)
+        main={**timeline,'id':'main'}
+        records=[main,*timeline.get('nestedSequences',[])]
+        for record in records:
+            self.sequence_shell(record)
+        for record in records:
+            self.populate(record)
+        field(self.project,'NextSequenceID',len(records)+1)
+        field(self.project,'NextID',self.writer.next_id+1_000_000)
+        verify_references(self.root)
+        write_project(path,self.root)
+
+
+def verify_references(root):
+    objects=index(root)
+    actual=[identity(item) for item in root if identity(item)]
+    if len(set(actual))!=len(actual):
+        raise ValueError('Premiere 工程出现重复对象 ID')
+    broken=[key for _,_,key in references(root) if key not in objects]
+    if broken:
+        raise ValueError('Premiere 工程有断引用：'+', '.join(broken[:10]))
+    return objects
+
+
+def verify_native_timeline(path,timeline):
+    root=read_project(path)
+    objects=verify_references(root)
+    by_name={node.findtext('Name'):node for node in root.findall('Sequence')}
+    records=[timeline,*timeline.get('nestedSequences',[])]
+    by_id={node['id']:node['name'] for node in timeline.get('nestedSequences',[])}
+    files={entry['id']:Path(entry['path']).resolve() for entry in timeline['files']}
+    if len(by_name)!=len(records) or set(by_name)!={entry['name'] for entry in records}:
+        raise ValueError('原生工程中的主序列及嵌套序列与任务清单不符')
+    result=[]
+    for expected in records:
+        name=expected['name']
+        sequence=by_name[name]
+        row={'id':identity(sequence),'name':name,'markers':0}
+        try:
+            for capital in ('Video','Audio'):
+                nodes=[objects[ref(entry.find('Second'))] for entry in sequence.findall('TrackGroups/TrackGroup')]
+                group=next(node for node in nodes if node.tag==capital+'TrackGroup')
+                track_nodes=group.findall('TrackGroup/Tracks/Track')
+                authored=expected[capital.lower()]
+                count=0
+                for track,authored_track in zip(track_nodes,authored,strict=True):
+                    clips=objects[track.get('ObjectURef')].findall(CLIP_ITEMS)
+                    for entry,authored_clip in zip(clips,authored_track['clips'],strict=True):
+                        current=objects[ref(entry)].find('ClipTrackItem')
+                        sub=objects[ref(current.find('SubClip'))]
+                        fields=(current.findtext('TrackItem/Start'),current.findtext('TrackItem/End'))
+                        clip=objects[ref(sub.find('Clip'))].find('Clip')
+                        fields+=clip.findtext('InPoint'),clip.findtext('OutPoint')
+                        if tuple(int(x) for x in fields)!=tuple(authored_clip[k]*FRAME for k in ('start','end','in','out')):
+                            raise ValueError('发生片段或源素材时码偏移')
+                        source=objects[ref(clip.find('Source'))]
+                        key=authored_clip['fileId']
+                        if key in by_id:
+                            node=source.find('SequenceSource/Sequence')
+                            if node.get('ObjectURef')!=identity(by_name[by_id[key]]):
+                                raise ValueError('嵌套片段绑定到其他序列')
+                        else:
+                            node=source.find('MediaSource/Media')
+                            media=objects[node.get('ObjectURef')]
+                            if Path(media.findtext('FilePath')).resolve()!=files[key]:
+                                raise ValueError('片段绑定到其他源媒体')
+                        count+=1
+                row[capital.lower()]={'tracks':len(track_nodes),'clips':count}
+            original=expected.get('markers',[])
+            marker_ref=sequence.find('MarkerOwner/Markers')
+            actual=[]
+            if marker_ref is not None:
+                markers=objects[ref(marker_ref)]
+                for marker in markers.findall('Markers/Marker/Second'):
+                    params=json.loads(objects[ref(marker)].findtext('DVAMarker'))['DVAMarker']
+                    actual.append((params['mStartTime']['ticks'],params['mName'],params['mComment']))
+            if actual!=[(m['at']*FRAME,m['name'],m['comment']) for m in original]:
+                raise ValueError('课程标记与确认的时间线不一致')
+            row['markers']=len(actual)
+        except (KeyError,AttributeError,StopIteration,ValueError) as error:
+            raise ValueError(f'原生序列「{name}」回读失败：{error}') from error
+        result.append(row)
+    return result
+
+
+def produce_offline(service,project,lesson,work,progress):
+    from atomic_json import write
+    from decision_engine import digest
+    from production_animation_cases import resolve_plan
+    from production_media import fingerprint,probe,sha
+    from production_premiere import build_timeline,next_premiere_version
+    from production_premiere_compatibility import inspect
+    from production_premiere_layers import finish_graphics
+    from production_store import current_design_signature,now,uid
+
+    source=project.get('shared',{}).get('sample_project')
+    if not source:
+        raise ValueError('请先登记用于离线工程写入的 Premiere 样品工程')
+    donor=service.store.owned_path(project['id'],source['path'])
+    if not donor.is_file() or fingerprint(donor)!=source['fingerprint']:
+        raise ValueError('样品 Premiere 工程的文件指纹已变化')
+    for scene in lesson['scenes']:
+        if any(layer['kind']=='person' and layer['opacity']>0 and not layer.get('frame')
+               for layer in scene['plan']['layers']):
+            raise ValueError(f"分镜 {scene['id']}：离线抠像参数的原生回读尚待核验")
+    if not lesson.get('layered_design'):
+        raise ValueError('离线原生工程需要已通过审核的分层设计稿')
+    signature=current_design_signature(lesson)
+    if (lesson.get('design_approval') or {}).get('signature')!=signature:
+        raise ValueError('当前设计版本须确认后再生成工程')
+    compatibility=inspect(donor)
+    compatibility_path=work/'Premiere母版兼容性.json'
+    write(compatibility_path,compatibility)
+    if compatibility['status']=='blocked':
+        failed='；'.join(f"{name}: {row['error']}" for name,row in compatibility['templates'].items()
+                        if row['status']=='blocked')
+        raise ValueError(f'Premiere 母版离线兼容检查未通过：{failed}')
+    plan,cases=resolve_plan(service.store,project,lesson)
+    animation=(plan,cases) if plan else ({'entries':[]}, {})
+    versions=[row['pr_project']['path'] for row in lesson.get('premiere_revisions',[]) if row.get('pr_project')]
+    for row in service.jobs():
+        if (row['kind'],row['project_id'],row.get('lesson_id'))==('premiere_produce',project['id'],lesson['id']):
+            versions.extend((work.parent/row['id']).glob('课节-V*.prproj'))
+    version=next_premiere_version(lesson,versions)
+    progress('premiere_produce','准备已确认的素材、序列、轨道和课程标记')
+    folder,timeline=build_timeline(service,project,lesson,work,progress,version,offline_native=True)
+    if not timeline.get('nestedSequences'):
+        raise ValueError('离线工程缺少已确认的讲师粗剪及嵌套结构')
+    original_sources=[]
+    known={Path(row['path']).resolve() for row in timeline['files']}
+    for path in timeline.get('sourceMedia',[]):
+        file=service.store.owned_path(project['id'],path).resolve(strict=True)
+        original_sources.append({'path':str(file),'sha256':sha(file)})
+        if file in known:
+            continue
+        info=probe(file)
+        video=next((stream for stream in info['streams'] if stream['codec_type']=='video'),None)
+        audio=[stream for stream in info['streams'] if stream['codec_type']=='audio']
+        item={'id':'original-'+str(len(timeline['files'])),'name':file.name,'path':str(file),
+              'durationFrames':round(info['duration']*30),'sourceDurationTicks':round(info['duration']*SECOND)}
+        if video:
+            from fractions import Fraction
+            native_rate=video.get('avg_frame_rate') or video.get('r_frame_rate')
+            if not native_rate or (fps:=float(Fraction(native_rate)))<=0:
+                raise ValueError(f'原始视频帧率不可复核：{file.name}')
+            item['video']={'w':video['width'],'h':video['height'],'fps':fps}
+        if audio:
+            rates={int(stream['sample_rate']) for stream in audio}
+            if len(rates)!=1:
+                raise ValueError(f'原始媒体包含不同采样率的音轨：{file.name}')
+            channels=[stream['channels'] for stream in audio]
+            item['audio']={'channels':sum(channels),'sampleRate':next(iter(rates)),'streamChannels':channels}
+        timeline['files'].append(item)
+        known.add(file)
+    filename=work/f'课节-V{version}.prproj'
+    pending=work/f'课节-V{version}-校验中.prproj'
+    raster=[]
+    from production_layered_design import source_role
+    for scene in lesson['scenes']:
+        for layer in scene['plan']['layers']:
+            if layer['kind']!='image' or layer.get('moving_asset'):
+                continue
+            role=source_role(layer.get('source'))
+            categories={'background':'复杂包装美术','full':'复杂包装美术','side':'复杂包装美术',
+                        'intro':'复杂包装美术','outro':'复杂包装美术','namebar':'复杂包装美术',
+                        'transition':'复杂包装美术','illustration':'已确认插图','imagegen':'生成配图',
+                        'ai_image':'生成配图'}
+            category=categories.get(role)
+            if not category:
+                raise ValueError(f"分镜 {scene['id']}／图层 {layer['id']}：请确认位图白名单类别与依据")
+            raster.append({'scene':scene['id'],'layer':layer['id'],'source':layer.get('source'),
+                           'path':layer['path'],'reason':category})
+    progress('premiere_produce','后台写入 Premiere 原生序列和源媒体关联')
+    NativeTimeline(donor).write(pending,timeline)
+    timeline_result=verify_native_timeline(pending,timeline)
+    progress('premiere_produce','写入并回读原生文字、形状和批准动画')
+    report=finish_graphics(pending,project,lesson,timeline,animation=animation,strict_native=True)
+    verify_references(read_project(pending))
+    report.update(raster_layers=raster,design_signature=signature,source_fingerprint=fingerprint(donor),
+                  source_sha256=sha(donor),project_sha256=sha(pending),version=version,
+                  original_sources=original_sources,timeline_readback=timeline_result,
+                  compatibility_report={'path':str(compatibility_path),'sha256':sha(compatibility_path)},
+                  sequences=[{'id':node.get('ObjectUID'),'name':node.findtext('Name')}
+                             for node in read_project(pending).findall('Sequence')])
+    report_path=work/f'课节-V{version}-工程回读.json'
+    write(report_path,report)
+    pending.replace(filename)
+    requirements=[{**dep,'case_id':item['case_id'],'scene_id':item['scene_id'],'layer_id':item['layer_id'],
+                   'phase':item['phase'],'status':'unknown','reason':'待人工打开目标宿主核对'}
+                  for item in report.get('animation_entries',[]) if item.get('case_id')
+                  for dep in cases[item['case_id']]['requires']]
+    return {'id':uid(),'kind':'premiere_project','path':str(filename),
+            'pr_project':{'path':str(filename),'sha256':report['project_sha256'],'version':version},
+            'subtitle_file':{'path':str(folder/'字幕.srt')},'structure_report':{'path':str(report_path)},
+            'created':now(),'design_signature':signature,'input_version':lesson['input_version'],
+            'style_version':project['style_version'],'output_signature':digest(project['output']),
+            'host_review':{'status':'pending','dependencies':requirements}}
+
+
+def record_host_review(store,project,lesson,request):
+    from production_media import probe,sha
+    from production_store import now
+    from production_workflow import current_artifact
+
+    artifact=current_artifact(project,lesson,'premiere_project')
+    if not artifact or artifact['id']!=request.get('artifact_id'):
+        raise ValueError('请用当前分层设计对应的 Premiere 工程登记验收')
+    file=store.owned_path(project['id'],artifact['pr_project']['path'])
+    digest=artifact['pr_project']['sha256']
+    if request.get('project_sha256')!=digest or not file.is_file() or sha(file)!=digest:
+        raise ValueError('工程指纹已变化。请核对实际打开的独立验收副本与已生成版本')
+    status=request.get('status')
+    if status not in {'passed','failed'}:
+        raise ValueError('请登记通过或未通过')
+    checks=request.get('checks')
+    keys={'media','editability','animation'}
+    if not isinstance(checks,dict) or set(checks)!=keys or any(type(item) is not bool for item in checks.values()):
+        raise ValueError('请逐项登记媒体、原生编辑和动画核验结果')
+    previous=artifact['host_review']['dependencies']
+    observations=request.get('dependencies')
+    if not isinstance(observations,list) or len(observations)!=len(previous):
+        raise ValueError('请逐项核验工程中的实际效果与插件')
+    dependencies=[]
+    for old,new in zip(previous,observations,strict=True):
+        if not isinstance(new,dict) or any(new.get(k)!=old[k] for k in
+                ('kind','match_name','case_id','scene_id','layer_id','phase')):
+            raise ValueError('效果清单已变化，请重新打开本版核验表')
+        state=new.get('status')
+        reason=str(new.get('reason') or '').strip()
+        if state not in {'installed','missing','unknown'} or state!='installed' and not reason:
+            raise ValueError('缺失或未知项必须说明宿主观察')
+        dependencies.append({**old,'status':state,'reason':reason})
+    preview=request.get('preview_path')
+    preview_path=store.owned_path(project['id'],preview) if preview else None
+    if preview_path and (not preview_path.is_file() or preview_path.suffix.lower() not in {'.mp4','.mov'}):
+        raise ValueError('无法复核此工程的人工导出预览')
+    if preview_path:
+        metadata=probe(preview_path)
+        if metadata['duration']<=0 or not any(s.get('codec_type')=='video' for s in metadata['streams']):
+            raise ValueError('人工导出文件没有有效的画面')
+    if status=='passed' and (not all(checks.values()) or preview_path is None
+                             or any(row['status']!='installed' for row in dependencies)):
+        raise ValueError('通过须有可读的核验短段，且媒体、原生编辑、动画和所需效果均已通过核对')
+    record={'status':status,'checked_at':now(),'project_sha256':digest,'checks':checks,
+            'dependencies':dependencies,'notes':str(request.get('notes') or '').strip()[:4000]}
+    if preview_path:
+        record['preview']={'path':str(preview_path),'sha256':sha(preview_path)}
+    artifact['host_review']=record
+    store.save(project,'record_premiere_host_review',expected=project['revision'])
+    return record

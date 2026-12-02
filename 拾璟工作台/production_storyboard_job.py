@@ -1,0 +1,407 @@
+"""Production P1 job: plan with the configured Agent, generate images, then review evidence."""
+from copy import deepcopy
+from pathlib import Path
+from shutil import copy2
+
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+from agent_routing import image_route, provenance, required_route
+from atomic_json import read, write
+from decision_engine import digest
+from local_agent import invoke
+from production_storyboard_p1 import (
+    FPS, checked_text, file_sha, source_join_evidence, verify_evidence,
+)
+from production_store import current_design_signature
+
+
+PLAN = """为这节课制作可编辑分镜。只回 JSON，version:1,task:storyboard_plan,plan,draft。
+配图数量与版式必须用项目带图统计、批准模板和规则决定。缺同类样片容量时用已有证据的版式或有教学理由的纯文字；不要编造阈值、色值证据、讲师姓名或批准。
+plan.scenes 与 draft.scenes 一一对应，从剪后 0 秒开始。每幕 plan 写 start_frame（30 帧时基）、visual_mode（full/side/presenter/full_presenter）、reason（是否配图的教学理由）、images，另填批准的 skeleton_id+skeleton_version 或 is_new_pattern:true+new_pattern_reason+new_pattern_evidence。
+每幅教学图写 layer_id（draft 当前幕中从 1 开始的图层位置）、slot:[x,y,w,h]（整数）、origin（generated/courseware/photograph）、content、anchor（口播原句）、anchor_frame（剪后整数帧，图片此时可见）。只要有教学配图，只有 slots.images 存在的骨架才可引用。其余必须标注新创版式，使用项目同类容量证据。generated 再写 composition，source 在 draft 里填 illustration:planned。已有课件／实拍写 source_asset 与 source_reference。讲师同屏的图写 role:main。
+plan.multi_image_decisions 是数组，每段多图填 scene_starts（连续幕起帧）、mode（full_screen/lecturer_sequential/split_scenes）、relationship（comparison/listing）、detail（normal/high）、reason。全屏同屏多图用互不重叠的等大槽位，每图 caption_layer_id 对应可见文字。比例须在该项目版式计数的实测区间内，教学图可见宽至少 288px。原生出图优先用 CLI 可产的 3:2、2:3 或 1:1 槽位。
+plan.jump_reviews 按输入 joins 的 ID 填 {status:confirmed/continuous/pending,observation,exception?}。用附带的相邻原片核对，比较人物在完整画面中的横纵位置。输入 known_jump_reviews 是与本轮粗剪指纹绑定的人工确认点。实际跳帧优先对齐全屏切换或可见的幕内变化，无覆盖时须有具体例外。pending 会阻断。不存在的接点不填。
+draft 另含 fonts（若有候选字体，title、body 必须选择输入中的有效 ID）。每幕 draft 填 start（start_frame/30）、title、sample_ref（使用实际输入参考编号）、visual_mode、layers。每层须有 kind（text/image/rect/person）、x,y,w,h,opacity。文字再含 role（title/body/label/package）、text,size,weight,color,align,line_height。图片给 source，包装只用输入 assets 中登记的标识。人物是 kind:person；用人物背景串讲，知识点用侧板或全屏。有背景板时用人物收束；若背景对应样片是讲师开场，则保留讲师开场；有可复用姓名条时按规定置于讲师图层上方。
+如需幕内变化，加 draft.scenes[].mid_changes:[{frame,trigger,description,layers:[{layer_id,after:{x,y,w,h,opacity 中参与变化的字段}}]}]。正文与口播先后须一致。不要做成整页截图或在设计稿内加转场。
+对照实际 packaging 的分图（P 编号）选用已登记底板。按同类样片的实际用色与色块覆盖量组织标题、要点与编号。浅底包装用实样的轻描边、胶囊和小标记，勿用大面积深色替代。讲师头顶须完整，按画布或出镜框内沿保留上方空间，前景取景已裁掉的部分先修正再排。实际暗色占比、配色覆盖和讲师前景会在渲染后校验。有 prior 时，修改意见未涉及的图像内容、构图及槽位按原字段照录，这样可以重用原图。单幕退改有从 0 开始的 target_index。保持幕数、起帧和其他幕 JSON 原样，只改目标幕。若调整会波及其他幕或时间，请在 note 提示整课退改。"""
+
+REVIEW = """逐幕对照提供的项目样片和实际渲染画面，独立核验整课配图。只回 JSON，version:1,task:storyboard_review。
+返回 approved（布尔值）、note、design_issues（待改问题的文字数组）、sample_review（按 scenes 顺序逐幕填 {scene_id,sample_ref,approved,note}；每条 note 描述实见关系）、common_rule_review（逐条输入规则填 {rule_id,status:adopted/exception/not_applicable,note,scene_ids}）、project_rule_exceptions（只针对本轮测量违例，逐项 {rule_id,scene_id,reason}）。
+返回 image_review:{consistent:boolean,note:string,items:[{image_id,scene_ids,accepted:boolean,note:string}]}。用带编号的实际配图联系图逐幅检查媒介、光照、色调、细节和构图，并跨图核对同课风格约束。逐幅 note 应描述可见证据，风格统一不等于教学内容正确；不合格就拒绝并指出具体不一致。无配图时 items=[] 并说明，不冒充已核对多图。
+有 prior_feedback 时提供 learning，逐项 {issue,cause,change,next_check,rule,applies_when}，将修改整理成下一课可复用规则。只能声明从所附画面看得出的结论。程序门禁与人工审核继续独立执行。"""
+
+
+def agent_instruction(task):
+    return PLAN if task == 'storyboard_plan' else REVIEW
+
+
+def check_request(project, lesson, options):
+    from production_agent_flow import require_inputs
+    from production_agent_policy import active
+    from production_layered_design import basis
+    if not active(project):
+        raise ValueError('当前项目未启用分层制作流程')
+    if options.get('basis') != basis(project, lesson):
+        raise ValueError('课节、素材或设计稿已变化，请刷新后重新提交')
+    require_inputs(project, lesson)
+    if any(scene.get('locked') for scene in lesson['scenes']):
+        raise ValueError('当前课节有锁定画面，请先核对锁定状态')
+    target = options.get('scene_id')
+    prior = (lesson.get('layered_design') or {}).get('storyboard_review')
+    if target and (not prior or target not in {scene['id'] for scene in lesson['scenes']}):
+        raise ValueError('该画面暂无可逐幕重算的配图计划，请改用整课重算')
+    if options.get('feedback'):
+        checked_text(options['feedback'], '本次修改意见')
+
+
+def prior_version(lesson):
+    data = lesson.get('layered_design') or {}
+    if not data.get('storyboard_review'):
+        return None
+    folder = Path(data['folder'])
+    return {'plan': read(folder / 'storyboard-plan.json'), 'draft': read(folder / 'draft.json'), 'folder': folder}
+
+
+def contact_frames(rows, folder, prefix, columns=3, limit=6):
+    """Make labelled visual inputs without sending file paths to the reviewing model."""
+    result = []
+    width, height = (720, 445) if columns == 2 else (480, 310)
+    font = ImageFont.load_default(size=20)
+    for start in range(0, len(rows), limit):
+        page = rows[start:start + limit]
+        canvas = Image.new('RGB', (columns * width, ((len(page) + columns - 1) // columns) * height), '#f5f7fb')
+        draw = ImageDraw.Draw(canvas)
+        for i, row in enumerate(page):
+            x, y = (i % columns) * width, (i // columns) * height
+            with Image.open(row['path']) as img:
+                pic = ImageOps.contain(img.convert('RGB'), (width - 8, height - 40))
+                canvas.paste(pic, (x + (width - pic.width) // 2, y + 5))
+            draw.text((x + 8, y + height - 36), row['id'], fill='#1f2937',font=font)
+        path = folder / f'{prefix}-{start // limit + 1:02d}.jpg'
+        canvas.save(path, quality=91)
+        result.append({'frame_id': path.stem, 'path': str(path), 'order': [row['id'] for row in page]})
+    return result
+
+
+def curated_payload(payload):
+    # Transport still receives attachment paths. Only inventory IDs and roles go in the text prompt.
+    return {**payload, 'frames': [{k: item[k] for k in ('frame_id', 'order')} for item in payload['frames']]}
+
+
+def known_jump_reviews(lesson, joins):
+    existing = lesson.get('confirmed_rough_jumps') or {}
+    if existing.get('rough_signature') != (lesson.get('rough_audio') or {}).get('signature'):
+        return {}
+    return {key: {'status': 'confirmed', 'observation': reason, 'source': 'human_review'}
+            for key, reason in existing.get('points', {}).items()
+            if key in {join['id'] for join in joins} and isinstance(reason, str) and reason.strip()}
+
+
+def plan_proposal(store, project, lesson, folder, context, job, previous, target, route, progress, work):
+    from production_layered_design import lesson_timing
+    from production_storyboard_p1 import style_identity
+    timing = lesson_timing(lesson)
+    frame_map = context['storyboard_p1']
+    refs = [f for f in context['sample_frames'] if Path(f['path']).is_file()]
+    # Keep each represented mode first, then include additional references across the lesson.
+    firsts = {mode: next(f for f in refs if f.get('mode') == mode) for mode in dict.fromkeys(f.get('mode') for f in refs)}
+    sample_refs = list(firsts.values())
+    sample_refs += [f for f in refs if f not in sample_refs][:12]
+    attachments = [{'id': f['id'], 'path': f['path']} for f in sample_refs]
+    joins = source_join_evidence(lesson['assets']['main_video']['path'], frame_map['joins'], folder)
+    frames = contact_frames(attachments, work, '项目样片')
+    packaging = [{**row, 'id':f'P{i:02d}'} for i, row in enumerate(context['packaging_choices'], 1)
+                 if Path(row['preview']).is_file()]
+    frames += contact_frames([{'id':p['id'],'path':p['preview']} for p in packaging], work, '实际底板')
+    for name, pair in joins.items():
+        frames.extend(contact_frames([{'id': f'{name}-{label}', 'path': pair[label]['path']} for label in ('before', 'after')],
+                                     work, name, columns=2, limit=2))
+    capacity = frame_map['capacity_basis']
+    skin = frame_map['skin']
+    assessment = None
+    if skin and skin.get('image_style') != '待后续确认':
+        assessment = style_identity(skin)
+    payload = {
+        'lesson': lesson['name'], 'duration_frames': round(timing['duration'] * FPS),
+        'transcript': context['transcript'],
+        'words': [[round(w['start'] * FPS), round(w['end'] * FPS), w.get('display') or w.get('text')] for w in timing['words']],
+        'references': [{k: f.get(k) for k in ('id', 'second', 'mode')} for f in sample_refs],
+        'frames': frames, 'known_jump_reviews': known_jump_reviews(lesson, frame_map['joins']),
+        'joins': frame_map['joins'], 'visual_candidates': frame_map['visual_candidates'],
+        'capacity': {key: value['range'] for key, value in capacity['groups'].items()},
+        'layout_regions': context['regions'], 'style': assessment,
+        'fonts': {key: {k: f[k] for k in ('family', 'name', 'role') if k in f}
+                  for key, f in context['fonts'].items()},
+        'assets': list(context['assets']), 'according_to_ppt': context['according_to_ppt'],
+        'packaging': [{key:p[key] for key in ('id','source','role','name')} for p in packaging],
+        'opening_namebar': context['reusable_namebar'], 'teacher_ending': context['teacher_ending'],
+        'rules': context['production_rules'], 'feedback': job['options'].get('feedback') or (previous or {}).get('feedback'),
+    }
+    payload['skeletons'] = {key: {k: row.get(k) for k in ('version', 'mode', 'content_type', 'slots', 'applies')}
+                            for key, row in frame_map['skeletons'].items()}
+    if previous:
+        payload.update(prior={'plan': previous['plan'], 'draft': {key: value for key, value in previous['draft'].items()
+                                                                 if key in ('scenes', 'fonts')}},
+                       target_index=target)
+    return invoke(store.folder(project['id']), work / '反重力规划', 'storyboard_plan',
+                  payload, progress, selection=route)
+
+
+def scope_revision(plan, draft, previous, index):
+    if index is None:
+        return plan, draft
+    for key, current in (('plan', plan), ('draft', draft)):
+        old = previous[key]['scenes']
+        rows = current.get('scenes')
+        if not isinstance(rows, list) or len(rows) != len(old):
+            raise ValueError('单幕退改涉及分镜切分，请使用整课退改')
+        clock = 'start_frame' if key == 'plan' else 'start'
+        if any(not isinstance(row, dict) or row.get(clock) != old[i][clock] for i, row in enumerate(rows)):
+            raise ValueError('单幕退改涉及时间切分，请使用整课退改')
+        # Only adopt the target row. Retained scenes and their shared timing data come from the prior version.
+        current['scenes'] = [row if i == index else deepcopy(old[i]) for i, row in enumerate(rows)]
+    if any(plan.get(key, []) != previous['plan'].get(key, []) for key in ('multi_image_decisions', 'jump_reviews')):
+        raise ValueError('单幕退改涉及多图组或跳帧处理，请使用整课退改')
+    if draft.get('fonts', {}) != previous['draft'].get('fonts', {}):
+        raise ValueError('单幕退改涉及整课字体，请使用整课退改')
+    return plan, draft
+
+
+def check_before_images(draft, locked, context, timing):
+    from production_layered_design import (checked_layer, sample_style_rows, selected_fonts,
+                                           validate_spoken_order, verify_opening_namebar, verify_teacher_ending)
+    rows = draft.get('scenes')
+    if not isinstance(rows, list) or len(rows) != len(locked['scenes']) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError('配图计划与实际分镜不对应')
+    selected_fonts(draft, context['fonts'])
+    sample_style_rows(rows, context)
+    verify_opening_namebar(rows, context)
+    verify_teacher_ending(rows, context)
+    starts = []
+    for row, planned in zip(rows, locked['scenes'], strict=True):
+        at = row.get('start')
+        if (type(at) not in (int, float) or abs(at * FPS - planned['start_frame']) > .06
+                or row.get('visual_mode') != planned['visual_mode']):
+            raise ValueError('分镜时点或版式与锁定方案不一致')
+        starts.append(planned['start_frame'] / FPS)
+        layers = deepcopy(row['layers'])
+        for image in planned['images']:
+            key = image.get('layer_id')
+            if type(key) is not int or not 1 <= key <= len(layers) or layers[key - 1].get('kind') != 'image':
+                raise ValueError('配图计划须与实际图片图层一一对应')
+            layer = layers[key - 1]
+            if [layer.get(k) for k in ('x', 'y', 'w', 'h')] != image['slot']:
+                raise ValueError('计划槽位与分镜图层尺寸不一致')
+            if image['origin'] == 'generated':
+                layer['source'] = 'illustration:planned'
+        for index, layer in enumerate(layers, 1):
+            checked_layer(layer, index, {*context['assets'], 'person', 'illustration:planned'})
+    validate_spoken_order(rows, starts, timing['duration'], timing['words'])
+
+
+def attach_images(store, locked, draft, folder, previous, progress):
+    from production_storyboard_images import generate
+    destination = folder / 'illustrations'
+    destination.mkdir(exist_ok=True)
+    receipts = {}
+    cached = {}
+    for status in sorted((folder / 'image-jobs').glob('*/attempt-*/生图回执.json')):
+        receipt = read(status)
+        file = status.with_name('原图.png')
+        if receipt.get('status') == 'passed' and file.is_file() and receipt['image_sha256'] == file_sha(file):
+            cached[receipt['prompt_sha256']] = file, receipt
+    if previous:
+        for source, receipt in previous['draft']['storyboard_p1']['image_receipts'].items():
+            file = previous['folder'] / 'illustrations' / Path(source).name.split(':')[-1]
+            if file.is_file() and receipt.get('image_sha256') == file_sha(file):
+                cached[receipt['prompt_sha256']] = (file, receipt)
+    for idx, (row, actual) in enumerate(zip(locked['scenes'], draft['scenes'], strict=True), 1):
+        layers = actual.get('layers')
+        if not isinstance(layers, list):
+            raise ValueError('分镜草稿须提供可编辑图层')
+        for item in row['images']:
+            if item['origin'] != 'generated':
+                continue
+            lid = item.get('layer_id')
+            if type(lid) is not int or not 1 <= lid <= len(layers) or layers[lid - 1].get('kind') != 'image':
+                raise ValueError('生成图必须绑定同幕实际图片图层')
+            name = f's{idx:03d}-l{lid:02d}.png'
+            source = 'illustration:' + name
+            layers[lid - 1]['source'] = source
+            path = destination / name
+            if item['prompt_sha256'] in cached:
+                previous_file, receipt = cached[item['prompt_sha256']]
+                if previous_file != path:
+                    copy2(previous_file, path)
+                receipts[source] = {**receipt, 'reused': True}
+            else:
+                progress('storyboard_images', f'正在生成第 {idx} 幕配图')
+                image_work = folder / 'image-jobs' / Path(name).stem
+                attempts = len(list(image_work.glob('attempt-*')))
+                receipts[source] = generate(item, image_route(store.directory), image_work / f'attempt-{attempts + 1:02d}', path)
+    draft['storyboard_p1'] = {'plan_digest': locked['digest'], 'image_receipts': receipts}
+    return receipts
+
+
+def image_review(answer, expected):
+    report = answer['image_review']
+    rows = report.get('items')
+    if type(report.get('consistent')) is not bool or not isinstance(rows, list):
+        raise ValueError('同课配图审核须给出整体一致性和逐图结果')
+    note = checked_text(report.get('note'), '同课配图审核的可见依据')
+    if len(rows) != len(expected) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError('配图审核没有覆盖整课实际使用的每张图')
+    remaining = set(expected)
+    for row in rows:
+        key = row.get('image_id')
+        if (not isinstance(key, str) or key not in remaining or row.get('scene_ids') != expected[key]['scene_ids']
+                or type(row.get('accepted')) is not bool):
+            raise ValueError('配图审核引用了错误或重复的图片／分镜')
+        checked_text(row.get('note'), '逐图审核的实际画面依据')
+        remaining.remove(key)
+    passed = report['consistent'] and all(row['accepted'] for row in rows)
+    return {'status': 'passed' if expected and passed else 'blocked' if expected else 'no_images',
+            'note': note, 'items': [{**expected[row['image_id']], 'accepted': row['accepted'], 'note': row['note'].strip()}
+                                    for row in rows]}
+
+
+def review_render(store, project, folder, context, manifest, route, feedback, progress, work):
+    from production_storyboard_p1 import teaching_layers
+    refs = {row['id']: row for row in context['sample_frames']}
+    scenes = []
+    expected = {}
+    attachments = []
+    used_refs = set()
+    for scene in manifest['scenes']:
+        plan = scene['plan']
+        sid = scene['id']
+        ref = plan['sample_ref']
+        scenes.append({'scene_id': sid, 'sample_ref': ref, 'scene': plan['scene'],
+                       'image_reason': plan['storyboard_p1']['planning']['reason']})
+        attachments.append({'id': sid, 'path': plan['composition_preview']['path']})
+        if ref not in used_refs:
+            attachments.append({'id': ref, 'path': refs[ref]['path']})
+            used_refs.add(ref)
+        for layer in teaching_layers(plan['layers']):
+            identity = file_sha(layer['path'])
+            existing = next((row for row in expected.values() if row['sha256'] == identity), None)
+            if existing:
+                if sid not in existing['scene_ids']:
+                    existing['scene_ids'].append(sid)
+                continue
+            key = f'I{len(expected) + 1:03d}'
+            expected[key] = {'image_id': key, 'scene_ids': [sid], 'sha256': identity, 'path': layer['path']}
+    frames = contact_frames(attachments, work, '分镜与样片') + contact_frames(
+        [{'id': key, 'path': value['path']} for key, value in expected.items()], work, '整课配图')
+    rules = context['production_rules']
+    payload = {'frames': frames, 'scenes': scenes, 'rules': rules, 'prior_feedback': feedback,
+               'image_ids': [{k: value[k] for k in ('image_id', 'scene_ids')} for value in expected.values()],
+               'checks': read(folder / 'rule-checks.json')['project'],
+               'style': read(folder / 'storyboard-plan.lock.json')['style']}
+    answer = invoke(store.folder(project['id']), work / '反重力审核', 'storyboard_review',
+                    payload, progress, selection=route)
+    visual = image_review(answer, expected)
+    write(work / '视觉审核核验.json', visual)
+    return answer, visual
+
+
+def execute(service, job, project, lesson, work, progress):
+    from production_layered_design import (lesson_timing, lock_session_image_plan, prepare, publish, render_session)
+    store = service.store
+    options = job['options']
+    check_request(project, lesson, options)
+    route = required_route('storyboard_plan', store.directory)
+    prior = prior_version(lesson)
+    target = next((i for i, s in enumerate(lesson['scenes']) if s['id'] == options.get('scene_id')), None)
+    prep = prepare(store, project, lesson, according_to_ppt=options['according_to_ppt'],
+                   session_id=job['id'], storyboard_job=job['id'])
+    folder = Path(prep['folder'])
+    context = read(folder / 'lesson-context.json')
+    rejected = folder / 'storyboard-rejected.json'
+    if rejected.is_file() and target is None:
+        prior = {**read(rejected), 'folder':folder}
+    run_count = len(list(work.glob('attempt-*')))
+    work = work / f'attempt-{run_count + 1:02d}'
+    work.mkdir()
+    progress('storyboard_plan', '正在根据样片、口播和粗剪生成分镜与配图计划')
+    result = plan_proposal(store, project, lesson, folder, context, job, prior, target, route, progress, work)
+    accepted = known_jump_reviews(lesson, context['storyboard_p1']['joins'])
+    if accepted:
+        proposed = result['plan'].get('jump_reviews') or {}
+        write(work / '跳帧意见核对.json', {'agent': proposed, 'confirmed': accepted})
+        result['plan']['jump_reviews'] = {**proposed, **{
+            key: {**proposed.get(key, {}), **row} for key, row in accepted.items()}}
+    plan, draft = scope_revision(result['plan'], result['draft'], prior, target)
+    write(folder / 'storyboard-plan.json', plan)
+    # Agent receipt binds the automated authoring session without simulating a manually registered Codex thread.
+    write(folder / 'storyboard-agent.json', {'job': job['id'], 'plan_agent': provenance(result)})
+    locked = lock_session_image_plan(store, folder)
+    check_before_images(draft, locked, context, lesson_timing(lesson))
+    receipts = attach_images(store, locked, draft, folder, prior, progress)
+    write(folder / 'draft.json', draft)
+    progress('storyboard_render', '正在渲染并检查每幕容量、图文比例与跳帧')
+    render_session(store, folder)
+    manifest = read(folder / 'manifest.json')
+    progress('storyboard_review', '正在审核实际渲染和同课配图风格')
+    review, visual = review_render(store, project, folder, context, manifest, route, options.get('feedback'), progress, work)
+    if not review['approved'] or visual['status'] == 'blocked':
+        issues = review.get('design_issues') or []
+        note = checked_text(review.get('note'), '退改原因')
+        write(rejected, {'plan':plan,'draft':draft,'feedback':note,'review':provenance(review)})
+        job['result']={'visual_review':visual['status'],'issues':[item for item in issues if isinstance(item,str)][:20]}
+        raise ValueError('设计 Agent 打回本版，按审核意见退改重算：' + note)
+    receipt = {'job': job['id'], 'plan_agent': provenance(result), 'review_agent': provenance(review),
+               'visual': visual, 'manifest_digest': manifest['digest']}
+    write(folder / 'storyboard-agent.json', receipt)
+    write(folder / 'review.json', {**review, 'manifest_digest': manifest['digest'],
+          'scene_ids': [s['id'] for s in manifest['scenes']],
+          'imagegen': {'status': 'used' if receipts else 'skipped', 'sources': list(receipts),
+                       'note': '已按锁定提示词登记 Codex 原图' if receipts else '本版按教学理由使用已有素材或纯文'},
+          'model': review['selected_model']})
+    with service.lock, store.lock:
+        progress('storyboard_publish', '正在登记新版待审设计稿')
+        current = store.load(project['id'])
+        job['result'] = publish(store, current, store.lesson(current, lesson['id']), prep['id'], background_job=job['id'])
+    job['result']['visual_review'] = visual['status']
+
+
+def require_current(store, project, lesson):
+    from production_design_rules import check_snapshot
+    from production_layered_design import checked_context, lesson_timing, session_image_plan
+    from production_media import fingerprint
+    design = lesson.get('layered_design') or {}
+    if lesson.get('storyboard_rework'):
+        raise ValueError('已退回重算，请先审核回传的新设计稿')
+    receipt = design.get('storyboard_review')
+    if not receipt:
+        return
+    folder = store.owned_path(project['id'], design['folder'])
+    try:
+        saved = read(folder / 'session.json')
+        manifest = read(folder / 'manifest.json')
+        proof = manifest['storyboard_p1']
+        context = checked_context(folder, saved)
+        check_snapshot(store.directory, project, lesson, saved, context.get('production_rules'))
+        locked = session_image_plan(store, project, lesson, lesson_timing(lesson), folder)
+        from production_layered_design import library_digest, packaging_digest
+        if saved.get('library_digest') != library_digest(project, lesson) or saved.get('packaging_digest') != packaging_digest(project):
+            raise ValueError('项目素材或包装已更新，请重算设计稿')
+        if (proof.get('status') != 'passed' or receipt['manifest_digest'] != manifest['digest'] or
+                digest({key: manifest[key] for key in ('session', 'scenes', 'storyboard_p1')}) != manifest['digest']
+                or receipt['design_signature'] != current_design_signature(lesson)
+                or proof['plan_digest'] != locked['digest']
+                or proof['draft_digest'] != digest(read(folder / 'draft.json'))):
+            raise ValueError('分镜依据或待审版本已修改，请重算设计稿')
+        verify_evidence(proof, folder, require_visual=True)
+        for image in receipt['visual']['items']:
+            if file_sha(store.owned_path(project['id'], image['path'])) != image['sha256']:
+                raise ValueError('审核时使用的教学图片已变化，请重算设计稿')
+        for scene in lesson['scenes']:
+            png = scene['plan']['storyboard_p1']['rendered_preview']
+            if file_sha(store.owned_path(project['id'], png['path'])) != png['sha256']:
+                raise ValueError('已审核的分镜预览文件变化，请重算设计稿')
+            for layer in scene['plan']['layers']:
+                if layer.get('path') and fingerprint(layer['path']) != layer.get('fingerprint'):
+                    raise ValueError('设计稿的图层素材已变化，请重算设计稿')
+    except (OSError, KeyError, TypeError) as exc:
+        raise ValueError('找不到完整的配图或跳帧审核证据，请重算设计稿') from exc

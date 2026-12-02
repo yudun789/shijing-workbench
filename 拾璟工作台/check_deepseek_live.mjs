@@ -1,0 +1,11 @@
+import {createRequire} from 'node:module';import {writeFileSync} from 'node:fs';import {join} from 'node:path';
+const require=createRequire('C:/Users/admin/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/package.json');const {chromium}=require('playwright');
+const audit=join(import.meta.dirname,'核验记录/DeepSeek接入'),errors=[],failed=[];const browser=await chromium.launch({executablePath:'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+try{const page=await browser.newPage({viewport:{width:1440,height:1000}});page.on('pageerror',e=>errors.push(e.message));page.on('response',r=>{if(r.status()>=400)failed.push([r.status(),r.url()])});
+await page.goto('http://127.0.0.1:18744/production.html?project=cbf44d5b36d3453c&lesson=272a6af54b444e7c&tab=queue&rev=2.6-deepseek');await page.locator('#ai-deepseek-preset').waitFor();
+await page.locator('#ai-deepseek-preset').click();if(await page.locator('#provider-model').inputValue()!=='deepseek-flash'||await page.locator('#provider-format').inputValue()!=='deepseek'||await page.locator('#provider-endpoint').inputValue()!=='https://api.deepseek.com/chat/completions')throw Error('DeepSeek预设错误');
+if(await page.locator('#price-cached').inputValue()!=='0.04'||await page.locator('#provider-key').inputValue()!=='')throw Error('费用预设或密钥清理错误');
+await page.locator('#ai-single-cap').locator('xpath=ancestor::section[1]').screenshot({path:join(audit,'正式工作台_DeepSeek设置.png')});await page.locator('#provider-kind').locator('xpath=ancestor::section[1]').screenshot({path:join(audit,'正式工作台_DeepSeek表单.png')});
+await page.setViewportSize({width:390,height:844});const mobile=await page.evaluate(()=>({width:innerWidth,scroll:document.documentElement.scrollWidth}));await page.screenshot({path:join(audit,'正式工作台_手机设置.png')});
+await page.locator('[data-tab="design"]').click();await page.locator('#ai-content-current').waitFor();const scenes=await page.locator('[data-scene]').count();const r={preset:true,empty_key:true,read_only:true,scenes,mobile,errors,failed};writeFileSync(join(audit,'正式页面检查.json'),JSON.stringify(r,null,2));console.log(JSON.stringify(r));if(scenes!==37||mobile.scroll>390||errors.length||failed.length)process.exitCode=1;
+}finally{await browser.close()}

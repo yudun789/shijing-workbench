@@ -1,0 +1,38 @@
+import {createRequire} from 'node:module';import {writeFileSync} from 'node:fs';import {join} from 'node:path';
+const require=createRequire('C:/Users/admin/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/package.json');const {chromium}=require('playwright');
+const base='http://127.0.0.1:18747',audit=join(import.meta.dirname,'核验记录/API设置编辑修复'),errors=[];const browser=await chromium.launch({executablePath:'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+try{
+ const page=await browser.newPage({viewport:{width:1440,height:1000}});page.on('pageerror',e=>errors.push(e.message));
+ const state=async()=>{const r=await page.request.get(base+'/api/production-state?project=abc');return r.json()};
+ const post=async data=>{const s=await state();const r=await page.request.post(base+'/api/production',{data:{project_id:'abc',lesson_id:'lesson',expected_revision:s.project.revision,expected_online_ai_revision:s.online_ai_revision,...data}});if(!r.ok())throw Error(await r.text());return r.json()};
+ const eq=async(id,value)=>page.waitForFunction(({id,value})=>document.getElementById(id)?.value===value,{id,value},{timeout:5000});
+ const saved=async(group)=>page.waitForFunction(g=>document.querySelector('#queue-settings-status-'+g)?.textContent.includes('已保存'),group);
+ await page.goto(base+'/production.html?project=abc&lesson=lesson&tab=queue');await page.locator('#provider-model').waitFor();
+ if(!await page.locator('.saved-api-config').innerText().then(t=>t.includes('deepseek-flash')&&t.includes('已在本机加密保存')))throw Error('缺少已保存摘要');
+ await page.locator('#provider-details').evaluate(e=>e.open=false);await page.waitForTimeout(4500);if(await page.locator('#provider-details').evaluate(e=>e.open))throw Error('自动刷新改变折叠状态');
+ await page.locator('#edit-saved-provider').click();await page.locator('#price-in').fill('3.21');await page.locator('#price-out').fill('9.87');await page.locator('#price-out').evaluate(e=>e.blur());
+ await page.waitForTimeout(4800);await eq('price-in','3.21');await eq('price-out','9.87');if(!await page.locator('#provider-details').evaluate(e=>e.open))throw Error('自动刷新折叠了编辑区');
+ await page.locator('#ai-stage-content').uncheck();await page.locator('#save-provider').click();await saved('provider');await eq('price-in','3.21');if(await page.locator('#ai-stage-content').isChecked())throw Error('保存API丢失了制作环节草稿');
+ if(!await page.locator('.saved-api-config').innerText().then(t=>t.includes('3.21')&&t.includes('9.87')))throw Error('保存后摘要未回填');
+ await page.locator('#price-cached').fill('100');await page.locator('#save-provider').click();await page.waitForFunction(()=>document.querySelector('#queue-settings-status-provider')?.classList.contains('settings-error'));await eq('price-cached','100');if(await page.locator('#save-provider').isDisabled())throw Error('校验失败后不能修改');
+ await page.locator('#price-cached').fill('0.04');await page.locator('#price-in').fill('3.22');await post({action:'settings',budget:6});await page.locator('#save-provider').click();await saved('provider');await eq('price-in','3.22');
+ await page.locator('#price-in').fill('3.23');await post({action:'provider',kind:'text',api_style:'deepseek',model:'deepseek-flash',endpoint:'https://api.deepseek.com/chat/completions',input_per_million:3.24,output_per_million:9.87,cached_input_per_million:.04});await page.locator('#save-provider').click();await page.waitForFunction(()=>document.querySelector('#queue-settings-status-provider')?.textContent.includes('另一处'));await eq('price-in','3.23');
+ await page.locator('#discard-settings-provider').click();await eq('price-in','3.24');if(await page.locator('#ai-stage-content').isChecked())throw Error('丢弃单组草稿影响了另一组');
+ await page.locator('#project-budget').fill('7');await page.locator('#lesson-budget').fill('1.5');await page.locator('#save-budgets').click();await saved('budgets');await eq('project-budget','7');await eq('lesson-budget','1.5');
+ await page.locator('#save-production-ai').click();await saved('stages');if(await page.locator('#ai-stage-content').isChecked())throw Error('环节设置没有保存');
+ await page.locator('#online-prompt').fill('只保留在内存的请求草稿');await page.locator('#price-in').fill('3.25');await page.locator('[data-tab="project_rules"]').click();await page.locator('[data-tab="queue"]').click();await eq('price-in','3.25');await eq('online-prompt','只保留在内存的请求草稿');
+ await page.locator('#discard-settings-provider').click();await page.locator('#discard-settings-request').click();
+ await page.reload();await page.locator('#provider-model').waitFor();await eq('price-in','3.24');await eq('project-budget','7');if(await page.locator('#ai-stage-content').isChecked())throw Error('重开丢失已保存开关');await eq('provider-key','');
+ const after=await state();if(after.project.calls.length)throw Error('保存设置触发了调用');
+ const created=await post({action:'create',name:'新项目继承验证'});
+ const second=await post({action:'add_lesson',project_id:created.id,name:'新课'});
+ await page.reload();
+ await page.locator('#project-select').selectOption(created.id);
+ await page.waitForFunction(()=>document.querySelector('#project-name')?.textContent==='新项目继承验证');
+ await eq('provider-model','deepseek-flash');await eq('price-in','3.24');await eq('provider-key','');await eq('project-budget','');await eq('lesson-budget','');
+ await page.locator('#project-budget').fill('4');await page.locator('#lesson-budget').fill('2');await page.locator('#save-budgets').click();await saved('budgets');
+ const newState=await page.request.get(base+'/api/production-state?project='+created.id).then(r=>r.json());
+ if(newState.project.budget!==4||newState.project.lessons.find(l=>l.id===second.lessons[0].id).budget!==2||(await state()).project.budget!==7)throw Error('额度没有按项目或课节隔离');
+ await page.locator('.saved-api-config').screenshot({path:join(audit,'保存摘要.png')});await page.locator('#provider-details').screenshot({path:join(audit,'编辑与保存反馈.png')});await page.setViewportSize({width:390,height:844});const mobile=await page.evaluate(()=>({width:innerWidth,scroll:document.documentElement.scrollWidth}));await page.screenshot({path:join(audit,'手机设置.png')});if(mobile.scroll>390)throw Error('手机横向溢出');
+ const result={polling_preserves_drafts:true,details_state_preserved:true,saved_values_visible:true,editable_after_save:true,failed_save_retains_input:true,independent_groups:true,revision_drift_merge:true,conflicting_config_protected:true,drafts_across_tabs:true,reload_persisted:true,shared_connection:true,independent_budgets:true,no_paid_calls:true,mobile,errors};writeFileSync(join(audit,'页面检查.json'),JSON.stringify(result,null,2));if(errors.length)throw Error(JSON.stringify(errors));console.log(JSON.stringify(result));
+}finally{await browser.close()}

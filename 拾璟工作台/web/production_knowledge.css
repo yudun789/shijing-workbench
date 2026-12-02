@@ -1,0 +1,47 @@
+.project-knowledge {
+ --knowledge-line: #d2deed;
+ display: grid;
+ grid-template-columns: minmax(18rem, 1fr) minmax(22rem, 1.2fr);
+ gap: 20px;
+ align-items: start;
+}
+.project-knowledge .panel { margin: 0; min-width: 0; }
+.project-knowledge h2 { margin-bottom: 6px; }
+.project-knowledge label { display: block; margin-block: 8px; }
+.project-knowledge input[type="checkbox"] { width: auto; margin-inline-end: 6px; }
+.project-knowledge .knowledge-document {
+ margin: 12px 0 0;
+ padding: 12px 14px;
+ max-height: 28rem;
+ overflow: auto;
+ white-space: pre-wrap;
+ overflow-wrap: anywhere;
+ font: inherit;
+ line-height: 1.65;
+ background: #f4f7fb;
+ border: 1px solid var(--knowledge-line);
+ border-radius: 7px;
+}
+.project-knowledge fieldset { margin: 12px 0; border: 1px solid var(--knowledge-line); border-radius: 7px; }
+.project-knowledge details { margin-top: 12px; }
+.knowledge-log, .workflow-session-list { list-style: none; padding: 0; margin: 12px 0; }
+.knowledge-log li, .workflow-session-row {
+ padding: 12px 0;
+ border-top: 1px solid #d2deed;
+}
+.knowledge-log li button { margin-inline-start: 8px; }
+.workflow-session-row {
+ display: grid;
+ grid-template-columns: minmax(10rem, .8fr) minmax(0, 2fr) auto;
+ gap: 12px;
+ align-items: start;
+}
+.workflow-session-row p { margin: 4px 0; overflow-wrap: anywhere; }
+.workflow-session-row button { justify-self: start; }
+.session-stage { display: inline-block; padding: 3px 9px; border-radius: 5px; background: #e8effd; color: #23354b; }
+@media (max-width: 900px) {
+ .project-knowledge { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 600px) {
+ .workflow-session-row { grid-template-columns: minmax(0, 1fr); }
+}

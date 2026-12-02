@@ -1,0 +1,1 @@
+window.PROPOSAL_DATA={"scenes": [{"id": "X-S01", "title": "汽车试验学", "image": "X-S01.jpg"}, {"id": "X-S02", "title": "绪论学习内容", "image": "X-S02.jpg"}, {"id": "X-S03", "title": "汽车试验概述", "image": "X-S03.jpg"}, {"id": "X-S04", "title": "评价汽车的各项指标", "image": "X-S04.jpg"}, {"id": "X-S05", "title": "汽车的体检", "image": "X-S05.jpg"}, {"id": "X-S06", "title": "验证与优化", "image": "X-S06.jpg"}]};

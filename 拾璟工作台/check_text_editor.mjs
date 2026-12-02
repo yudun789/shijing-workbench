@@ -1,0 +1,41 @@
+import {createRequire} from 'node:module';
+import {readFileSync,writeFileSync} from 'node:fs';
+import {resolve} from 'node:path';
+import assert from 'node:assert/strict';
+const require=createRequire('C:/Users/admin/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/package.json');
+const {chromium}=require('playwright');const out=resolve('核验记录/多选文字与自然描述');
+const fixture=JSON.parse(readFileSync(resolve(out,'fixture.json'),'utf8'));const {pid,lid,sid}=fixture;
+const url=`http://127.0.0.1:18744/production.html?project=${pid}&lesson=${lid}&tab=design`;
+const browser=await chromium.launch({headless:true,executablePath:'C:/Program Files/Google/Chrome/Application/chrome.exe',args:['--use-fake-ui-for-media-stream','--use-fake-device-for-media-stream','--use-file-for-fake-audio-capture='+fixture.fake_microphone_audio]});
+const errors=[],bad=[];let checks=[];
+try{
+ const context=await browser.newContext({viewport:{width:1536,height:1100},permissions:['microphone']});const page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));page.on('response',r=>{if(r.status()>=400)bad.push({url:r.url(),status:r.status()})});
+ const snapshot=async()=>fetch('http://127.0.0.1:18744/api/production-state?project='+pid).then(r=>r.json()).then(s=>s.project);
+ const nodes=d=>d.lessons[0].scenes[0].plan.layout.nodes;
+ const action=async fn=>{const pending=page.waitForResponse(r=>r.url().endsWith('/api/production')&&r.request().method()==='POST');await fn();const response=await pending;const d=await response.json();assert(response.ok(),JSON.stringify(d));if(d.revision)await page.waitForFunction(rev=>document.querySelector('#save-state').textContent.includes('版本 '+rev),d.revision);return d};
+ await page.goto(url);await page.locator('[data-select-paragraph="0"]').waitFor();
+ await page.locator('[data-select-paragraph="0"]').check();await page.locator('[data-select-paragraph="1"]').check();assert.equal(await page.locator('.body-item.selected').count(),2);
+ const before=await snapshot();await page.locator('#design-canvas').scrollIntoViewIfNeeded();const hit=await page.locator('[data-body-id="0"] text').first().boundingBox();
+ await action(async()=>{await page.mouse.move(hit.x+15,hit.y+12);await page.mouse.down();await page.mouse.move(hit.x+35,hit.y+25,{steps:4});await page.mouse.up()});
+ const moved=await snapshot();const a=nodes(before),b=nodes(moved);assert(Math.abs((b[0].x-a[0].x)-(b[1].x-a[1].x))<.01);assert(b[0].x>a[0].x);assert.deepEqual(b[2],a[2]);checks.push('two_selected_paragraphs_drag_together_without_moving_third');
+ await action(()=>page.locator('[data-paragraph-align="right"]').click());const aligned=nodes(await snapshot());assert.equal(aligned[0].x+aligned[0].w,aligned[1].x+aligned[1].w);checks.push('selected_paragraphs_right_align');
+ await action(()=>page.locator('#undo-scene').click());assert.deepEqual(nodes(await snapshot()),b);checks.push('alignment_undo_is_one_action');
+ const text=page.locator('[data-body-id="0"] text').first();await text.dblclick();await page.locator('.inline-text').fill('第一段');await page.locator('.inline-text').press('Enter');await page.locator('.inline-text').pressSequentially('手动换行');
+ await action(()=>page.locator('.inline-text').press('Control+Enter'));
+ assert.equal(nodes(await snapshot())[0].text,'第一段\n手动换行');checks.push('actual_enter_creates_saved_manual_line_break');
+ await page.locator('#instruction').fill('正文字间距大一点');await action(()=>page.locator('#apply-instruction').click());let d=await snapshot();
+ assert.equal(nodes(d)[0].letter_spacing,1);assert.equal(nodes(d)[1].letter_spacing,1);assert.equal(nodes(d)[2].letter_spacing,undefined);assert.equal(nodes(d)[0].font_size,40);checks.push('natural_description_updates_selected_tracking_without_font_resize');
+ await page.locator('#paragraph-leading').fill('1.6');await action(()=>page.locator('#save-paragraph-style').click());assert.equal(nodes(await snapshot())[0].line_height,1.6);checks.push('line_spacing_control_and_selection_survive_save');
+ await page.reload();await page.locator('[data-select-paragraph="0"]').waitFor();await page.locator('[data-select-paragraph="0"]').check();await page.locator('[data-select-paragraph="1"]').check();
+ d=await snapshot();assert.equal(nodes(d)[0].text,'第一段\n手动换行');assert.equal(nodes(d)[0].letter_spacing,1);checks.push('reload_preserves_breaks_and_styles');
+ await page.screenshot({path:resolve(out,'多选文字_桌面.png'),fullPage:true});await page.setViewportSize({width:390,height:844});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390);await page.screenshot({path:resolve(out,'多选文字_手机.png'),fullPage:true});await page.setViewportSize({width:1536,height:1100});
+ await page.locator('#instruction').fill('');const preVoice=await snapshot();await page.locator('#record-instruction').click();await page.waitForFunction(()=>document.querySelector('#voice-instruction-state').textContent.includes('录音中'));
+ await new Promise(resolve=>setTimeout(resolve,5200));const voice=await action(()=>page.locator('#record-instruction').click());console.log(JSON.stringify({voice_job:voice.id,status:'offline_voice_check_running'}));
+ let job;
+ for(let i=0;i<90;i++){const state=await fetch('http://127.0.0.1:18744/api/production-state').then(r=>r.json());job=state.jobs.find(j=>j.id===voice.id);if(job&&!['queued','running'].includes(job.status))break;await new Promise(resolve=>setTimeout(resolve,2000))}
+ assert.equal(job.status,'done',job.error);assert(job.result.text.length>0);assert(job.result.requires_user_apply);assert.deepEqual(await snapshot(),preVoice);checks.push('microphone_capture_local_asr_populates_text_without_applying');
+ await page.waitForFunction(()=>document.querySelector('#instruction').value.length>0);await page.screenshot({path:resolve(out,'本地语音_识别后待应用.png'),fullPage:true});
+ const real=await context.newPage();real.on('pageerror',e=>errors.push(e.message));await real.goto('http://127.0.0.1:18744/production.html?project=cbf44d5b36d3453c&lesson=272a6af54b444e7c&tab=design');await real.locator('[data-scene="X-S05"]').click();await real.locator('#select-all-text').click();assert.equal(await real.locator('.body-item.selected').count(),3);await real.screenshot({path:resolve(out,'真实项目_只读选择预览.png'),fullPage:true});
+ assert.deepEqual(errors,[]);assert.deepEqual(bad,[]);
+ const report={status:'passed',project_id:pid,scope:'isolated_technical_project_no_course_edits',checks,voice:{job_id:job.id,recognized_text:job.result.text,raw_media_uploaded:false,paid_calls:0,fixture_microphone_audio:true,physical_user_microphone_verified:false,requires_user_apply:true},errors,badResponses:bad};writeFileSync(resolve(out,'实际界面与语音检查.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));
+}finally{await browser.close()}

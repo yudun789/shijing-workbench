@@ -1,0 +1,35 @@
+import {createRequire} from 'node:module';
+import {readFileSync,writeFileSync} from 'node:fs';
+import {resolve} from 'node:path';
+import assert from 'node:assert/strict';
+const require=createRequire('C:/Users/admin/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/package.json');
+const {chromium}=require('playwright');
+const out=resolve('核验记录/项目规则与批量预览'),fixture=JSON.parse(readFileSync(resolve(out,'fixture.json'),'utf8'));
+const {pid,lid}=fixture,base='http://127.0.0.1:18744';
+const snapshot=()=>fetch(base+'/api/production-state?project='+pid).then(r=>r.json()).then(s=>s.project);
+const browser=await chromium.launch({headless:true,executablePath:'C:/Program Files/Google/Chrome/Application/chrome.exe'});
+const errors=[],bad=[],checks=[];
+try{
+ const page=await browser.newPage({viewport:{width:1536,height:1100}});page.on('pageerror',e=>errors.push(e.message));page.on('response',r=>{if(r.status()>=400)bad.push({url:r.url(),status:r.status()})});
+ const clickAction=async(selector,action)=>{const wait=page.waitForResponse(r=>r.url().endsWith('/api/production')&&r.request().method()==='POST'&&r.request().postDataJSON().action===action,{timeout:60000});await page.locator(selector).click();const r=await wait;const d=await r.json();assert(r.ok(),JSON.stringify(d));return d};
+ await page.goto(`${base}/production.html?project=${pid}&lesson=${lid}&tab=design`);await page.locator('#design-canvas').waitFor();const before=await snapshot();
+ await page.locator('[data-open-project-rules]').click();await page.locator('#project-rule-description').fill('标题与正文的间距需要增大一点');
+ await clickAction('#project-rule-interpret','project_rule_parse');await page.waitForFunction(()=>document.querySelector('#project-rule-explanation').textContent.includes('固定数值'));
+ assert.equal((await snapshot()).revision,before.revision);checks.push('description_interpretation_does_not_mutate_project');
+ await clickAction('#project-rule-save','project_rule_save');await page.locator('[data-project-rule-preview]').waitFor();const saved=await snapshot();assert.deepEqual(saved.lessons,before.lessons);const ruleId=saved.project_layout_rules.at(-1).id;assert(!saved.project_layout_rules.at(-1).enabled);checks.push('save_draft_keeps_all_design_and_review_data');
+ const preview=await clickAction(`[data-project-rule-preview="${ruleId}"]`,'project_rule_preview');await page.locator('[data-rule-scene]').first().waitFor();assert.equal(preview.counts.ready,2);assert.equal(preview.counts.manual,1);assert.equal(preview.counts.locked,1);assert.equal((await snapshot()).revision,saved.revision);checks.push('batch_preview_skips_manual_and_locked_without_writing');
+ await page.locator('.rule-compare summary').first().click();await page.locator('.rule-compare-grid').first().waitFor({state:'visible'});await page.evaluate(()=>document.fonts.ready);await page.locator('#project-rule-preview-result').screenshot({path:resolve(out,'批量预览_修改前后.png')});
+ await page.locator('[data-rule-scene="lesson2:J-T01"]').uncheck();await clickAction('#project-rule-apply','project_rule_apply');await page.waitForFunction(()=>!document.querySelector('#project-rule-apply'));const applied=await snapshot();
+ assert.notDeepEqual(applied.lessons[0].scenes[0].plan.layout,saved.lessons[0].scenes[0].plan.layout);assert.deepEqual(applied.lessons[0].scenes.slice(1),saved.lessons[0].scenes.slice(1));assert.deepEqual(applied.lessons[1],saved.lessons[1]);assert.equal(applied.lessons[0].scenes[0].history.length,1);assert.equal(applied.lessons[0].scenes[0].approval,null);assert.deepEqual(applied.lessons[0].sample_approval,saved.lessons[0].sample_approval);assert(applied.project_layout_rules.at(-1).enabled);checks.push('only_checked_scene_applies_with_history_and_sample_record_preserved');
+ const nodes=s=>s.plan.layout.nodes.map(n=>({text:n.text,font:n.font_size}));assert.deepEqual(nodes(applied.lessons[0].scenes[0]),nodes(saved.lessons[0].scenes[0]));checks.push('title_and_body_fonts_and_source_text_unchanged');
+ await page.locator('[data-tab="design"]').click();await page.locator('[data-scene="T01"]').click();await clickAction('#undo-scene','undo');const undone=await snapshot();assert.deepEqual(undone.lessons[0].scenes[0].plan.layout,saved.lessons[0].scenes[0].plan.layout);checks.push('batch_edit_can_be_undone_per_scene');
+ await page.goto(`${base}/production.html?project=${pid}&lesson=${lid}&tab=project_rules`);await page.reload();await page.locator(`[data-project-rule-preview="${ruleId}"]`).waitFor();assert((await snapshot()).project_layout_rules.at(-1).enabled);checks.push('saved_rule_survives_reload');
+ await page.locator('#project-rule-override').check();const override=await clickAction(`[data-project-rule-preview="${ruleId}"]`,'project_rule_preview');assert.equal(override.counts.ready,3);assert.equal(override.counts.locked,1);checks.push('explicit_manual_override_preview_still_preserves_locks');
+ await page.locator(`[data-project-rule-edit="${ruleId}"]`).click();await page.locator('#project-rule-value-full').fill('210');await clickAction('#project-rule-save','project_rule_save');await page.waitForFunction(()=>document.querySelector('#toast').textContent.includes('草稿已保存'));
+ const edited=await snapshot();assert.equal(edited.project_layout_rules[0].spec.values.full,saved.project_layout_rules[0].draft.values.full);assert.equal(edited.project_layout_rules[0].draft.values.full,210);checks.push('editing_active_rule_keeps_active_version_until_apply');
+ await page.locator(`[data-project-rule-pause="${ruleId}"]`).waitFor();await clickAction(`[data-project-rule-pause="${ruleId}"]`,'project_rule_pause');const paused=await snapshot();assert(!paused.project_layout_rules[0].enabled);assert.deepEqual(paused.lessons,edited.lessons);checks.push('pause_does_not_silently_restore_designs');
+ await page.setViewportSize({width:390,height:844});await page.screenshot({path:resolve(out,'项目规则_手机.png'),fullPage:true});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));checks.push('mobile_has_no_horizontal_overflow');
+ await page.setViewportSize({width:1536,height:1100});await page.screenshot({path:resolve(out,'项目规则_桌面.png'),fullPage:true});
+ await page.goto(`${base}/production.html?project=cbf44d5b36d3453c&lesson=272a6af54b444e7c&tab=project_rules&rev=2.2-rules`);await page.locator('#project-rule-description').waitFor();assert.equal(await page.locator('[data-project-rule-preview]').count(),0);await page.screenshot({path:resolve(out,'真实项目_规则入口只读.png'),fullPage:true});checks.push('real_project_new_rule_entry_loads_without_writing');
+ assert.deepEqual(errors,[]);assert.deepEqual(bad,[]);writeFileSync(resolve(out,'实际界面检查.json'),JSON.stringify({status:'passed',checks,errors,bad,test_project:pid},null,2));console.log(JSON.stringify({status:'passed',checks}));
+}finally{await browser.close()}

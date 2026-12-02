@@ -1,0 +1,26 @@
+from pathlib import Path
+from html import escape
+import json
+from core import ROOT
+
+def main():
+    out=ROOT/'拾璟数据/项目字号基准/汽车实验学_候选测量';data=json.loads((out/'字号候选与测量依据.json').read_text(encoding='utf-8'));rows=[]
+    order=['side.title','side.body','side.label','side.caption','full.title','full.body','full.label','full.caption','subtitle','namebar.name','namebar.detail']
+    for role in order:
+        r=next(r for r in data['rows'] if r['role']==role);observed=r['source_observed']
+        evidence=f'<div class="evidence"><img src="{escape(r["evidence"])}" alt="{escape(r["label"])}样片测量截图"></div><p class="muted">样片 {r["frame_second"]} 秒 · 字形高 {r["observed_ink_height"]} 像素'+(' · 已排除描边' if role=='full.label' else '')+'</p>' if observed else '<p class="suggestion">未可靠观察到独立字号，建议暂按正文同级。此项是待确认的补充约定。</p>'
+        rows.append(f'<article><div class="role"><h2>{escape(r["label"])}</h2><label>候选字号<input data-role="{role}" type="number" min="10" max="160" step="0.5" value="{r["candidate_size"] or ""}"></label><span>{"样片视觉测量" if observed else "同级映射建议"}</span></div><div>{evidence}</div></article>')
+    config=json.dumps({'source':data['source'],'source_sha256':data['source_sha256']},ensure_ascii=False)
+    page='''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>拾璟 · 项目样片字号基准</title><style>
+@font-face{font-family:Course;src:url(/font.ttf)}*{box-sizing:border-box}body{margin:0;background:#edf3f5;color:#21475a;font:14px/1.8 Course,"Microsoft YaHei",sans-serif}header{background:#173f53;padding:22px 30px;display:flex;justify-content:space-between;color:white}header a{color:#d2e7ef}main{max-width:1300px;margin:auto;padding:35px}h1{font-size:28px;margin:0 0 15px}h2{font-size:18px;margin:0 0 15px}.intro{max-width:900px;margin-bottom:24px}.notice{border-left:3px solid #78a6b9;padding:15px 20px;background:#e0edf4}.muted{font-size:12px;color:#79929e}.suggestion{color:#826b42;background:#f5efdf;padding:18px}.role label{display:block;font-size:12px;color:#74909d}input[type=number]{display:block;width:120px;padding:9px 12px;font:24px Course,sans-serif;color:#1e6379;border:1px solid #bbd1de;margin:7px 0 15px}article{display:grid;grid-template-columns:230px minmax(0,1fr);gap:28px;background:white;border-top:1px solid #c7dce6;padding:25px}.role span{font-size:11px;color:#7794a2}.evidence{overflow:auto;padding:9px;background:#eaf1f5}.evidence img{display:block;max-width:none;height:auto}.actions{background:white;margin-top:22px;padding:25px;border:1px solid #c6dae5}button{font:14px Course,sans-serif;background:#28697d;color:white;border:0;border-radius:4px;padding:12px 22px;cursor:pointer}label.check{display:flex;align-items:flex-start;gap:10px;margin-bottom:18px}a{color:#24768d}#result{white-space:pre-wrap;color:#2a7565}@media(max-width:700px){main{padding:22px 14px}article{display:block;padding:20px 15px}.role{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.role h2{width:100%;margin-bottom:0}.role input{width:100px}h1{font-size:23px}header{padding:17px;font-size:12px}.actions{padding:20px}}
+</style><header><strong>拾璟 / 项目样片字号基准</strong><a href="/production.html?project=cbf44d5b36d3453c">返回制作工作台</a></header><main><section class="intro"><h1>先确认一套字号，项目内严格复用</h1><p>依据你提供的样片，在1920×1080原帧上测量字形，再匹配当前Noto字体的视觉大小。下列数值是供确认的候选，<strong>不是从原工程读取的字号</strong>。你可以直接修改表内数字。</p><div class="notice">粉线标出测量的字形上下边界；强调字的描边已排除。图片按原像素展示，可横向滚动查看。人名条中的示例姓名和单位仅用于测字号，不会填入当前课程讲师资料。</div><p class="muted">字体差异、描边和压缩会影响反推结果；确认后，这套数值将成为本项目的固定字号基准。标题、正文、图注分别绑定层级，不再为排版自行放大或缩小。</p></section>'''+''.join(rows)+'''<section class="actions"><label class="check"><input id="confirm-fallback" type="checkbox"><span>对于未观察到独立字号的侧板小标题、侧板图注和全屏图注，我同意先按表中正文同级字号建立首版基准。</span></label><button id="confirm">我确认采用表中字号</button><p id="result"></p><p class="muted">此操作只确认字号基准，不代表设计稿、样片或成片审核通过。</p></section></main><script>
+const config=CONFIG;document.getElementById('confirm').onclick=async()=>{const result=document.getElementById('result');if(!document.getElementById('confirm-fallback').checked){result.textContent='请先确认未见独立层级的映射，或在表内修改数字后确认。';return}const roles=Object.fromEntries([...document.querySelectorAll('[data-role]')].map(i=>[i.dataset.role,Number(i.value)]));const project=new URL(location.href).searchParams.get('project')||'cbf44d5b36d3453c';try{const r=await fetch('/api/production',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'typography',project_id:project,roles,confirmed:true,basis:'样片1080p字形视觉测量候选，经用户确认（包含未见层级的同级映射）',measurement_source:config.source})}),d=await r.json();if(!r.ok)throw Error(d.error);result.textContent='已保存为项目字号基准。返回制作工作台，在每课“规则与字号”中应用到设计稿，或生成新设计稿。';}catch(e){result.textContent=e.message}};
+</script></body></html>'''.replace('CONFIG',config)
+    if data.get('confirmed'):
+        page=page.replace('先确认一套字号，项目内严格复用','已采纳的首版字号基准')
+        page=page.replace('下列数值是供确认的候选','下列测量候选已由用户确认采用')
+        page=page.replace('此项是待确认的补充约定。','已按正文40纳入本次确认。')
+        page=page.replace('<button id="confirm">我确认采用表中字号</button>','<button id="confirm" disabled>本套基准已采用</button>')
+        page=page.replace('<p id="result"></p>','<p id="result">已保存到汽车实验学项目，无需重复确认。后续如需修订，请在制作工作台的“规则与字号”中修改。</p>')
+    (out/'字号基准审阅.html').write_text(page,encoding='utf-8');print(str(out/'字号基准审阅.html'))
+if __name__=='__main__':main()

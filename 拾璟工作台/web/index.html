@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>拾璟 · 参考学习与规则库</title>
+<link rel="stylesheet" href="/styles.css?rev=0.6">
+<body>
+<header><div class="brand">拾璟<span>参考学习与规则库</span></div><div class="local"><i></i>本机运行<span>原视频留在本地</span></div><a class="back-to-workbench" href="/production.html">返回工作台</a></header>
+<div class="shell">
+<aside class="rail">
+  <nav aria-label="工作区"><button data-tab="references" class="nav active">参考学习</button><a id="semantic-nav" class="nav" href="/sample/semantic/规则提炼审阅.html?rev=1.2" hidden>提炼结果</a><a id="layout-nav" class="nav" href="/sample/layout/排版规则审阅.html?rev=1" hidden>排版规则</a><button data-tab="rules" class="nav">规则库 <span id="rule-count">0</span></button><a class="nav" href="/decisions.html?rev=0.2">条件判定</a><a class="nav" href="/sample/openfilm试接/试接审阅.html">视频试接</a><a class="nav" href="/execution.html">规则执行</a><a class="nav" href="/semantics.html">理解内容</a><button data-tab="apply" class="nav">固定版式测试</button></nav>
+  <div class="rail-head"><h2>通用参考</h2><button id="refresh" class="quiet">刷新</button></div>
+  <div id="source-list"></div>
+  <div class="rail-bottom"><span>当前版本范围</span><p>结构采样、证据回看、规则确认与应用示意。教学意图和动态切换条件仍需核对。</p></div>
+</aside>
+<main>
+  <section id="tab-references" class="tab">
+    <div class="heading"><div><h1>先看依据，再确认规则</h1><p>从参考中整理构图线索，回到原片核对使用条件。</p></div><button id="analyze-all" class="primary">分析全部参考</button></div>
+    <form id="import-form" class="import-line"><label for="folder">参考文件夹</label><input id="folder" required aria-label="参考文件夹路径"><button>导入视频</button></form>
+    <div id="coverage" class="coverage"></div>
+    <div class="source-heading"><div><h2 id="source-name">选择参考视频</h2><p id="source-detail"></p></div><div class="actions"><button id="analyze-one">分析此片</button><button id="draft">整理候选构图</button></div></div>
+    <div class="reference-layout">
+      <div><div class="section-label">构图证据 <span>选中画面，在右侧回看片段并起草规则</span></div><div id="evidence-grid" class="evidence-grid"></div></div>
+      <aside class="inspector"><h3>原片与证据</h3><div id="evidence-empty" class="empty">选择一张参考画面，查看时间位置与连续片段。</div><div id="evidence-detail" hidden><video id="source-video" controls preload="metadata"></video><p id="evidence-caption"></p><div class="actions"><button id="replay">播放证据片段</button><button id="context">回看前后文</button></div><p class="muted">两秒采样用于寻找构图。区间边界约有两秒误差；视频可自由拖动回看。</p><div id="strip" class="strip"></div><button id="new-rule" class="primary wide">根据此证据新增规则</button><button id="attach-evidence" class="wide" hidden>关联到正在编辑的规则</button></div></aside>
+    </div>
+  </section>
+  <section id="tab-rules" class="tab" hidden>
+    <div class="heading"><div><h1>规则库</h1><p>区分候选、用户已明确规则和执行状态，每次修改保留旧版本。</p></div><button id="export">导出审阅数据</button></div>
+    <div class="filters"><label>内容 <select id="rule-kind"><option value="all">全部内容</option><option value="semantic">画面规则/候选</option><option value="layout">正文排版规则</option><option value="visual">构图线索</option></select></label><label>状态 <select id="rule-filter"><option value="all">全部规则</option><option value="pending">待确认</option><option value="user_confirmed">用户已明确</option><option value="confirmed">已启用版式</option><option value="disabled">已停用</option></select></label><span id="rules-summary"></span></div>
+    <div class="rule-layout"><div id="rules-list"></div><form id="rule-form" class="editor" hidden>
+      <div class="editor-head"><h2 id="editor-title">编辑规则</h2><span id="editor-version"></span></div>
+      <p id="semantic-editor-hint" class="muted" hidden>这是带例外与动态条件的语义候选。本版先保存审阅，尚未接入条件执行，不能简化成“某类内容固定套某个版式”直接启用。可在“提炼结果”中回看依据。</p>
+      <label>规则名称<input id="r-title" required maxlength="180"></label>
+      <div class="two"><label>状态<select id="r-status"><option value="pending">待确认</option><option value="confirmed">已确认</option><option value="disabled">已停用</option></select></label><label>适用层级<select id="r-scope"><option value="general">通用规则</option><option value="style">风格/课程规则</option><option value="project">项目样片规则</option><option value="manual">人工明确修改</option></select></label></div>
+      <label id="scope-key-label">适用项目或风格名称<input id="r-scope-key" placeholder="通用规则无需填写；其他层级需与应用时的名称一致"></label>
+      <div class="two" id="rule-layout-binding"><label>内容类型<select id="r-type" class="type-select"></select></label><label>画面类型<select id="r-mode"><option value="unknown">待确认</option><option value="presenter">人物画面</option><option value="side">人物＋侧板</option><option value="full">全屏内容</option></select></label></div>
+      <label>使用条件与依据<textarea id="r-condition" rows="4" required></textarea></label><p class="muted">应用测试按上方内容类型和适用范围匹配；本版尚不自动理解这段文字条件。</p>
+      <fieldset><legend>正文区域（占整幅画面的百分比）</legend><p>输入边界或在下方拖出文字区域。标题保持当前项目基准。</p><div class="four"><label>左<input id="r-x" type="number" min="0" max="100" step="0.1"></label><label>上<input id="r-y" type="number" min="0" max="100" step="0.1"></label><label>宽<input id="r-w" type="number" min="5" max="100" step="0.1"></label><label>高<input id="r-h" type="number" min="5" max="100" step="0.1"></label></div><div id="region-picker" tabindex="0" aria-label="拖动设置正文文字区域"><img id="region-image" alt="参考构图"><div id="region-box"></div><span>拖出正文区域</span></div><button id="suggest-region" type="button" class="quiet">填入应用测试初始区域</button><p class="muted">初始区域仅是测试设置，不能作为从参考中识别出的区域。</p></fieldset>
+      <div class="two" id="body-tuning"><label>正文字号<input id="r-font" type="number" value="44" min="24" max="100"></label><label>每行最多字数<input id="r-chars" type="number" value="20" min="4" max="40"></label></div>
+      <div class="section-label">来源证据</div><div id="rule-evidence"></div><p class="muted">同类构图的其他位置用于对照，确认时请留意例外。应用条件由你核对。</p>
+      <button id="save-rule" class="primary wide">保存规则</button><button id="show-history" type="button" class="quiet wide">查看历史版本</button><div id="history"></div>
+    </form><div id="rule-empty" class="empty">选择一条候选规则进行核对，或从参考证据新增。</div></div>
+  </section>
+  <section id="tab-apply" class="tab" hidden>
+    <div class="heading"><div><h1>固定版式应用测试</h1><p>用同一段内容对照规则变更，查看采用版本、覆盖关系和越框问题。</p></div></div>
+    <div class="apply-layout"><form id="apply-form" class="editor">
+      <div class="two"><label>项目<input id="a-project" value="汽车实验学"></label><label>已选风格<input id="a-style" value=""></label></div>
+      <label>内容类型<select id="a-type" class="type-select"></select></label><label>固定标题<input id="a-title" value="汽车试验的分类" required maxlength="40"></label><label>文字要点（每行一条）<textarea id="a-points" rows="6" required>室内试验
+室外试验</textarea></label><button class="primary wide">应用已确认规则</button><p class="muted">优先级：人工明确修改 ＞ 项目样片 ＞ 风格/课程 ＞ 通用。同级规则有冲突时提示处理。</p></form>
+      <div><div id="application-empty" class="empty">先确认一条规则，再选择对应内容类型进行测试。</div><div id="application-result" hidden><div id="application-image"></div><p class="muted">版式示意用于验证画面类型、文字区域和规则变更；并非课程设计稿或成片。</p><div id="application-trace"></div></div></div>
+    </div>
+  </section>
+</main>
+</div>
+<div id="toast" role="status" hidden></div>
+<script src="/app.js?rev=0.5"></script>
+</body></html>
