@@ -1,6 +1,6 @@
 'use strict';
-const assetExtensions={video:['mp4','mov','mkv','avi','webm','m4v'],image:['png','jpg','jpeg','webp','bmp'],audio:['wav','mp3','m4a','aac','flac','ogg','wma']};
-const assetFileTypes={main_video:'video',side_video:'video',intro:'video',outro:'video',sample:'video',sample_project:['prproj'],transition:[...assetExtensions.image,...assetExtensions.video],audio:'audio',music:'audio',person_background:[...assetExtensions.image,...assetExtensions.video],full:[...assetExtensions.image,...assetExtensions.video],namebar:[...assetExtensions.image,...assetExtensions.video],side:[...assetExtensions.image,...assetExtensions.video],font:['ttf','otf'],script:['docx','txt','md','srt'],ppt:['pptx']};
+const assetExtensions={video:['mp4','mov','mkv','avi','webm','m4v'],camera_video:['mp4','mov','mkv','avi','webm','m4v','mxf'],image:['png','jpg','jpeg','webp','bmp'],audio:['wav','mp3','m4a','aac','flac','ogg','wma']};
+const assetFileTypes={main_video:'camera_video',side_video:'camera_video',intro:'video',outro:'video',sample:'video',sample_project:['prproj'],transition:[...assetExtensions.image,...assetExtensions.video],audio:'audio',music:'audio',person_background:[...assetExtensions.image,...assetExtensions.video],full:[...assetExtensions.image,...assetExtensions.video],namebar:[...assetExtensions.image,...assetExtensions.video],teacher_namebar:[...assetExtensions.image,...assetExtensions.video],side:[...assetExtensions.image,...assetExtensions.video],font:['ttf','otf'],script:['docx','txt','md','srt'],ppt:['pptx']};
 let assetImport=null;
 function isAssetCandidate(role){return role==='font'||role==='transition'||backgroundRoles.includes(role)}
 function isAssetLibrary(role){return role==='library'||role==='shared_library'}

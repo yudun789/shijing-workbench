@@ -105,6 +105,11 @@ class ProductionService:
             d['background_options']=catalog(d)
             from production_asset_management import catalog as asset_catalog
             d['asset_management']={'shared':asset_catalog(d),'lessons':{l['id']:asset_catalog(d,l['id']) for l in d['lessons']}}
+            from course_fonts import local_font_library_candidates,sample_font_status
+            from production_namebars import resolve_namebar_spec
+            d['sample_font_status']=sample_font_status(d)
+            d['local_font_library']=local_font_library_candidates()
+            for l in d['lessons']:l['namebar_spec']=resolve_namebar_spec(d,l)
             def add_urls(obj):
                 if isinstance(obj,dict):
                     for key,value in list(obj.items()):
@@ -155,7 +160,7 @@ class ProductionService:
                     break
         if key not in paths:raise ValueError('素材未登记到项目')
         path=self.store.owned_path(pid,paths[key])
-        if path.suffix.lower() not in {'.png','.jpg','.jpeg','.webp','.bmp','.mp4','.mov','.mkv','.avi','.webm','.m4v','.wav','.mp3','.m4a','.aac','.flac','.ogg','.wma','.srt','.vtt','.ttf','.otf','.zip','.svg','.xml','.mogrt','.aep','.prproj','.txt'}:raise ValueError('该文件不通过媒体入口提供')
+        if path.suffix.lower() not in {'.png','.jpg','.jpeg','.webp','.bmp','.mp4','.mov','.mkv','.avi','.webm','.m4v','.mxf','.wav','.mp3','.m4a','.aac','.flac','.ogg','.wma','.srt','.vtt','.ttf','.otf','.zip','.svg','.xml','.mogrt','.aep','.prproj','.txt'}:raise ValueError('该文件不通过媒体入口提供')
         return path
 
     def rough_waveform(self,pid,lid,signature):
@@ -387,6 +392,8 @@ class ProductionService:
         if kind=='premiere_produce':
             from production_premiere_layers import resolve_project_fps
             resolve_project_fps(d,explicit_fps=(options or {}).get('fps'),require_confirmed=True)
+            from course_fonts import require_sample_fonts_resolved
+            require_sample_fonts_resolved(d)
         if not l:raise ValueError('请选择课节')
         from production_storyboard_job import require_current
         require_current(self.store,d,l)
@@ -860,6 +867,34 @@ class ProductionService:
             elif action=='font_variants':
                 from production_asset_management import add_fonts
                 add_fonts(d,[str(self.store.owned_path(pid,path)) for path in p['paths']],p['import_id'])
+            elif action=='sample_font_check':
+                from course_fonts import local_font_library_candidates,postscript_font,font_details
+                from production_asset_management import font_options,identity
+                sample=d['shared'].get('sample_project') or {}
+                reference=sample.get('font_reference')
+                if not reference:raise ValueError('请先关联样片 Premiere 工程并提取字体')
+                available={row['postscript_name'] for row in reference['fonts']}
+                missing=p.get('missing_fonts')
+                if not isinstance(missing,list) or len(missing)!=len(set(missing)) or not set(missing)<=available:
+                    raise ValueError('缺失字体清单与样片工程不一致')
+                supplied=p.get('replacements') or {}
+                if not isinstance(supplied,dict) or not set(supplied)<=set(missing):raise ValueError('替代字体清单无效')
+                uploaded={identity('font',row):row for row in font_options(d)}
+                library={row['path']:row for row in local_font_library_candidates()}
+                replacements={}
+                for name,item in supplied.items():
+                    if not isinstance(item,dict):raise ValueError('替代字体选择无效')
+                    if item.get('kind')=='uploaded':asset=uploaded.get(item.get('asset_id'))
+                    elif item.get('kind')=='local_library':asset=library.get(item.get('path'))
+                    else:asset=None
+                    if not asset:raise ValueError('替代字体未在上传或本机字体库中找到')
+                    path=Path(asset['path'])
+                    if not path.is_file() or path.suffix.lower() not in {'.ttf','.otf'}:raise ValueError('替代字体文件已缺失')
+                    replacements[name]={'kind':item['kind'],'path':str(path),'fingerprint':fingerprint(path),
+                                        'postscript_name':postscript_font(path),**font_details(path)}
+                reference.update(missing_fonts=missing,replacements=replacements,checked_at=now(),
+                                 check_status='checked_ok' if not missing else 'resolved' if len(replacements)==len(missing) else 'missing_unresolved')
+                invalidate(d['lessons'],style=True)
             elif action=='asset_variants':
                 from production_background_variants import add
                 add(d,p['role'],[str(self.store.owned_path(pid,path)) for path in p['paths']],p['import_id'])
@@ -899,7 +934,7 @@ class ProductionService:
                 path=self.store.owned_path(pid,p['path']);role=p['role']
                 from production_libraries import LIBRARY_ROLES
                 if not path.is_file() and not (role in LIBRARY_ROLES and path.is_dir()):raise ValueError('素材文件不存在；素材库可关联文件夹')
-                if role not in {'intro','outro','person_background','side','full','sample','sample_project','font','music','namebar','main_video','side_video','audio','script','ppt'}|LIBRARY_ROLES:raise ValueError('素材角色无效')
+                if role not in {'intro','outro','person_background','side','full','sample','sample_project','font','music','namebar','teacher_namebar','main_video','side_video','audio','script','ppt'}|LIBRARY_ROLES:raise ValueError('素材角色无效')
                 from production_asset_management import change_link
                 new={'path':str(path),'fingerprint':fingerprint(path),'is_directory':path.is_dir()}
                 if p.get('import_id'):new.update(import_id=p['import_id'],imported_locally=True,display_name=p.get('display_name',path.name),file_count=p.get('file_count',1))
@@ -922,18 +957,23 @@ class ProductionService:
                 name=str(p.get('name','')).strip();unit=str(p.get('unit','')).strip();title=str(p.get('title','')).strip()
                 if p.get('verified') and not name:raise ValueError('确认讲师资料前需要姓名')
                 if len(name)>30 or len(unit)>60 or len(title)>30:raise ValueError('讲师资料过长')
-                if any(s.get('locked') and s['plan'].get('namebar',{}).get('required') for x in d['lessons'] for s in x['scenes']):raise ValueError('讲师资料影响已锁定开场，请先解锁')
-                d['instructor']={'name':name,'unit':unit,'title':title,'verified':bool(p.get('verified'))}
+                scope=p.get('scope','project')
+                if scope not in {'project','lesson'} or (scope=='lesson' and not l):raise ValueError('讲师资料归属无效')
+                affected=[l] if scope=='lesson' else d['lessons']
+                if any(s.get('locked') and s['plan'].get('namebar',{}).get('required') for x in affected for s in x['scenes']):raise ValueError('讲师资料影响已锁定开场，请先解锁')
+                (l if scope=='lesson' else d)['instructor']={'name':name,'unit':unit,'title':title,'verified':bool(p.get('verified'))}
                 bar=d['shared'].get('namebar')
+                if d.get('workflow_version')==2 and p.get('namebar_verified'):
+                    raise ValueError('带老师姓名的人名条属于各老师专属，请上传到本课素材的「老师专属人名条」，不要放入项目公共素材')
                 if bar:
-                    bar['contains_name_verified']=bool(p.get('namebar_verified'))
+                    bar['contains_name_verified']=False if d.get('workflow_version')==2 else bool(p.get('namebar_verified'))
                     if bar['contains_name_verified']:
                         from production_backgrounds import motion
                         from production_namebars import prepare_preview
                         if motion(bar['path']) and (not bar.get('motion') or not Path(bar['motion']['poster']['path']).is_file()):
                             bar['motion']=prepare_preview(bar['path'],self.store.folder(pid)/'namebar-previews')
                 from production_render import _namebar
-                for x in d['lessons']:
+                for x in affected:
                     for s in x['scenes']:
                         if s['plan'].get('namebar',{}).get('required'):
                             _namebar(d,s['plan']);s['approval']=None;x['design_approval']=None;reset_sample(x)

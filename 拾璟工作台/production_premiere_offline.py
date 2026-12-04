@@ -801,6 +801,8 @@ def verify_native_timeline(path,timeline):
 
 
 def produce_offline(service,project,lesson,work,progress,*,fps=None):
+    from course_fonts import require_sample_fonts_resolved
+    require_sample_fonts_resolved(project)
     from atomic_json import write
     from decision_engine import digest
     from production_animation_cases import resolve_plan
@@ -884,7 +886,7 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None):
                 continue
             role=source_role(layer.get('source'))
             categories={'background':'复杂包装美术','full':'复杂包装美术','side':'复杂包装美术',
-                        'intro':'复杂包装美术','outro':'复杂包装美术','namebar':'复杂包装美术',
+                         'intro':'复杂包装美术','outro':'复杂包装美术','namebar':'复杂包装美术','teacher_namebar':'复杂包装美术',
                         'transition':'复杂包装美术','illustration':'已确认插图','imagegen':'生成配图',
                         'ai_image':'生成配图'}
             category=categories.get(role)

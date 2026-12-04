@@ -6,6 +6,29 @@ from decision_engine import digest
 from namebar_markup import asset_box
 from production_media import fingerprint,probe,run
 
+def effective_instructor(project,lesson):
+    own=(lesson or {}).get('instructor') or {}
+    return own if own.get('name') or own.get('verified') else (project.get('instructor') or {})
+
+def resolve_namebar_spec(project,lesson):
+    shared=project.get('shared') or {}
+    own=(lesson or {}).get('assets') or {}
+    teacher=effective_instructor(project,lesson)
+    reference=(shared.get('sample_project') or {}).get('namebar_reference')
+    if own.get('teacher_namebar'):
+        mode,scope,source,asset,needs='teacher_asset','lesson','teacher_namebar',own['teacher_namebar'],False
+    elif shared.get('namebar'):
+        asset=shared['namebar'];scope,source='shared','namebar'
+        mode='legacy_shared_verified' if asset.get('contains_name_verified') and asset.get('namebar_mode')!='blank_shared' else 'blank_shared_with_text'
+        needs=mode=='blank_shared_with_text'
+    else:
+        mode,scope,source,asset,needs='none',None,None,None,False
+    ready=bool(teacher.get('verified') and teacher.get('name'))
+    return {'mode':mode,'status':'none' if mode=='none' else 'needs_lecturer_info' if needs and not ready else 'ready',
+            'scope':scope,'source':source,'asset':asset,'requires_text_layer':needs,
+            'lecturer':{k:teacher.get(k,'') for k in ('name','unit','title')} if ready else None,
+            'reference':reference}
+
 def full_canvas(width,height):
     return width>=960 and abs(width/height-16/9)<.03
 

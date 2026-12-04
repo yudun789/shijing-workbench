@@ -8,10 +8,11 @@ from decision_engine import digest
 from production_libraries import LIBRARY_ROLES,batches
 
 VIDEO={'.mp4','.mov','.mkv','.avi','.webm','.m4v'}
+CAMERA_VIDEO=VIDEO|{'.mxf'}
 IMAGE={'.png','.jpg','.jpeg','.webp','.bmp'}
 AUDIO={'.wav','.mp3','.m4a','.aac','.flac','.ogg','.wma'}
-EXTENSIONS={**{r:VIDEO for r in ('main_video','side_video','intro','outro','sample')},'audio':AUDIO,'music':AUDIO,'person_background':IMAGE|VIDEO,'side':IMAGE|VIDEO,'full':IMAGE|VIDEO,'namebar':IMAGE|VIDEO,'font':{'.ttf','.otf'},'script':{'.docx','.txt','.md','.srt'},'ppt':{'.pptx'},**dict.fromkeys(LIBRARY_ROLES)}
-LESSON_ROLES={'main_video','side_video','audio','script','ppt','library'}
+EXTENSIONS={**{r:CAMERA_VIDEO for r in ('main_video','side_video')},**{r:VIDEO for r in ('intro','outro','sample')},'audio':AUDIO,'music':AUDIO,'person_background':IMAGE|VIDEO,'side':IMAGE|VIDEO,'full':IMAGE|VIDEO,'namebar':IMAGE|VIDEO,'teacher_namebar':IMAGE|VIDEO,'font':{'.ttf','.otf'},'script':{'.docx','.txt','.md','.srt'},'ppt':{'.pptx'},**dict.fromkeys(LIBRARY_ROLES)}
+LESSON_ROLES={'main_video','side_video','teacher_namebar','audio','script','ppt','library'}
 MULTI_ROLES={'side','full','person_background','font'}
 EXTENSIONS.update(sample_project={'.prproj'},transition=IMAGE|VIDEO)
 MULTI_ROLES.add('transition')

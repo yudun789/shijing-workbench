@@ -129,13 +129,18 @@ def change_link(d,l,role,new,invalidate,media_work=None):
         if not (path.is_dir() if new.get('is_directory') else path.is_file()):raise ValueError('素材文件已不存在，请重新导入')
         if new.get('fingerprint') and fingerprint(path)!=new['fingerprint']:raise ValueError('素材内容已变化，请重新导入')
         if role=='sample_project':
-            from production_premiere_layers import inspect_sample_motion
-            new={**new,'motion_reference':inspect_sample_motion(path)}
-        if role=='namebar':
+            from production_premiere_layers import inspect_sample_motion,inspect_sample_namebar
+            from course_fonts import inspect_sample_fonts
+            new={**new,'motion_reference':inspect_sample_motion(path),
+                 'font_reference':inspect_sample_fonts(path),'namebar_reference':inspect_sample_namebar(path)}
+        if role in {'namebar','teacher_namebar'}:
             from production_backgrounds import motion
             from production_namebars import prepare_preview
             if path.suffix.lower() not in EXTENSIONS[role]:raise ValueError('人名条请选择图片或视频')
-            new=copy.deepcopy(new);new.pop('contains_name_verified',None)
+            new=copy.deepcopy(new)
+            if role=='namebar':
+                new.pop('contains_name_verified',None)
+                if d.get('workflow_version')==2:new.update(namebar_mode='blank_shared',has_embedded_name=False,contains_name_verified=False)
             if motion(path) and (not new.get('motion') or not Path(new['motion']['poster']['path']).is_file()):
                 new['motion']=prepare_preview(path,media_work)
     if role in LIBRARY_ROLES:

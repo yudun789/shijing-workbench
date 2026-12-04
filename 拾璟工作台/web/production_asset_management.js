@@ -10,11 +10,18 @@ function applyCourseFont(){
  const next=Object.entries(fonts).map(([family,font])=>{
   const url=font?.path_url;
   return /^\/api\/production-media\/[a-f0-9]+\/[a-f0-9]+$/.test(url||'')?`@font-face{font-family:${family};src:url("${url}");font-display:swap}`:'';
- }).join('')+managedRows('font').map(font=>{
-  const url=font.path_url;
-  if(!/^[a-zA-Z0-9_-]+$/.test(font.id)||!/^\/api\/production-media\/[a-f0-9]+\/[a-f0-9]+$/.test(url||''))return '';
-  return `@font-face{font-family:DesignFont${font.id};src:url("${url}");${font.variable_weight?'font-weight:100 900;':''}font-display:swap}`;
- }).join('');
+ }).join('')+
+  (project()?.sample_font_status?.fonts||[]).map(font=>{
+   if(!/^[a-zA-Z0-9_-]+$/.test(font.id)||!/^[\x21-\x7e]+$/.test(font.postscript_name||''))return '';
+   const replacement=project()?.sample_font_status?.replacements?.[font.postscript_name];
+   const url=replacement?.path_url;
+   const src=/^\/api\/production-media\/[a-f0-9]+\/[a-f0-9]+$/.test(url||'')?`url("${url}")`:`local(${JSON.stringify(font.postscript_name)})`;
+   return `@font-face{font-family:DesignFont${font.id};src:${src};font-display:swap}`;
+  }).join('')+managedRows('font').map(font=>{
+   const url=font.path_url;
+   if(!/^[a-zA-Z0-9_-]+$/.test(font.id)||!/^\/api\/production-media\/[a-f0-9]+\/[a-f0-9]+$/.test(url||''))return '';
+   return `@font-face{font-family:DesignFont${font.id};src:url("${url}");${font.variable_weight?'font-weight:100 900;':''}font-display:swap}`;
+  }).join('');
  if(style.textContent!==next)style.textContent=next;
 }
 function fontAssignmentForm(){
@@ -30,7 +37,7 @@ function fontAssignmentForm(){
  return `<form id="font-assignments"><h3>项目字体用途</h3><div class="font-assignment-fields">${fields}</div><p class="muted">三个用途可选同款。重点内容未单独设置时用正文字体。保存后按原字号重新排版，已有设计稿和样片需重新审核。</p><div class="font-assignment-actions"><button type="submit" class="primary" disabled>保存字体用途</button><span id="font-assignment-result" role="status"></span></div></form>`;
 }
 function fontMaterialSummary(rows){
- if(project()?.workflow_version===2)return 'Codex 按本项目样片选择标题和正文字体';
+ if(project()?.workflow_version===2)return '样片工程字体默认直接使用；仅提示缺字体时补提供';
  const name=role=>rows.find(a=>a.font_uses?.includes(role))?.display_name;
  return ['标题 '+(name('title')||'跟随正文'),'重点 '+(name('emphasis')||'未单独设置')].join(' · ');
 }
@@ -67,9 +74,10 @@ function assetManagerPreview(row,role,out){
   face.load().then(font=>{if(!label.isConnected)return;document.fonts.add(font);label.style.fontFamily=`${font.family}, sans-serif`}).catch(()=>{label.textContent='浏览器无法预览此字体，请核对文件格式'});return;
  }
  if(assetExtensions.image.includes(ext)){el=document.createElement('img');el.alt=row.display_name}
- else if(assetExtensions.video.includes(ext)||assetExtensions.audio.includes(ext)){el=document.createElement(assetExtensions.video.includes(ext)?'video':'audio');el.controls=true;el.preload='metadata';el.onerror=()=>{out.textContent='此文件的编码无法在浏览器中播放，仍可用于制作。'}}
+ else if(ext==='mxf'){out.textContent='MXF 机位文件无法在浏览器中直接播放，仍可用于制作和音轨提取。';return}
+ else if(assetExtensions.camera_video.includes(ext)||assetExtensions.audio.includes(ext)){el=document.createElement(assetExtensions.camera_video.includes(ext)?'video':'audio');el.controls=true;el.preload='metadata';el.onerror=()=>{out.textContent='此文件的编码无法在浏览器中播放，仍可用于制作。'}}
  else{out.textContent='此文件已关联，可通过「读取文稿与 PPT」查看提取结果。';return}
- if(role==='namebar'&&el.tagName==='VIDEO'){
+ if((role==='namebar'||role==='teacher_namebar')&&el.tagName==='VIDEO'){
   el.muted=true;
   const poster=row.motion?.poster?.path_url;
   if(/^\/api\/production-media\/[a-f0-9]+\/[a-f0-9]+$/.test(poster||'')){
@@ -89,7 +97,7 @@ function drawAssetManager(){
  const choices=assetManagerRole?[assetManagerRole]:available;
  const rows=choices.flatMap(role=>managedRows(role).filter(a=>assetManagerShowArchive||a.status!=='archived').map(a=>({...a,role})));
  const preserved=d.querySelector('.asset-manager-list')?.scrollTop||0;
- d.innerHTML=`<div class="asset-manager-head"><div><h2 id="asset-manager-title">${assetManagerRole?esc(roles[assetManagerRole])+'管理':'管理素材'}</h2><p class="muted">${esc(project()?.name)}${lesson()?' / '+esc(lesson().name):''}</p></div><button type="button" id="asset-manager-close">关闭</button></div><div class="asset-manager-tools"><label>素材类型<select id="asset-manager-role"><option value="">全部类型</option>${available.map(r=>`<option value="${r}" ${r===assetManagerRole?'selected':''}>${esc(roles[r])}</option>`).join('')}</select></label><label class="checkline"><input id="asset-manager-archives" type="checkbox" ${assetManagerShowArchive?'checked':''}>显示已移出</label>${assetManagerRole?`<button id="asset-manager-browse">${isAssetCandidate(assetManagerRole)?'添加候选':'浏览本地文件'}</button>`:''}</div><p class="muted">${assetManagerRole==='font'?(project()?.workflow_version===2?'添加可用字体，Codex 会按本项目样片选择。':'可继续添加候选字体。使用中的字体需先调整对应设置，才可移出。'):'改名只改显示名称。移出保留文件，可在「显示已移出」中恢复。'}</p>${assetManagerRole==='font'?fontAssignmentForm():''}<div class="asset-manager-list">${rows.length?rows.map((a,i)=>`<article class="managed-asset"><div><strong>${esc(a.display_name)}</strong><span class="managed-asset-tag ${a.status==='active'?'in-use':''}">${a.status==='active'?(a.role==='font'?a.font_uses.map(role=>courseFontRoles[role]).join(' · '):'当前使用'):a.status==='candidate'?'候选':'已移出'}</span><p class="muted">${esc(roles[a.role])}${a.font_family?' · '+esc(a.font_family+' '+a.font_style):''}${a.is_directory&&a.file_count?' · '+a.file_count+' 个文件':''}${a.uses?' · '+a.uses+' 个画面已选':''}</p></div><div class="actions"><button data-managed-preview="${i}">预览</button><button data-managed-rename="${i}">改名</button>${a.status!=='active'&&!(['font','transition'].includes(a.role)&&a.status==='candidate')?`<button data-managed-use="${i}">${a.status==='archived'?(isAssetCandidate(a.role)?'恢复候选':'重新关联'):'设为默认'}</button>`:''}${a.status!=='archived'?`<button data-managed-remove="${i}" ${a.uses||isAssetCandidate(a.role)&&a.status==='active'?'disabled':''} title="${a.uses?'先为引用画面更换底板':isAssetCandidate(a.role)&&a.status==='active'?(a.role==='font'?'先修改对应的字体用途':'先选用另一款'):''}">${a.status==='active'&&a.role!=='font'?'解除关联':'移出候选'}</button>`:''}</div><div class="managed-asset-preview" data-managed-preview-target="${i}" hidden></div></article>`).join(''):'<p class="empty">暂无此类素材，可浏览本地文件添加。</p>'}</div><div id="asset-manager-confirm" hidden></div>`;
+  d.innerHTML=`<div class="asset-manager-head"><div><h2 id="asset-manager-title">${assetManagerRole?esc(roles[assetManagerRole])+'管理':'管理素材'}</h2><p class="muted">${esc(project()?.name)}${lesson()?' / '+esc(lesson().name):''}</p></div><button type="button" id="asset-manager-close">关闭</button></div><div class="asset-manager-tools"><label>素材类型<select id="asset-manager-role"><option value="">全部类型</option>${available.map(r=>`<option value="${r}" ${r===assetManagerRole?'selected':''}>${esc(roles[r])}</option>`).join('')}</select></label><label class="checkline"><input id="asset-manager-archives" type="checkbox" ${assetManagerShowArchive?'checked':''}>显示已移出</label>${assetManagerRole?`<button id="asset-manager-browse">${isAssetCandidate(assetManagerRole)?'添加候选':'浏览本地文件'}</button>`:''}</div><p class="muted">${assetManagerRole==='font'?(project()?.workflow_version===2?'样片工程字体默认无需上传；仅在提示缺失时添加替代字体。':'可继续添加候选字体。使用中的字体需先调整对应设置，才可移出。'):'改名只改显示名称。移出保留文件，可在「显示已移出」中恢复。'}</p>${assetManagerRole==='font'?fontAssignmentForm():''}<div class="asset-manager-list">${rows.length?rows.map((a,i)=>`<article class="managed-asset"><div><strong>${esc(a.display_name)}</strong><span class="managed-asset-tag ${a.status==='active'?'in-use':''}">${a.status==='active'?(a.role==='font'?a.font_uses.map(role=>courseFontRoles[role]).join(' · '):'当前使用'):a.status==='candidate'?'候选':'已移出'}</span><p class="muted">${esc(roles[a.role])}${a.font_family?' · '+esc(a.font_family+' '+a.font_style):''}${a.is_directory&&a.file_count?' · '+a.file_count+' 个文件':''}${a.uses?' · '+a.uses+' 个画面已选':''}</p></div><div class="actions"><button data-managed-preview="${i}">预览</button><button data-managed-rename="${i}">改名</button>${a.status!=='active'&&!(['font','transition'].includes(a.role)&&a.status==='candidate')?`<button data-managed-use="${i}">${a.status==='archived'?(isAssetCandidate(a.role)?'恢复候选':'重新关联'):'设为默认'}</button>`:''}${a.status!=='archived'?`<button data-managed-remove="${i}" ${a.uses||isAssetCandidate(a.role)&&a.status==='active'?'disabled':''} title="${a.uses?'先为引用画面更换底板':isAssetCandidate(a.role)&&a.status==='active'?(a.role==='font'?'先修改对应的字体用途':'先选用另一款'):''}">${a.status==='active'&&a.role!=='font'?'解除关联':'移出候选'}</button>`:''}</div><div class="managed-asset-preview" data-managed-preview-target="${i}" hidden></div></article>`).join(''):'<p class="empty">暂无此类素材，可浏览本地文件添加。</p>'}</div><div id="asset-manager-confirm" hidden></div>`;
  d.querySelector('.asset-manager-list').scrollTop=preserved;
  wireFontAssignments(d);
  $('asset-manager-close').onclick=()=>d.close();$('asset-manager-role').onchange=e=>{assetManagerRole=e.target.value;drawAssetManager();$('asset-manager-role').focus()};$('asset-manager-archives').onchange=e=>{assetManagerShowArchive=e.target.checked;drawAssetManager();$('asset-manager-archives').focus()};

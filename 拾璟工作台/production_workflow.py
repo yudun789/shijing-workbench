@@ -38,10 +38,11 @@ def require_main_audio(lesson):
         raise ValueError('请到「剪辑与文稿」试听并选择主收音，核对音画同步后确认；多段录制需逐段确认并合并')
 
 def material_checklist(project,lesson):
-    shared=project['shared'];teacher=project.get('instructor',{});bar=shared.get('namebar',{})
+    from production_namebars import resolve_namebar_spec
+    shared=project['shared'];spec=resolve_namebar_spec(project,lesson)
     missing=[label for role,label in REQUIRED_MATERIALS.items() if not shared.get(role)]
     main=bool(lesson.get('assets',{}).get('main_video') or recording_groups(lesson))
-    named=bool(bar.get('contains_name_verified') or (teacher.get('verified') and teacher.get('name')))
+    named=spec['status']=='ready'
     # Older imported productions can have their own recorded opening review.
     legacy=lesson.get('workflow_started') is None and bool(lesson.get('composition') or lesson.get('scenes'))
     return {'missing_shared':missing,'main':main,'namebar':named or legacy}

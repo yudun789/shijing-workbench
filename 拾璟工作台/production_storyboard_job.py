@@ -17,7 +17,7 @@ from production_store import current_design_signature
 
 PLAN = """为这节课制作可编辑分镜。只回 JSON，version:1,task:storyboard_plan,plan,draft。
 配图数量与版式必须用项目带图统计、批准模板和规则决定。缺同类样片容量时用已有证据的版式或有教学理由的纯文字；不要编造阈值、色值证据、讲师姓名或批准。
-plan.scenes 与 draft.scenes 一一对应，从剪后 0 秒开始。每幕 plan 写 start_frame（30 帧时基）、visual_mode（full/side/presenter/full_presenter）、reason（是否配图的教学理由）、images，另填批准的 skeleton_id+skeleton_version 或 is_new_pattern:true+new_pattern_reason+new_pattern_evidence。
+plan.scenes 与 draft.scenes 一一对应，从剪后 0 秒开始。每幕 plan 写 start_frame（30 帧时基）、visual_mode（full/side/presenter/full_presenter）、reason（是否配图的教学理由）、images，另填批准的 skeleton_id+skeleton_version 或 is_new_pattern:true+new_pattern_reason+new_pattern_evidence。人名条按 namebar_config 区分：teacher_asset 用本课专属单层，blank_shared_with_text 用公共无字条加上方原生姓名文字双层，并依据 namebar_reference 对齐位置与出入场。
 每幅教学图写 layer_id（draft 当前幕中从 1 开始的图层位置）、slot:[x,y,w,h]（整数）、origin（generated/courseware/photograph）、content、anchor（口播原句）、anchor_frame（剪后整数帧，图片此时可见）。只要有教学配图，只有 slots.images 存在的骨架才可引用。其余必须标注新创版式，使用项目同类容量证据。generated 再写 composition，source 在 draft 里填 illustration:planned。已有课件／实拍写 source_asset 与 source_reference。讲师同屏的图写 role:main。
 plan.multi_image_decisions 是数组，每段多图填 scene_starts（连续幕起帧）、mode（full_screen/lecturer_sequential/split_scenes）、relationship（comparison/listing）、detail（normal/high）、reason。全屏同屏多图用互不重叠的等大槽位，每图 caption_layer_id 对应可见文字。比例须在该项目版式计数的实测区间内，教学图可见宽至少 288px。原生出图优先用 CLI 可产的 3:2、2:3 或 1:1 槽位。
 plan.jump_reviews 按输入 joins 的 ID 填 {status:confirmed/continuous/pending,observation,exception?}。用附带的相邻原片核对，比较人物在完整画面中的横纵位置。输入 known_jump_reviews 是与本轮粗剪指纹绑定的人工确认点。实际跳帧优先对齐全屏切换或可见的幕内变化，无覆盖时须有具体例外。pending 会阻断。不存在的接点不填。
@@ -132,9 +132,12 @@ def plan_proposal(store, project, lesson, folder, context, job, previous, target
         'layout_regions': context['regions'], 'style': assessment,
         'fonts': {key: {k: f[k] for k in ('family', 'name', 'role') if k in f}
                   for key, f in context['fonts'].items()},
+        'resolved_design_fonts':{key:{k:font.get(k) for k in ('source','postscript_name','role_hint','sizes')}
+                                 for key,font in context['fonts'].items()},
         'assets': list(context['assets']), 'according_to_ppt': context['according_to_ppt'],
         'packaging': [{key:p[key] for key in ('id','source','role','name')} for p in packaging],
         'opening_namebar': context['reusable_namebar'], 'teacher_ending': context['teacher_ending'],
+        'namebar_config':context.get('namebar_config'),'namebar_reference':context.get('namebar_reference'),
         'rules': context['production_rules'], 'feedback': job['options'].get('feedback') or (previous or {}).get('feedback'),
     }
     payload['skeletons'] = {key: {k: row.get(k) for k in ('version', 'mode', 'content_type', 'slots', 'applies')}

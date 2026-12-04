@@ -160,6 +160,7 @@ def layered_video_tracks(service,project,lesson,work,progress,offset,media,clip,
             from itertools import groupby
 
             def graphic_cue(layer):
+                if layer.get('namebar_role')=='text':return layer['id']
                 if (scene['id'],layer['id']) in selected:
                     return layer['id']
                 return cues[scene['id']].get(layer['id'],(0,''))[0] if layer['kind']=='text' or native_shape(layer) else None
@@ -264,9 +265,13 @@ def layered_video_tracks(service,project,lesson,work,progress,offset,media,clip,
                                   'motion':motion})
             else:
                 role=source_role(layer.get('source'))
-                visual_overlay=role=='namebar'
-                reveal=layer.get('reveal_at',0) if visual_overlay else 0
-                visible=min(end-start-reveal,layer.get('visible_for',5 if role=='namebar' else end-start))
+                is_namebar=role in {'namebar','teacher_namebar'} or layer.get('namebar_role')=='text'
+                visual_overlay=is_namebar
+                bar=next((item for item in layers if source_role(item.get('source')) in {'namebar','teacher_namebar'}),None)
+                reveal=(bar or layer).get('reveal_at',0) if is_namebar else 0
+                learned=((project.get('shared') or {}).get('sample_project') or {}).get('namebar_reference') or {}
+                duration=(bar or layer).get('visible_for',learned.get('duration_seconds') or 5)
+                visible=min(end-start-reveal,duration if is_namebar else layer.get('visible_for',end-start))
                 if round(visible*fps)<=0:
                     continue
                 if layer.get('moving_asset'):
@@ -279,12 +284,13 @@ def layered_video_tracks(service,project,lesson,work,progress,offset,media,clip,
                     if png not in stills:
                         stills[png]=media(png,still=True,alpha=True)
                     asset_key=stills[png]
-                if role=='namebar' and scene is scenes[-1] and scene is not scenes[0] and 'reveal_at' not in layer:
+                if is_namebar and scene is scenes[-1] and scene is not scenes[0] and 'reveal_at' not in (bar or layer):
                     reveal=max(0,end-start-visible)
                 label=layer.get('text','').partition('\n')[0][:24] or layer.get('source') or names[layer['kind']]
                 row={**clip(asset_key,f'{scene["id"]} {names[layer["kind"]]} · {label}',offset+start+reveal,visible),
                      'visual_overlay':visual_overlay,'motion_asset':bool(layer.get('moving_asset')),
-                     'layer_id':layer['id'],'scene_id':scene['id']}
+                      'layer_id':layer['id'],'scene_id':scene['id'],
+                      'namebar_role':layer.get('namebar_role') or ('bar' if role in {'namebar','teacher_namebar'} else None)}
                 if (scene['id'],layer['id']) in selected:
                     row['animation_scene_start']=round((offset+start)*fps)
                 if group:=group_at.get(layer['id']):

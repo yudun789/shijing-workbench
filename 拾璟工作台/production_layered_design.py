@@ -28,7 +28,8 @@ SIZE = (1920, 1080)
 STILLS = {'.png', '.jpg', '.jpeg', '.webp'}
 PACKAGING_IMAGES = {'background':('person_background','人物背景'),
                     'side':('side','侧板装饰'),'full':('full','全屏底板'),
-                    'namebar':('namebar','已核实姓名的人名条')}
+                     'namebar':('namebar','公共人名条（无字底板）'),
+                     'teacher_namebar':('teacher_namebar','老师专属人名条')}
 ADD_IMAGE_FIELDS = {'type','source','x','y','w','h','before_id','opacity'}
 AUTHORING = """在本课 Codex 会话通读 lesson-context.json 的剪后口播和可用课件，查看项目样片，先构思整课再生成 draft.json。
 先在会话原有的工作目录执行下方 register 命令，登记当前本机课节会话。若工作目录不属于本项目，回到工作台重新打开本课。
@@ -41,11 +42,11 @@ AUTHORING = """在本课 Codex 会话通读 lesson-context.json 的剪后口播�
 逐幕写 visual_mode（presenter/side/full/full_presenter）及 sample_ref（本项目中能说明采用了哪些风格特征的截图 id，允许参考不同画面类型）。纯讲师用于交流、串讲；侧板由讲师带少量要点；全屏给图解、对照或较完整内容；全屏＋讲师用于内容为主且讲师仍能帮助引导的分镜，用全屏底板和独立 person 层。给讲师裁取头肩或上半身近景并放进出镜框，根据构图决定位置、尺寸、轮廓、底色和描边。图文应有完整的阅读空间。
 全屏＋讲师的 person 层用 x,y,w,h 设置出镜框外边界，再填 frame（shape 可选 ellipse/rounded/rect，crop 为从抠像后 1920×1080 人物画布取近景的 [x,y,w,h]，fill 为底色，stroke 为边线，stroke_width 为像素）。讲师脸部在框内水平居中，头顶留少量空间，两肩按构图自然裁切。生成时会按人物试样自动调整横向取景，重绘后检查实际画面；需要手动纠偏时可设 auto_center=false 后微调 crop。框的位置可随版式变化。
 人物预览有绿边或绿底就单独修正人物层。可在 draft.json 顶层加 presenter_preview（color 为从当前原片取得的十六进制 RGB、method、crop 为原片 x,y,w,h 四个整数、similarity、blend、despill、scale、x、y），只调整设计稿中的人物试样。
-从 fonts 中按样片分别选择标题和正文字体，填写 draft.json 顶层 fonts 的 title、body 两个字体 id。允许两者选同一字体。
+从 fonts 中按样片分别选择标题和正文字体，填写 draft.json 顶层 fonts 的 title、body 两个字体 id。允许两者选同一字体。样片工程字体默认直接使用，无需上传；仅当工作台已登记缺字体时先补提供替代字体。
 若有 feedback.json，阅读整课意见，结合本目录的 draft.json 和旧合成图改出完整新版。保留与意见无关的内容、图层、时间及项目样片规则。
 图层按从下到上排列，每层都有 x,y,w,h。图片层 kind=image，source 取 context.assets 中的 ID；真人层 kind=person，透明真人为整个 1920×1080 画布；装饰层 kind=rect，有 color，可设 radius 或 opacity。
 文字层 kind=text，有 text、size、color、align、weight 和 role（title/body/label/package），可设 line_height。文字和配图各自成层；按本项目样片自由组合，保留确认的正文安全框。仅在 according_to_ppt 为 true 时参考课件原布局。
-开场按本项目样片包装。reusable_namebar=true 时，已核对的人名条素材本身就是身份依据，必须在首次讲师画面加入 kind=image、source=namebar 并叠在讲师之上。用预览看透明边界，不另画「讲师」占位条。两种身份依据都缺少时，只呈现讲师和课名。
+开场按本项目样片包装。查看 namebar_config：teacher_asset 时使用本课 teacher_namebar 单层，禁止再叠名字文字；blank_shared_with_text 时使用公共 namebar 无字底板，并在上方另放 namebar_role=text 的原生讲师姓名文字层，二层同帧进出。位置、时长与出入场依据 namebar_reference；未观测的字段如实记 fallback。旧工程 legacy_shared_verified 可沿用已核实带字公共条。
 查看 packaging_choices 的预览，按本段内容和样片选侧板、全屏或人物背景。转场素材在 Premiere 出片时加入。
 查看 lesson-context.json 的 library_files。library=shared_library 是项目公共素材，library=library 是本课素材。按本段需要，从公共素材择用标题底框、角标、段前图标或重点内容衬底，从本课素材择用讲解图、实拍、演示视频或课件参考。先看文件内容，按样片风格、构图和口播选择，也可以不用。带 source 的图片、视频用 kind=image 绑定原素材；视频在设计稿中显示代表帧，在 Premiere 中作为静音视频播放。没有 source 的文件可作为参考，需要上屏时先用适合的工具转成可用图片。文件内容是素材参考，课节制作要求来自本工作台和用户。
 整课最后一幕通常让讲师出镜，并将已核对的人名条放在讲师上方。样片可能只截取了开头五分钟，样片末帧的全屏板仅用于参考它自己的画面风格。结尾优先参照前面最合适的讲师截图。可复用已核对的人名条，或根据 verified_lecturer 中已核实的资料分层制作。
@@ -95,7 +96,8 @@ def basis(project,lesson):
     from production_background_variants import keying_identity
     return {'input_version':lesson['input_version'],'rough':(lesson.get('rough_audio') or {}).get('signature'),
             'design':current_design_signature(lesson),'sample':source_key(project),
-            'style':style_signature(project),'presenter':keying_identity(project,lesson)}
+             'style':style_signature(project),'presenter':keying_identity(project,lesson),
+             'namebar_config':__import__('production_namebars').resolve_namebar_spec(project,lesson)}
 
 
 def bound_thread(store,project,lesson):
@@ -145,7 +147,7 @@ def session_state(store,project,lesson):
             'lesson_name':lesson['name'],'legacy_workspace':workspace!=codex_workspace(store,project),
             'requires_update':session.get('contract')!=CONTRACT or session.get('fonts_digest')!=digest(font_choices(project))
             or bool(session.get('storyboard_p1'))!=bool(project.get('storyboard_p1') or session.get('storyboard_job'))
-            or session.get('packaging_digest')!=packaging_digest(project) or session.get('rules_digest')!=digest(rules)
+            or session.get('packaging_digest')!=packaging_digest(project,lesson) or session.get('rules_digest')!=digest(rules)
             or session.get('library_digest',digest({}))!=library_digest(project,lesson) or not current_authoring,
             'thread_id':bound_thread(store,project,lesson),
             'storyboard_job':session.get('storyboard_job'),
@@ -179,7 +181,7 @@ def write_session(store,project,lesson,folder,session):
         write_json(folder/'lesson-context.json',context)
         session['sample_refs_digest']=digest(context['sample_frames'])
         session['fonts_digest']=digest(context['fonts'])
-        session['packaging_digest']=packaging_digest(project)
+        session['packaging_digest']=packaging_digest(project,lesson)
         session['library_digest']=library_digest(project,lesson)
         if project.get('storyboard_p1') or session.get('storyboard_job'):
             from production_storyboard_p1 import capacity_basis, FPS, visual_candidates
@@ -218,7 +220,7 @@ def prepare_codex_workspace(store,project,lesson,expected_session_id):
     if (not active['legacy_workspace'] and session.get('contract')==CONTRACT
             and bool(session.get('storyboard_p1'))==bool(project.get('storyboard_p1'))
             and session.get('fonts_digest')==digest(font_choices(project))
-            and session.get('packaging_digest')==packaging_digest(project)
+            and session.get('packaging_digest')==packaging_digest(project,lesson)
             and session.get('rules_digest')==digest(snapshot(store.directory,project,lesson))
             and session.get('library_digest',digest({}))==library_digest(project,lesson)):
         write_authoring(store,project,lesson,legacy)
@@ -253,7 +255,7 @@ def prepare_codex_workspace(store,project,lesson,expected_session_id):
     prepared_assets,_=session_assets(project,lesson,folder,active['according_to_ppt'])
     for key,path in prepared_assets.items():
         context['assets'].setdefault(key,str(path))
-    context.update(packaging_context(project,context['assets']))
+    context.update(packaging_context(project,context['assets'],lesson))
     include_library_context(project,lesson,context)
     write_json(folder/'lesson-context.json',context)
     for source,path in registered_assets(legacy).items():
@@ -282,13 +284,18 @@ def lesson_timing(lesson):
     return rough_timing(lesson,probe(main['path'])['duration'])
 
 
-def packaging_options(project):
+def packaging_options(project,lesson=None):
     from production_background_variants import options
+    from production_namebars import resolve_namebar_spec
     rows={}
+    spec=resolve_namebar_spec(project,lesson) if lesson else None
     for source,(role,label) in PACKAGING_IMAGES.items():
+        if source=='teacher_namebar':
+            if spec and spec['mode']=='teacher_asset':rows[source]=(source,{**spec['asset'],'display_name':label})
+            continue
         if role=='namebar':
             bar=project['shared'].get('namebar') or {}
-            if bar.get('contains_name_verified') and bar.get('path'):
+            if bar.get('path') and (bar.get('contains_name_verified') or spec and spec['mode']=='blank_shared_with_text'):
                 rows[source]=(source,{**bar,'display_name':label})
             continue
         for i,asset in enumerate(options(project,role)):
@@ -296,16 +303,16 @@ def packaging_options(project):
     return rows
 
 
-def packaging_digest(project):
-    return digest({key:[asset['path'],asset.get('fingerprint')] for key,(_,asset) in packaging_options(project).items()})
+def packaging_digest(project,lesson=None):
+    return digest({key:[asset['path'],asset.get('fingerprint')] for key,(_,asset) in packaging_options(project,lesson).items()})
 
 
-def packaging_context(project,assets):
+def packaging_context(project,assets,lesson=None):
     from production_backgrounds import motion
     from production_media import fingerprint
     choices=[]
     moving={}
-    for source,(role,asset) in packaging_options(project).items():
+    for source,(role,asset) in packaging_options(project,lesson).items():
         if source not in assets:
             continue
         choices.append({'source':source,'role':role,'name':asset['display_name'],'preview':str(assets[source])})
@@ -314,8 +321,11 @@ def packaging_context(project,assets):
             stamp=fingerprint(path)
             if asset.get('fingerprint') and asset['fingerprint']!=stamp:
                 raise ValueError(f'素材「{asset["display_name"]}」已变化，请重新导入')
-            moving[source]={'path':str(path),'fingerprint':stamp,'once':role=='namebar'}
-    return {'packaging_choices':choices,'moving_packaging':moving,'reusable_namebar':'namebar' in assets,
+            moving[source]={'path':str(path),'fingerprint':stamp,'once':role in {'namebar','teacher_namebar'}}
+    spec=__import__('production_namebars').resolve_namebar_spec(project,lesson) if lesson else None
+    return {'packaging_choices':choices,'moving_packaging':moving,
+            'reusable_namebar':bool({'namebar','teacher_namebar'} & assets.keys()),
+            'namebar_config':spec,'namebar_reference':spec.get('reference') if spec else None,
             'teacher_ending':'background' in assets}
 
 
@@ -326,11 +336,11 @@ def session_assets(project,lesson,folder,according_to_ppt=False):
     media.mkdir(exist_ok=True)
     assets={}
     from production_backgrounds import STILLS as PLATE_STILLS
-    for key,(role,asset) in packaging_options(project).items():
+    for key,(role,asset) in packaging_options(project,lesson).items():
         path=within(asset['path'])
         if path.suffix.lower() in PLATE_STILLS:
             assets[key]=path
-        elif role=='namebar':
+        elif role in {'namebar','teacher_namebar'}:
             from production_namebars import prepare_preview
             from production_visual_profile import profile
             poster_at=profile(project).get('namebar_preview_second')
@@ -338,7 +348,7 @@ def session_assets(project,lesson,folder,according_to_ppt=False):
             if poster_at is None:
                 poster_at=min(2,duration/2) if duration else 2
             poster=Path(prepare_preview(path,media,poster_at)['poster']['path'])
-            assets[key]=media/'namebar.png'
+            assets[key]=media/(key+'.png')
             copy2(poster,assets[key])
         else:
             assets[key]=_poster(path,2,media/(key.replace(':','-')+'.png'))
@@ -372,6 +382,8 @@ def prepare(store,project,lesson,according_to_ppt=False,session_id=None,feedback
     from project_sample_rules import current,extract_sample_frames
     from production_media import probe
 
+    from course_fonts import require_sample_fonts_resolved
+    require_sample_fonts_resolved(project)
     require_inputs(project,lesson)
     if any(s.get('locked') for s in lesson['scenes']):
         raise ValueError('整课换稿会影响锁定画面，请先核对锁定状态')
@@ -402,14 +414,14 @@ def prepare(store,project,lesson,according_to_ppt=False,session_id=None,feedback
     transcript=[{'start':round(chunk[0]['start'],2),'end':round(chunk[-1]['end'],2),
                  'text':''.join(w.get('display',w['text']) for w in chunk)}
                 for i in range(0,len(words),43) if (chunk:=words[i:i+43])]
-    instructor=project.get('instructor') or {}
+    instructor=__import__('production_namebars').effective_instructor(project,lesson)
     context={
         'project':project['name'],'lesson':lesson['name'],'duration':timing['duration'],'according_to_ppt':bool(according_to_ppt),
         'regions':project['regions'],'typography':project['typography'].get('roles',{}),'visual_profile':project.get('visual_profile'),
         'sample_frames':reference_frames(refs),'sample_rules':report.get('agent_rules'),
         'sample_evidence':report.get('sample_evidence'),
         'fonts':font_choices(project),'assets':{k:str(v) for k,v in assets.items()},
-        **packaging_context(project,assets),
+        **packaging_context(project,assets,lesson),
         'presenter_source':lesson['assets']['main_video']['path'],
         'ppt_pages':pages,'transcript':transcript,'verified_lecturer':{k:instructor.get(k) for k in ('name','unit','title')}
         if instructor.get('verified') and instructor.get('name') else None}
@@ -496,8 +508,8 @@ def remap_layer_cues(layers,ids):
 
 
 def font_choices(project):
-    from course_fonts import design_fonts
-    return design_fonts(project)
+    from course_fonts import resolved_design_fonts
+    return resolved_design_fonts(project)
 
 
 def layered_visual_mode(layers):
@@ -543,6 +555,13 @@ def sample_style_rows(rows,context):
 
 
 def verify_opening_namebar(rows,context):
+    config=context.get('namebar_config') or {}
+    if config.get('mode') in {'teacher_asset','blank_shared_with_text'}:
+        for row in rows:
+            if any(isinstance(layer,dict) and layer.get('kind')=='person' for layer in row.get('layers') or []):
+                _verify_namebar_layers(row.get('layers') or [],config,'首次讲师画面')
+                return
+        raise ValueError('首次讲师画面缺少讲师和人名条')
     if not context.get('reusable_namebar'):
         return
     for row in rows:
@@ -566,9 +585,27 @@ def verify_teacher_ending(rows,context):
     person=next((i for i,a in enumerate(layers) if isinstance(a,dict) and a.get('kind')=='person' and a.get('opacity',1)!=0),None)
     if person is None:
         raise ValueError('整课结尾需保留讲师出镜。样片截断处的全屏板不能作为整课结尾依据')
+    config=context.get('namebar_config') or {}
+    if config.get('mode') in {'teacher_asset','blank_shared_with_text'}:
+        _verify_namebar_layers(layers,config,'整课结尾')
+        return
     if context.get('reusable_namebar') and not any(isinstance(a,dict) and a.get('kind')=='image'
               and a.get('source')=='namebar' and a.get('opacity',1)!=0 for a in layers[person+1:]):
         raise ValueError('整课结尾需在讲师上方使用已核对的人名条素材（source=namebar）')
+
+def _verify_namebar_layers(layers,config,where):
+    person=next((i for i,a in enumerate(layers) if isinstance(a,dict) and a.get('kind')=='person' and a.get('opacity',1)!=0),-1)
+    source=config['source']
+    bars=[i for i,a in enumerate(layers) if isinstance(a,dict) and a.get('kind')=='image' and a.get('source')==source and a.get('opacity',1)!=0]
+    texts=[(i,a) for i,a in enumerate(layers) if isinstance(a,dict) and a.get('namebar_role')=='text' and a.get('opacity',1)!=0]
+    if person<0 or len(bars)!=1 or bars[0]<=person:
+        raise ValueError(where+'须在讲师上方放置'+source+'人名条')
+    if config['mode']=='teacher_asset':
+        if texts:raise ValueError(where+'的老师专属人名条已含姓名，不得叠加文字层')
+    else:
+        name=(config.get('lecturer') or {}).get('name')
+        if not name or not texts or not any(i>bars[0] and a.get('kind')=='text' and name in a.get('text','') for i,a in texts):
+            raise ValueError(where+'的公共无字人名条须有上方原生文字层，包含已核实的讲师姓名')
 
 def verify_sample_review(scenes,review):
     rows=review.get('sample_review')
@@ -615,6 +652,14 @@ def checked_layer(raw,layer_id,sources):
         low=(-limit if kind!='text' else 0) if key in ('x','y') else 1
         layer[key]=checked_number(raw.get(key),'图层 '+key,low,limit)
     layer['opacity']=checked_number(raw.get('opacity',1),'不透明度',0,1)
+    if 'namebar_role' in raw:
+        role=raw['namebar_role']
+        if (role=='bar' and (kind!='image' or raw.get('source') not in {'namebar','teacher_namebar'})
+                or role=='text' and kind!='text' or role not in {'bar','text'}):
+            raise ValueError('人名条图层角色无效')
+        layer['namebar_role']=role
+    if 'visible_for' in raw:
+        layer['visible_for']=checked_number(raw['visible_for'],'人名条显示秒数',1/30,3600)
     defaults={'opacity':1}
     if kind=='text':
         defaults.update(align='left',weight=500,line_height=1.2)
@@ -841,6 +886,13 @@ def build_scenes(project,lesson,timing,draft,assets,folder,make_presenter=presen
                 raise ValueError(f'第 {index} 幕「{title}」图层 {layer_index}：{exc}') from exc
             if layer['kind']=='text' and fonts:
                 layer['font_id']=fonts['title' if layer['role']=='title' else 'body']
+            if layer.get('source') in {'namebar','teacher_namebar'} or layer.get('namebar_role')=='text':
+                if 'visible_for' not in layer:
+                    learned=((context or {}).get('namebar_reference') or {}).get('duration_seconds')
+                    layer['visible_for']=learned if type(learned) in (int,float) and learned>0 else 5
+                    if learned is None:
+                        layer.setdefault('fallbacks',[]).append({'source':'fallback','field':'visible_for','value':5,
+                            'usage':'namebar_duration','reason':'样片未观测到人名条时长'})
             if layer['kind'] in ('person','image'):
                 if layer['source']=='person':
                     path=media/(sid+'-person.png')
@@ -1015,14 +1067,14 @@ def packaging_images(store,project,lesson):
         return {}
     packaging={}
     for source,(role,_) in PACKAGING_IMAGES.items():
-        shared=project['shared'].get(role) or {}
-        if not assets.get(source) or not shared.get('path') or (role=='namebar' and not shared.get('contains_name_verified')):
+        shared=(lesson.get('assets') if role=='teacher_namebar' else project['shared']).get(role) or {}
+        if not assets.get(source) or not shared.get('path') or (role=='namebar' and not shared.get('contains_name_verified') and shared.get('namebar_mode')!='blank_shared'):
             continue
         original=store.owned_path(pid,shared['path'])
         path=store.owned_path(pid,assets[source])
         expected=original if original.suffix.lower() in STILLS else folder/'layers'/(source+'.png')
-        if source=='namebar' and original.suffix.lower() not in STILLS:
-            poster=folder/'layers'/('namebar-'+digest(shared.get('fingerprint'))[:16]+'.png')
+        if source in {'namebar','teacher_namebar'} and original.suffix.lower() not in STILLS:
+            poster=folder/'layers'/('namebar-'+digest([shared.get('fingerprint'),source])[:16]+'.png')
             if path==poster and path.is_file():
                 packaging[source]=path
                 continue
@@ -1107,6 +1159,8 @@ def render_session(store,folder):
 
 
 def publish(store,project,lesson,session_id,background_job=None):
+    from course_fonts import require_sample_fonts_resolved
+    require_sample_fonts_resolved(project)
     from production_media import fingerprint
     from project_sample_rules import signature
     folder=session_folder(store,project['id'],lesson['id'],session_id,project)
@@ -1170,13 +1224,12 @@ def publish(store,project,lesson,session_id,background_job=None):
                'layers':s['plan']['layers']} for s in scenes]
         sample_style_rows(rows,context)
         if saved.get('contract')==CONTRACT:
-            if saved.get('packaging_digest')!=packaging_digest(project):
+            if saved.get('packaging_digest')!=packaging_digest(project,lesson):
                 raise ValueError('包装候选已更新，请重新准备 Codex 会话')
             if 'library_digest' in saved and saved['library_digest']!=library_digest(project,lesson):
                 raise ValueError('素材库已更新，请从工作台重新打开本课 Codex 会话')
-            verify_opening_namebar(rows,{'reusable_namebar':bool((project['shared'].get('namebar') or {}).get('contains_name_verified'))})
-            verify_teacher_ending(rows,{'teacher_ending':'background' in context['assets'],
-                                         'reusable_namebar':'namebar' in context['assets']})
+            verify_opening_namebar(rows,context)
+            verify_teacher_ending(rows,context)
         verify_sample_review(scenes,review)
         if saved.get('rules_digest') is not None:
             rule_work['rule_application']=checked_application(rules,scenes,review)
@@ -1221,7 +1274,7 @@ def publish(store,project,lesson,session_id,background_job=None):
                     raise ValueError('审核后的素材库视频发生变更')
             if layer['kind']=='image' and saved.get('contract')==CONTRACT:
                 if not library_source:
-                    moving=packaging_context(project,{source:layer['path']})['moving_packaging'].get(source)
+                    moving=packaging_context(project,{source:layer['path']},lesson)['moving_packaging'].get(source)
                     if layer.get('moving_asset')!=moving:
                         raise ValueError('审核后的动态包装来源已变化，请重新准备')
             if layer['kind'] not in ('image','person'):

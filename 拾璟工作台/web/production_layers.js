@@ -92,7 +92,7 @@ function designRuleRecord(l){
 function layerName(layer){
  if(layer.kind==='person')return layer.frame?'讲师出镜框':'讲师原片';
  if(layer.kind==='text')return ({title:'标题',body:'正文',label:'小标题',package:'包装文字'}[layer.role]||'文字')+' · '+layer.text.split('\n')[0].slice(0,21);
- if(layer.kind==='image')return ({background:'人物背景',full:'全屏底板',side:'侧板装饰',namebar:'人名条'}[layer.source]||'配图 · '+layer.source);
+ if(layer.kind==='image')return ({background:'人物背景',full:'全屏底板',side:'侧板装饰',namebar:'公共人名条',teacher_namebar:'老师专属人名条'}[layer.source]||'配图 · '+layer.source);
  return '装饰';
 }
 

@@ -128,6 +128,104 @@ def inspect_sample_motion(path, fps=30):
     return observations
 
 
+def inspect_sample_namebar(path, *, fps=30):
+    """Locate a sample namebar and keep measured geometry distinct from fallback gaps."""
+    from sample_pr_evidence import inspect_project
+    from sample_pr_instances import flatten
+    analysis=inspect_project(path,inventory={'status':'offline','catalogs':{}})
+    components=analysis['components']
+    root=read_project(path);objects=index(root)
+    matches=[(sequence,layer) for sequence in analysis['sequences'] for layer in sequence['layers']
+             if '人名条' in (layer.get('name') or '') or 'namebar' in (layer.get('name') or '').casefold()]
+    empty={'schema':1,'source':'fallback','observed':False,'bar_box':None,'duration_seconds':None,
+           'appearances':[],'entry_motion':{'kind':'cut','source':'fallback'},
+           'exit_motion':{'kind':'cut','source':'fallback'},'text_slots':[]}
+    if not matches:return empty
+    sequence,layer=matches[0]
+    span=layer['span'];duration=span[1]-span[0] if None not in span else None
+    def linked(parent,path):
+        node=parent.find(path) if parent is not None else None
+        return objects.get(ref(node)) if node is not None else None
+    clip=objects.get(layer['id'])
+    sub=linked(clip,'ClipTrackItem/SubClip')
+    source_clip=linked(sub,'Clip')
+    media_source=linked(source_clip,'Clip/Source')
+    media=linked(media_source,'MediaSource/Media')
+    video=linked(media,'VideoStream')
+    def rect(value):
+        try:
+            numbers=[float(v) for v in value.split(',')]
+            return numbers if len(numbers)==4 else None
+        except (AttributeError,ValueError):return None
+    media_rect=rect(video.findtext('FrameRect')) if video is not None else None
+    seq_rect=rect(sequence.get('frame_rect')) or [0,0,1920,1080]
+    transforms=[components[key]['transform'] for key in flatten(layer['components'],components)
+                if components[key]['match_name']=='AE.ADBE Motion' and components[key].get('transform')]
+    transform=transforms[0] if transforms else {}
+    values={key:row.get('initial') for key,row in transform.items()}
+    box=None
+    if media_rect and values.get('position') and values.get('scale') is not None:
+        mw,mh=media_rect[2]-media_rect[0],media_rect[3]-media_rect[1]
+        sw,sh=seq_rect[2]-seq_rect[0],seq_rect[3]-seq_rect[1]
+        scale=values['scale']/100
+        hscale=(values.get('horizontal_scale') or 100)/100
+        anchor=values.get('anchor') or [.5,.5]
+        w,h=mw*scale*hscale*1920/sw,mh*scale*1080/sh
+        x,y=values['position'][0]*1920-anchor[0]*w,values['position'][1]*1080-anchor[1]*h
+        box={'x':round(x,3),'y':round(y,3),'w':round(w,3),'h':round(h,3),'source':'pr_project'}
+    transitions={(row['id'],row['phase']):row for row in analysis['instances']['transitions']}
+    def edge(phase):
+        key='head' if phase=='entry' else 'tail'
+        ref_id=layer.get('transition_refs',{}).get(key)
+        item=transitions.get((ref_id,phase))
+        if item:
+            ticks=round((item['span'][1]-item['span'][0])*SECOND)
+            return {'kind':'track_transition','match_name':item['match_name'],'duration_ticks':ticks,
+                    'frames':round(ticks/frame_ticks(fps)),'transition_id':ref_id,'source':'pr_project'}
+        for component_id in flatten(layer['components'],components):
+            part=components[component_id]
+            if part['match_name'] not in {'AE.ADBE Motion','AE.ADBE Opacity'}:continue
+            for param in part['parameters']:
+                keys=[row for row in param.get('keyframes',[]) if 'ticks' in row]
+                if len(keys)<2:continue
+                keys.sort(key=lambda row:row['ticks'])
+                local=[row['ticks']-round((layer.get('media_in_seconds') or 0)*SECOND) for row in keys]
+                total=round(duration*SECOND) if duration else 0
+                both=total>0 and local[0]<=frame_ticks(fps) and total-local[-1]<=frame_ticks(fps) and len(keys)>=4
+                if phase=='entry' and local[0]<=frame_ticks(fps):
+                    selected=keys[:2] if both else keys
+                    return {'kind':'keyframes','match_name':part['match_name'],'component_id':component_id,
+                            'parameter_id':param.get('parameter_id'),'keys':selected,'source':'pr_project'}
+                if phase=='exit' and total>0 and total-local[-1]<=frame_ticks(fps):
+                    selected=keys[-2:] if both else keys
+                    return {'kind':'keyframes','match_name':part['match_name'],'component_id':component_id,
+                            'parameter_id':param.get('parameter_id'),'keys':selected,'source':'pr_project'}
+        if video is not None and (video.findtext('AlphaType') in {'1','2'} or (video.findtext('HasAlpha') or '').lower()=='true'):
+            return {'kind':'video_alpha','source':'pr_project'}
+        return {'kind':'cut','source':'pr_project'}
+    appearances=['opening' if row[1]['span'][0]==min(x[1]['span'][0] for x in matches) else 'closing'
+                 for row in matches if None not in row[1]['span']]
+    text_slots=[]
+    if box and duration:
+        bar_track=int(layer['track'][1:])
+        for candidate in sequence['layers']:
+            if candidate is layer or None in candidate['span'] or not candidate['track'].startswith('V') or int(candidate['track'][1:])<=bar_track:
+                continue
+            if candidate['span'][1]<=span[0] or candidate['span'][0]>=span[1]:continue
+            for key in flatten(candidate['components'],components):
+                part=components[key]
+                if part['match_name']!='AE.ADBE Text' or not part.get('text'):continue
+                data=part['text'];run=next(iter(data['runs']),{})
+                text_slots.append({'role':'name' if not text_slots else 'detail','text':run.get('text'),
+                                   'size':run.get('size'),'color':run.get('color'),'font':run.get('font'),
+                                   'observed':True,'source':'pr_project'})
+    return {'schema':1,'source':'pr_project' if box else 'fallback','observed':bool(box),
+            'sequence_id':sequence['id'],'clip_id':layer['id'],'track':layer['track'],
+            'bar_box':box,'transform':values,'media_size':[media_rect[2]-media_rect[0],media_rect[3]-media_rect[1]] if media_rect else None,
+            'duration_seconds':duration,'appearances':sorted(set(appearances)),
+            'entry_motion':edge('entry'),'exit_motion':edge('exit'),'text_slots':text_slots}
+
+
 def compatible_sample_edge(edges,group,edge):
     direct=edges.get((group,edge))
     if direct:
@@ -149,13 +247,94 @@ def sample_motion_group(layer):
     from production_layered_design import source_role
 
     source=source_role(layer.get('source'))
-    if source in {'side','namebar'}:
+    if layer.get('namebar_role') in {'bar','text'} or source in {'namebar','teacher_namebar'}:
+        return 'namebar'
+    if source=='side':
         return source
     if layer['kind'] in {'text','rect'} or (layer.get('decoration') and layer.get('cue_with')):
         return 'graphic'
     if layer['kind']=='image' and source not in {'full','background','transition'}:
         return 'picture'
     return None
+
+
+def write_namebar_keyframes(graphics,clip,motion,start,end,edge,reference_sources=None):
+    """Copy measured first/last curve onto the matching native component in media time."""
+    objects=index(graphics.root)
+    chain=objects[ref(clip.find(CHAIN))]
+    target=None;target_component=None
+    source_id=motion.get('parameter_id')
+    source_match=motion.get('match_name')
+    allowed=({source_match,'AE.ADBE Graphic Group'} if source_match=='AE.ADBE Motion'
+             else {source_match} if source_match
+             else {'AE.ADBE Motion','AE.ADBE Graphic Group','AE.ADBE Opacity'})
+    def find_target():
+        for link in chain.findall('ComponentChain/Components/Component'):
+            component=objects[ref(link)]
+            match=component.findtext('MatchName')
+            if match not in allowed:continue
+            for param_link in component.findall('Component/Params/Param'):
+                param=objects[ref(param_link)]
+                if param.findtext('ParameterID')==source_id:
+                    return param,component
+        return None,None
+    target,target_component=find_target()
+    if target is None and reference_sources and motion.get('component_id') in reference_sources:
+        donor=reference_sources[motion['component_id']]
+        cloned=graphics.clone(donor,{},reference_sources)
+        objects=index(graphics.root)
+        for param_link in cloned.findall('Component/Params/Param'):
+            param=objects[ref(param_link)]
+            old_keys=param.find('Keyframes')
+            if old_keys is not None:param.remove(old_keys)
+            varying=param.find('IsTimeVarying')
+            if varying is not None:varying.text='false'
+        if cloned.findtext('MatchName')=='AE.ADBE Motion' and chain.find('DefaultMotion') is not None:
+            chain.remove(chain.find('DefaultMotion'))
+        if cloned.findtext('MatchName')=='AE.ADBE Opacity' and chain.find('DefaultOpacity') is not None:
+            chain.remove(chain.find('DefaultOpacity'))
+        items=chain.find('ComponentChain/Components')
+        if items is None:items=ET.SubElement(chain.find('ComponentChain'),'Components',{'Version':'1'})
+        ET.SubElement(items,'Component',{'Index':str(len(items)),'ObjectRef':cloned.get('ObjectID')})
+        target,target_component=find_target()
+    if target is None:raise ValueError('人名条目标片段缺少与样片关键帧匹配的原生参数')
+    keys=motion.get('keys') or []
+    if len(keys)<2:raise ValueError('样片人名条关键帧不足')
+    first,last=keys[0]['ticks'],keys[-1]['ticks']
+    span=last-first
+    if span<=0 or span>end-start:raise ValueError('人名条关键帧超出目标片段')
+    sub=objects[ref(clip.find('ClipTrackItem/SubClip'))]
+    source_clip=objects[ref(sub.find('Clip'))]
+    media_in=int(source_clip.findtext('Clip/InPoint','0'))
+    first_out=media_in+(0 if edge=='head' else end-start-span)
+    initial=(target.findtext('StartKeyframe') or '').split(',')
+    original=keys[0]['value']
+    base=initial[1] if len(initial)>1 else original
+    records=[]
+    for key in keys:
+        value=key['value']
+        if source_id=='1' and source_match!='AE.ADBE Opacity' and ':' in value and ':' in original and ':' in base:
+            values=[float(v) for v in value.split(':')]
+            origin=[float(v) for v in original.split(':')]
+            baseline=[float(v) for v in base.split(':')]
+            if len(values)==len(origin)==len(baseline):value=':'.join(format(a+b-c,'.17g') for a,b,c in zip(values,baseline,origin))
+        tick=first_out+round((key['ticks']-first)/graphics.frame)*graphics.frame
+        records.append(','.join([str(tick),value,key['interpolation_code'],*key.get('curve_fields',[])]))
+    keyframes=target.find('Keyframes')
+    if keyframes is None:keyframes=ET.SubElement(target,'Keyframes')
+    merged={}
+    for existing in (keyframes.text or '').strip(';').split(';'):
+        if existing and ',' in existing:
+            try:merged[int(existing.split(',',1)[0])]=existing
+            except ValueError:pass
+    for record in records:
+        merged[int(record.split(',',1)[0])]=record
+    keyframes.text=';'.join(merged[tick] for tick in sorted(merged))+';'
+    varying=target.find('IsTimeVarying')
+    if varying is None:varying=ET.SubElement(target,'IsTimeVarying')
+    varying.text='true'
+    return {'parameter_id':source_id,'match_name':target_component.findtext('MatchName'),
+            'keyframes':records,'component_id':target_component.get('ObjectID')}
 
 
 def write_project(path, root):
@@ -361,7 +540,7 @@ class Graphics:
         self.chain=self.source[ref(self.donor.find(CHAIN))]
         self.sub=self.source[ref(self.donor.find('ClipTrackItem/SubClip'))]
         self.names=list(self.chain.findall('.//Component'))
-        self.next_id=max((int(n.get('ObjectID')) for n in root if n.get('ObjectID')),default=0)
+        self.next_id=max((int(n.get('ObjectID')) for n in root if (n.get('ObjectID') or '').isdigit()),default=0)
         self.media={}
         self.shape_source=None
         self.shape_template=shape_template or SHAPE_TEMPLATE
@@ -409,16 +588,19 @@ class Graphics:
         self.set_param(group,params,0,'0.5:0.5')
         source_text=params[ref(component.find('Component/Params/Param'))]
         from course_fonts import postscript_font
+        if font_file is None and (not isinstance(font_name,str) or not font_name.isascii() or not font_name.isprintable()):
+            raise ValueError('样片字体须提供合法 PostScript 名称')
         style(source_text,layer,font_name or postscript_font(font_file))
         component.find('Component/InstanceName').text=layer['text'].replace('\n','\r')
-        font=ImageFont.truetype(str(font_file),round(layer['size']))
-        try:font.set_variation_by_axes([layer['weight']])
-        except (OSError,AttributeError):pass
+        if font_file is not None:
+            font=ImageFont.truetype(str(font_file),round(layer['size']))
+            try:font.set_variation_by_axes([layer['weight']])
+            except (OSError,AttributeError):pass
         with Image.open(png) as still:
             box=still.getchannel('A').getbbox()
         if not box:
             raise ValueError('无法定位文字层 '+layer['text'][:24])
-        y=box[1]-font.getbbox(layer['text'].split('\n')[0],anchor='ls')[1]
+        y=box[1]-font.getbbox(layer['text'].split('\n')[0],anchor='ls')[1] if font_file is not None else box[1]+round(layer['size']*.85)
         align={'left':0,'center':.5,'right':1}[layer['align']]
         x=layer['x']+layer['w']*align
         self.set_param(component,params,2,f'{x/1920:.12f}:{y/1080:.12f}')
@@ -576,7 +758,7 @@ def main_video_tracks(root,objects,timeline):
 
 
 def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict_native=False,fps=None):
-    from course_fonts import design_fonts,postscript_font
+    from course_fonts import resolved_design_fonts,require_sample_fonts_resolved,postscript_font
     from production_layered_design import source_role
 
     target_fps=validate_fps(fps if fps is not None else (timeline.get("rate") or {}).get("fps",30))
@@ -586,7 +768,7 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
     graphics=Graphics(root,fps=target_fps)
     reference=project.get('shared',{}).get('sample_project')
     reference_sources,reference_edges,reference_report=({},{},[])
-    if reference and not animation:
+    if reference:
         from production_media import fingerprint
 
         path=Path(reference['path'])
@@ -599,9 +781,10 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
     tracks=main_video_tracks(root,objects,timeline)
     layers={sid:{l['id']:l for l in s['plan']['layers']} for sid,s in scenes.items()}
     from course_fonts import body_font
-    options=design_fonts(project,include_archived=True)
+    require_sample_fonts_resolved(project)
+    options=resolved_design_fonts(project,include_archived=True)
     typefaces={}
-    counts={'text_layers':0,'shape_layers':0,'combined_graphics':0,'sample_transitions':0,'borrowed_transitions':0,'reveal_layers':[],'transition_evidence':[],'layers':[]}
+    counts={'text_layers':0,'shape_layers':0,'combined_graphics':0,'sample_transitions':0,'borrowed_transitions':0,'reveal_layers':[],'transition_evidence':[],'layers':[],'namebar_evidence':[]}
     frame_graphics=[]
     if animation:
         from production_animation_cases import apply_case,verify_application
@@ -618,11 +801,19 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
         if key and key not in typefaces:
             if key not in options:
                 raise ValueError('Premiere 所需的设计稿字体已缺失，请恢复项目字体素材')
-            path=options[key]['path']
-            name=postscript_font(path)
+            path=options[key].get('path')
+            name=postscript_font(path) if path else options[key]['postscript_name']
             typefaces[key]=(path,name)
         if key:
             return typefaces[key]
+        if (project.get('shared') or {}).get('font'):
+            path=body_font(project)
+            return str(path),postscript_font(path)
+        if options:
+            wanted='title' if layer.get('role')=='title' else 'body'
+            chosen=next((row for row in options.values() if row.get('role_hint')==wanted),next(iter(options.values())))
+            path=chosen.get('path')
+            return (path,postscript_font(path) if path else chosen['postscript_name'])
         path=body_font(project)
         return str(path),postscript_font(path)
     for track,expected in zip(tracks,timeline['video'],strict=True):
@@ -693,10 +884,17 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
                 written='native_text' if kind=='text' else 'native_shape' if native_shape(member) else 'native_media' if row.get('motion_asset') or kind=='person' else 'raster_asset'
                 counts['layers'].append({'scene':sid,'layer':key,'kind':kind,'representation':written,
                                          'source':'fallback' if kind=='rect' and written=='raster_asset' else 'design',
-                                         'reason':'形状超出当前原生写出器支持范围' if kind=='rect' and written=='raster_asset' else '按确认稿写出'})
+                                          'reason':'形状超出当前原生写出器支持范围' if kind=='rect' and written=='raster_asset' else '按确认稿写出',
+                                          'track':track.get('ObjectUID'),'clip':item.get('ObjectID'),
+                                          'start_ticks':start,'end_ticks':end})
                 if key in native_ids:
                     counts['layers'][-1].update(track=track.get('ObjectUID'),clip=item.get('ObjectID'),
                                                 component=native_ids[key],start_ticks=start,end_ticks=end)
+                    if kind=='text':
+                        font_path,font_name=font_for(member)
+                        counts['layers'][-1].update(font_name=font_name,
+                            font_source='sample_project' if font_path is None else options.get(member.get('font_id'),{}).get('source','uploaded_font'),
+                            baseline_source='fallback' if font_path is None else 'font_file')
             if actions:
                 previous=objects[ref(links[number-1])] if number else None
                 for action in actions:
@@ -711,24 +909,34 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
                                   case_source=case['source'],case_frames=case['source_frames'])
                     if written.get('transition'):
                         transitions.append(written['transition'])
-            if reference and not animation:
+            if reference and (not animation or group=='namebar' and not actions):
                 for edge in ('head','tail'):
+                    specific=((reference.get('namebar_reference') or {}).get('entry_motion' if edge=='head' else 'exit_motion') or {}) if group=='namebar' else {}
                     donor=compatible_sample_edge(reference_edges,group,edge)
-                    if not donor:
-                        continue
-                    template,frames=donor
-                    link=graphics.transition(item,edge,start,end,template,reference_sources,frames)
-                    if link:
-                        transitions.append(link)
-                        direct=(group,edge) in reference_edges
-                        counts['sample_transitions' if direct else 'borrowed_transitions']+=1
-                        observed=next((r for r in reference_report if r['selected'] and r['transition_id']==template.get('ObjectID')), {})
-                        counts['transition_evidence'].append({
-                            'scene':sid,'layer':layer['id'],'edge':edge,'source':'pr_project' if direct else 'fallback',
-                            'reason':'本组直接观测' if direct else '对侧效果和时长一致，借用其他组同端样例',
-                            'group':group,'observation':observed,'output_id':link[1],
-                            'donor_id':template.get('ObjectID'),'match_name':template.findtext('.//MatchName'),
-                            'requested_output_frames':frames,'written_frames':min(frames,(end-start)//(2*FRAME))})
+                    if specific.get('kind')=='track_transition' and specific.get('transition_id') in reference_sources:
+                        donor=(reference_sources[specific['transition_id']],specific['frames'])
+                    if donor:
+                        template,frames=donor
+                        link=graphics.transition(item,edge,start,end,template,reference_sources,frames)
+                        if link:
+                            transitions.append(link)
+                            direct=(group,edge) in reference_edges or specific.get('transition_id')==template.get('ObjectID')
+                            counts['sample_transitions' if direct else 'borrowed_transitions']+=1
+                            observed=next((r for r in reference_report if r['selected'] and r['transition_id']==template.get('ObjectID')), {})
+                            counts['transition_evidence'].append({
+                                'scene':sid,'layer':layer['id'],'edge':edge,'source':'pr_project' if direct else 'fallback',
+                                'reason':'本组直接观测' if direct else '对侧效果和时长一致，借用其他组同端样例',
+                                'group':group,'observation':observed,'output_id':link[1],
+                                'donor_id':template.get('ObjectID'),'match_name':template.findtext('.//MatchName'),
+                                'requested_output_frames':frames,'written_frames':min(frames,(end-start)//(2*FRAME))})
+                    elif specific.get('kind')=='keyframes':
+                        key_written=write_namebar_keyframes(graphics,item,specific,start,end,edge,reference_sources)
+                        counts['namebar_evidence'].append({'scene':sid,'layer':layer['id'],'clip':item.get('ObjectID'),
+                                                           'edge':edge,'motion_kind':'keyframes','written':key_written})
+                    elif group=='namebar':
+                        counts['namebar_evidence'].append({'scene':sid,'layer':layer['id'],'clip':item.get('ObjectID'),
+                                                           'edge':edge,'motion_kind':specific.get('kind','cut'),
+                                                           'source':specific.get('source','fallback')})
         if transitions:
             parent=track.find('ClipTrack/TransitionItems')
             if parent.find('TrackItems') is not None:
@@ -749,7 +957,10 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
         counts['animation_entries']=writes
     write_project(project_path,root)
     if strict_native:
-        counts['native_readback']=verify_native_graphics(project_path,lesson,timeline,counts['layers'],frame_graphics)
+        fonts_written=[]
+        counts['native_readback']=verify_native_graphics(project_path,lesson,timeline,counts['layers'],frame_graphics,font_resolution=fonts_written)
+        counts['font_resolution']=fonts_written
+        counts['namebar_evidence']=verify_namebar_layers(project_path,project,lesson,timeline,counts['layers'],counts['namebar_evidence'],fps=target_fps)
         if frame_graphics:
             counts['presenter_frames']=verify_presenter_frames(project_path,lesson,timeline,frame_graphics,fps=target_fps)
         counts['unframed_presenters']=verify_unframed_presenters(project_path,lesson,timeline,fps=target_fps)
@@ -763,6 +974,75 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
     write_records(Path(project_path).parent,Path(project_path).stem+'-图层与转场依据',
                   [summary,*counts['layers'],*counts['transition_evidence'],*counts.get('animation_entries',[])])
     return counts
+
+
+def verify_namebar_layers(path,project,lesson,timeline,rows,written=(),*,fps=30):
+    from production_namebars import resolve_namebar_spec
+    from sample_pr_evidence import read_parameter
+    from sample_pr_graphics import text_style
+    root=read_project(path);objects=index(root)
+    tracks=main_video_tracks(root,objects,timeline)
+    evidence=[]
+    by_scene={}
+    step=frame_ticks(fps)
+    mapped={(r['scene'],r['layer']):r for r in rows}
+    for track,expected in zip(tracks,timeline['video'],strict=True):
+        links={ref(link) for link in track.findall(CLIP_ITEMS)}
+        for row in expected['clips']:
+            if row.get('namebar_role') not in {'bar','text'}:continue
+            record=mapped.get((row['scene_id'],row['layer_id'])) or {}
+            clip_id=record.get('clip')
+            if clip_id not in links:raise ValueError('人名条回读缺少对应轨道片段')
+            clip=objects[clip_id]
+            if (int(clip.findtext('ClipTrackItem/TrackItem/Start','-1')),
+                    int(clip.findtext('ClipTrackItem/TrackItem/End','-1')))!=(row['start']*step,row['end']*step):
+                raise ValueError('人名条入出点回读与时间线不符')
+            item={'scene':row['scene_id'],'layer':row['layer_id'],'role':row['namebar_role'],
+                  'clip':clip_id,'track':track.get('ObjectUID'),'start':row['start'],'end':row['end'],
+                  'head_transition':ref(clip.find('ClipTrackItem/HeadTransition')) if clip.find('ClipTrackItem/HeadTransition') is not None else None,
+                  'tail_transition':ref(clip.find('ClipTrackItem/TailTransition')) if clip.find('ClipTrackItem/TailTransition') is not None else None}
+            chain=objects[ref(clip.find(CHAIN))]
+            text_nodes=[objects[ref(link)] for link in chain.findall('ComponentChain/Components/Component')
+                        if objects[ref(link)].findtext('MatchName')=='AE.ADBE Text']
+            if row['namebar_role']=='text':
+                if len(text_nodes)!=1:raise ValueError('人名条文字层未写为独立 AE.ADBE Text')
+                param=objects[ref(text_nodes[0].find('Component/Params/Param'))]
+                item['text']=''.join(run['text'] for run in text_style(base64.b64decode(param.findtext('StartKeyframeValue')))['runs']).rstrip('\x00')
+            else:
+                if text_nodes:raise ValueError('人名条底板混入原生姓名文字')
+            matching=[]
+            for x in written:
+                if x.get('scene')==row['scene_id'] and x.get('layer')==row['layer_id']:
+                    if x.get('motion_kind')=='keyframes':matching.append(x)
+                    elif isinstance(x.get('keyframe_curves'),list):matching.extend(x['keyframe_curves'])
+            curves=[]
+            for curve in matching:
+                if curve.get('motion_kind')!='keyframes':continue
+                receipt=curve['written'];component=objects[receipt['component_id']]
+                parameter=next((objects[ref(link)] for link in component.findall('Component/Params/Param')
+                                if objects[ref(link)].findtext('ParameterID')==receipt['parameter_id']),None)
+                actual=read_parameter(parameter).get('keyframes',[]) if parameter is not None else []
+                actual_pairs={(x['ticks'],x['value']) for x in actual if 'ticks' in x}
+                expected_pairs={(int(r.split(',')[0]),r.split(',')[1]) for r in receipt['keyframes']}
+                if not expected_pairs<=actual_pairs:raise ValueError('人名条关键帧回读与预期不符')
+                item[curve['edge']+'_keyframes']=[int(r.split(',')[0]) for r in receipt['keyframes']]
+                curves.append(curve)
+            if curves:
+                item['keyframe_curves']=curves
+            evidence.append(item);by_scene.setdefault(row['scene_id'],[]).append(item)
+    spec=resolve_namebar_spec(project,lesson)
+    for scene in lesson['scenes']:
+        if not any(layer['kind']=='person' for layer in scene['plan']['layers']):continue
+        parts=by_scene.get(scene['id'],[])
+        if spec['mode']=='blank_shared_with_text' and parts:
+            bars=[r for r in parts if r['role']=='bar'];texts=[r for r in parts if r['role']=='text']
+            if len(bars)!=1 or not texts or any((r['start'],r['end'])!=(bars[0]['start'],bars[0]['end']) for r in texts):
+                raise ValueError('公共人名条底板与原生文字层未逐帧对齐')
+            name=(spec.get('lecturer') or {}).get('name')
+            if not any(name and name in r['text'] for r in texts):raise ValueError('公共人名条文字回读未命中讲师姓名')
+        if spec['mode']=='teacher_asset' and any(r['role']=='text' for r in parts):
+            raise ValueError('老师专属人名条多写了姓名文字层')
+    return evidence
 
 
 def verify_unframed_presenters(path,lesson,timeline,*,fps=None):
@@ -862,7 +1142,7 @@ def verify_unframed_presenters(path,lesson,timeline,*,fps=None):
     return result
 
 
-def verify_native_graphics(path,lesson,timeline,rows,frame_graphics=()):
+def verify_native_graphics(path,lesson,timeline,rows,frame_graphics=(),font_resolution=None):
     """Independently bind every approved text/rect layer to its serialized component."""
     from sample_pr_graphics import shape_appearance,shape_path,text_style
 
@@ -875,6 +1155,7 @@ def verify_native_graphics(path,lesson,timeline,rows,frame_graphics=()):
     actual={}
     used=set()
     issues=[]
+    font_resolution=[] if font_resolution is None else font_resolution
     for row in rows:
         key=(row['scene'],row['layer'])
         if key not in expected:
@@ -906,6 +1187,12 @@ def verify_native_graphics(path,lesson,timeline,rows,frame_graphics=()):
                 text=''.join(run['text'] for run in data['runs']).rstrip('\x00').replace('\r','\n')
                 if text!=layer['text'].replace('\r\n','\n').replace('\r','\n'):
                     raise ValueError('原生文字与设计稿不同')
+                expected_font=row.get('font_name')
+                if expected_font and expected_font not in data['font_table']:
+                    raise ValueError('原生文字字体与预期 PostScript 名不符')
+                font_resolution.append({'scene':key[0],'layer':key[1],'font_name':expected_font,
+                                        'font_table':data['font_table'],'font_source':row.get('font_source'),
+                                        'baseline_source':row.get('baseline_source')})
             else:
                 drawing=shape_path(binary(0))
                 appearance=shape_appearance(binary(1))
