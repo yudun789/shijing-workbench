@@ -245,8 +245,6 @@ def produce(service, project, lesson, work, progress):
     from production_premiere_timeline import STRATEGY
 
     script=Path(__file__).with_name('tools')/'premiere-mcp'/'produce-lesson.mjs'
-    if not script.is_file() or not (script.parent/'setup/payload/app/server/dist/index.js').is_file():
-        raise ValueError('本机 Premiere MCP 尚未安装')
     if service is None:
         if lesson.get('animation_plan'):
             raise ValueError('无法核对当前项目的动画案例库')
@@ -267,6 +265,8 @@ def produce(service, project, lesson, work, progress):
 
     checkpoint=next((path for path in sorted(work.glob('premiere-*/premiere-ready.json'),reverse=True)
                      if matching_attempt(path.parent)),None)
+    if not checkpoint and (not script.is_file() or not (script.parent/'setup/payload/app/server/dist/index.js').is_file()):
+        raise ValueError('本机 Premiere MCP 尚未安装')
     prepared=next((folder for folder in sorted(work.glob('premiere-*'),reverse=True)
                    if (folder/'premiere-result.json').is_file()
                    and (folder/'premiere-task.json').is_file()
@@ -332,6 +332,10 @@ def produce(service, project, lesson, work, progress):
                 'presenter_clips':record['presenter_clips'],'agent_review':record['review'],
                 'native_graphics':record.get('native_graphics')}
 
+    if checkpoint:
+        progress('premiere_produce','继续交付已通过抽检的 Premiere 序列')
+        return deliver(read(checkpoint))
+
     if animation_plan:
         from sample_pr_evidence import environment_inventory
         progress('premiere_produce','核对批准动画与当前 Premiere 宿主依赖')
@@ -341,10 +345,6 @@ def produce(service, project, lesson, work, progress):
         if host['blocked']:
             effects='、'.join(sorted({row['match_name']+'（'+row['status']+'）' for row in host['blocked']}))
             raise ValueError('动画案例所需效果在当前 Premiere 宿主无法确认可用：'+effects)
-
-    if checkpoint:
-        progress('premiere_produce','继续交付已通过抽检的 Premiere 序列')
-        return deliver(read(checkpoint))
 
     progress('premiere_produce','检查 Premiere MCP 连接')
     if not animation_plan:

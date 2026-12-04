@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import shutil
 import sqlite3
 import subprocess
 import threading
@@ -18,9 +20,53 @@ import numpy as np
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
+def resolve_tools_root():
+    configured = os.environ.get('SHIJING_TOOLS_DIR', '').strip()
+    if configured:
+        path = Path(configured).resolve()
+        if not path.is_dir():
+            raise ValueError(f'SHIJING_TOOLS_DIR 指向的工具目录不存在：{path}')
+        return path
+    for path in (ROOT / '工具', ROOT.parent / '工具'):
+        if path.is_dir():
+            return path.resolve()
+    return (ROOT / '工具').resolve()
+
+
+TOOLS_ROOT = resolve_tools_root()
+
+
+def resolve_media_bin():
+    configured = os.environ.get('SHIJING_MEDIA_BIN', '').strip()
+    if configured:
+        path = Path(configured).resolve()
+        if not path.is_dir():
+            raise ValueError(f'SHIJING_MEDIA_BIN 指向的媒体工具目录不存在：{path}')
+        return path
+    bundled = TOOLS_ROOT / 'ffmpeg-portable/ffmpeg-9.0.2-essentials_build/bin'
+    if any((bundled / name).is_file() for name in ('ffmpeg.exe', 'ffmpeg')):
+        return bundled
+    executable = shutil.which('ffmpeg')
+    if executable:
+        path = Path(executable).resolve().parent
+        if any((path / name).is_file() for name in ('ffprobe.exe', 'ffprobe')):
+            return path
+    return bundled
+
+
+def resolve_font_path():
+    configured = os.environ.get('SHIJING_FONT_PATH', '').strip()
+    if configured:
+        path = Path(configured).resolve()
+        if not path.is_file():
+            raise ValueError(f'SHIJING_FONT_PATH 指向的字体文件不存在：{path}')
+        return path
+    return TOOLS_ROOT / 'PR文字工程字体/ShijingCourseSC-Body.ttf'
+
+
 DATA = ROOT / '拾璟数据'
 REFERENCE_DIR = ROOT / '素材' / '通用规则学习视频'
-MEDIA_BIN = ROOT / '工具/ffmpeg-portable/ffmpeg-9.0.2-essentials_build/bin'
+MEDIA_BIN = resolve_media_bin()
 MODES = {'unknown', 'presenter', 'side', 'full'}
 TYPES = {'unassigned', 'intro', 'definition', 'classification', 'comparison', 'process', 'chart', 'summary', 'other'}
 RANK = {'general': 1, 'style': 2, 'project': 3, 'manual': 4}
@@ -38,9 +84,16 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def within(path, parent=ROOT):
+_DEFAULT_PARENT = object()
+
+
+def within(path, parent=_DEFAULT_PARENT):
     path = Path(path).resolve()
-    if not path.is_relative_to(parent.resolve()):
+    if parent is _DEFAULT_PARENT:
+        allowed = path.is_relative_to(ROOT.resolve()) or (TOOLS_ROOT.is_dir() and path.is_relative_to(TOOLS_ROOT.resolve()))
+    else:
+        allowed = path.is_relative_to(Path(parent).resolve())
+    if not allowed:
         raise ValueError('文件必须位于本项目目录内')
     return path
 

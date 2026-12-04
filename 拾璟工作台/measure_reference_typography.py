@@ -2,12 +2,39 @@
 import argparse
 import json
 import math
+import subprocess
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from production_media import fingerprint, probe, sha
-from production_render import _poster
+from core import MEDIA_BIN
+from production_media import sha
+
+
+def _file_fingerprint(path):
+    p = Path(path).resolve(strict=True)
+    s = p.stat()
+    return {'path':str(p),'bytes':s.st_size,'mtime_ns':s.st_mtime_ns}
+
+
+def probe(path):
+    command=[MEDIA_BIN/'ffprobe.exe','-v','error','-show_format','-of','json',path]
+    result=subprocess.run([str(arg) for arg in command],capture_output=True,timeout=30,
+                          creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    if result.returncode:
+        raise ValueError('样片媒体检查失败：'+result.stderr.decode('utf-8','replace')[-500:])
+    return {'duration':float(json.loads(result.stdout)['format']['duration'])}
+
+
+def _poster(video,second,out):
+    command=[MEDIA_BIN/'ffmpeg.exe','-v','error','-y','-ss',second,'-i',video,'-frames:v','1',out]
+    result=subprocess.run([str(arg) for arg in command],capture_output=True,timeout=60,
+                          creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    if result.returncode or not out.is_file():
+        raise ValueError('样片取帧失败：'+result.stderr.decode('utf-8','replace')[-500:])
+    with Image.open(out) as image:
+        image.verify()
+    return out
 
 
 def measure(frame, observation, font_path=None, *, font_status='unverified'):
@@ -92,9 +119,9 @@ def collect(sample, observations, output, *, project=None, font=None, matched_fo
     role_measurements={}
     for number,row in enumerate(rows):
         role_measurements.setdefault(row['role'],[]).append(number)
-    source=fingerprint(sample)
+    source=_file_fingerprint(sample)
     record={'schema_version':2,'project':project,'sample':source,'sha256':digest_before,
-            'sample_name':sample.name,'font':fingerprint(available_font) if available_font else None,
+            'sample_name':sample.name,'font':_file_fingerprint(available_font) if available_font else None,
             'requested_font':str(font) if font else None,'font_status':font_status,
             'font_sha256':font_digest,'matched_font_basis':matched_font_basis,
             'original_project_values_known':False,'confirmed':False,'rows':rows,'role_measurements':role_measurements}

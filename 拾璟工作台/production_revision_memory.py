@@ -74,8 +74,12 @@ def markdown(store,project=None):
     return '\n'.join(lines).rstrip()+'\n'
 
 
+def memory_path(store,project=None):
+    return (store.folder(project['id']) if project is not None else store.directory)/'制作修改复盘.md'
+
+
 def sync(store,project=None):
-    path=(store.folder(project['id']) if project is not None else store.directory.parent)/'制作修改复盘.md'
+    path=memory_path(store,project)
     path.parent.mkdir(parents=True,exist_ok=True)
     from tempfile import NamedTemporaryFile
     with NamedTemporaryFile('w',dir=path.parent,encoding='utf-8',delete=False) as draft:

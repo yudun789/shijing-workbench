@@ -1,8 +1,15 @@
 // Reuse OpenFilm's pure XML/draft serializers with the already checked local still states.
-import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
+import {readFileSync,writeFileSync,mkdirSync,existsSync,statSync} from 'node:fs';
 import {join,resolve,dirname} from 'node:path';import {pathToFileURL} from 'node:url';
 const task=JSON.parse(readFileSync(process.argv[2],'utf8'));
-const root=resolve(import.meta.dirname,'..');const base=join(root,'工具/openfilm-0.2.6/node_modules/openfilm/studio/server');
+const root=resolve(import.meta.dirname,'..');
+const configured=process.env.SHIJING_TOOLS_DIR?.trim();
+const candidates=configured?[resolve(configured)]:[join(root,'工具'),join(root,'..','工具')];
+if(configured&&(!existsSync(candidates[0])||!statSync(candidates[0]).isDirectory()))
+ throw new Error(`SHIJING_TOOLS_DIR 指向的工具目录不存在：${candidates[0]}`);
+const searched=candidates.map(path=>join(path,'openfilm-0.2.6/node_modules/openfilm/studio/server'));
+const base=searched.find(path=>existsSync(join(path,'nle.mjs'))&&existsSync(join(path,'jianying.mjs')));
+if(!base) throw new Error(`OpenFilm server 缺失；已检索：${searched.join('、')}`);
 const {xmemlDocument,xmlEscape}=await import(pathToFileURL(join(base,'nle.mjs')).href);
 const {jianyingDraft}=await import(pathToFileURL(join(base,'jianying.mjs')).href);
 function premiereXml(timeline) {

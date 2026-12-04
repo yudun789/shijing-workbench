@@ -12,10 +12,10 @@ import re
 from pathlib import Path
 from xml.sax.saxutils import escape
 from PIL import ImageFont
+from core import ROOT, resolve_font_path
 from rule_baseline import approved_baseline
 
-ROOT=Path(__file__).resolve().parent.parent
-FONT=ROOT/'工具/PR文字工程字体/ShijingCourseSC-Body.ttf'
+FONT=resolve_font_path()
 MODE_LABEL={'presenter':'人物画面','side':'人物＋侧板','full':'全屏内容'}
 RANK={'general':1,'style':2,'project':3,'manual':4}
 BOOL_FACTS={'teacher_led','needs_comparison','needs_relationship','needs_process','needs_detail',
@@ -28,7 +28,7 @@ PROFILE={'project':'','style':'','body_font_size':44,'line_height':1.3,
          'namebar':{'role':'none','contains_name_verified':False},'style_allows_inset':False}
 ENGINE_REVISION=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 # The optional, confirmed per-mode sizes do not change the rule bundle bindings.
-COMPATIBLE_BINDING_REVISIONS={ENGINE_REVISION,'0433921b61add83f1e5d6d45b5d32502411c273337bf3813b84d9a0377db6c8e','e3c7042e92baeb46a6376b1f7d3701586cccae3675adc73a8aaaa473b3271057',
+COMPATIBLE_BINDING_REVISIONS={ENGINE_REVISION,'946885b2d6d786f92b8328a03dcef347f01ac36ccd50f65ec2e636876813686a','0433921b61add83f1e5d6d45b5d32502411c273337bf3813b84d9a0377db6c8e','e3c7042e92baeb46a6376b1f7d3701586cccae3675adc73a8aaaa473b3271057',
                               '8a0c58a879f692f4ad32a6fe7be1d80f18824942adbc898f6193b6fc29e59d18'}
 
 

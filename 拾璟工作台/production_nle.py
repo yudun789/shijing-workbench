@@ -1,7 +1,7 @@
 """Portable media-backed PR XML / Jianying draft; titles remain raster graphics here."""
-import copy,shutil,zipfile
+import copy,os,shutil,subprocess,zipfile
 from pathlib import Path
-from core import ROOT,MEDIA_BIN,within
+from core import ROOT,TOOLS_ROOT,MEDIA_BIN,within
 from decision_service import write_json
 from decision_engine import digest
 from production_media import fingerprint,probe,run
@@ -536,7 +536,16 @@ def export_nle(service,d,l,work,progress,archive_media=True,production_transitio
         track=production_transition_track(service,d,l,work,offset,media,clip)
         if track:
             timeline['video'].append(track)
-    task=work/'nle-task.json';write_json(task,{'folder':str(work),'result':str(work/'nle-result.json'),'timeline':timeline,'premiere_only':premiere});run([NODE,ROOT/'拾璟工作台/production_nle.mjs',task])
+    task=work/'nle-task.json';write_json(task,{'folder':str(work),'result':str(work/'nle-result.json'),'timeline':timeline,'premiere_only':premiere})
+    command=[NODE,ROOT/'拾璟工作台/production_nle.mjs',task]
+    if TOOLS_ROOT.is_dir() and not os.environ.get('SHIJING_TOOLS_DIR'):
+        env=os.environ.copy();env['SHIJING_TOOLS_DIR']=str(TOOLS_ROOT)
+        result=subprocess.run([str(arg) for arg in command],capture_output=True,env=env,
+                              creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        if result.returncode:
+            raise ValueError('本地媒体处理失败：'+result.stderr.decode('utf-8','replace')[-1800:])
+    else:
+        run(command)
     (work/'字幕.srt').write_text(shift_srt(subtitle_for(l,0,l['duration']),round(offset*1000)),encoding='utf-8')
     if premiere:
         instructions=('解压到本机并在 Premiere Pro 2026 导入 Premiere.xml，保存为 .prproj。'

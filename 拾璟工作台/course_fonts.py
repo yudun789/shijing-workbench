@@ -6,12 +6,13 @@ from pathlib import Path
 import re
 import struct
 from PIL import ImageFont
+from core import resolve_font_path
 
 FAMILIES={'body':'Course','title':'CourseTitle','emphasis':'CourseEmphasis'}
 ROLE_NAMES={'body':'正文','title':'标题','emphasis':'重点内容'}
 _project=ContextVar('course_fonts',default={})
 
-RUNTIME_FONT = Path(__file__).resolve().parent.parent/'工具/PR文字工程字体/ShijingCourseSC-Body.ttf'
+RUNTIME_FONT = resolve_font_path()
 
 def body_font(project):
     asset = (project.get('shared') or {}).get('font') or {}
