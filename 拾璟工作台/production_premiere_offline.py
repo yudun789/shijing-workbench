@@ -11,6 +11,48 @@ from production_premiere_masks import OPACITY, add_mask
 
 
 ULTRA_KEY = 'AE.ADBE Ultra Key'
+MISSING_MONO = '已登记样品工程缺少可复核的单声道音频媒体模板，请登记包含单声道轨的样品工程'
+
+
+def canonical_media_name(name: str) -> str:
+    p=Path(name)
+    while len(p.suffixes)>=2 and p.suffixes[-1].casefold()==p.suffixes[-2].casefold():
+        p=p.with_suffix('')
+    return p.name
+
+
+def media_display_names(records):
+    names={}
+    groups={}
+    for record in records:
+        base=canonical_media_name(Path(record['path']).name)
+        groups.setdefault(base.casefold(),[]).append((record,base))
+    for group in groups.values():
+        paths={str(Path(record['path']).resolve()).casefold() for record,_ in group}
+        for record,base in group:
+            names[record['id']]=base if len(paths)==1 else f"{Path(record['path']).parent.name}/{base}"
+        used=set()
+        for record,_ in group:
+            label=names[record['id']]
+            candidate=label
+            index_=2
+            while candidate.casefold() in used:
+                candidate=f'{label} ({index_})'
+                index_+=1
+            names[record['id']]=candidate
+            used.add(candidate.casefold())
+    return names
+
+
+def audio_layout_mode(audio):
+    if not audio:
+        return None
+    channels=audio.get('streamChannels')
+    if channels==[2] or channels is None and audio.get('channels')==2:
+        return 'stereo'
+    if channels and all(value==1 for value in channels):
+        return 'mono_tracks'
+    raise ValueError(f'未验证的音频声道布局：{channels!r}，请登记对应的 Premiere 样品工程')
 
 
 def serialized_key_color(color):
@@ -59,6 +101,56 @@ def link(container,tag,node,index_):
     ET.SubElement(container,tag,{'Index':str(index_),key:identity(node)})
 
 
+def mono_channel_objects(master,clip,objects,count):
+    """Resolve Premiere 26 mono channel objects, rejecting inline or broken links."""
+    def resolve(node,tag):
+        target=objects.get(ref(node)) if node is not None else None
+        if target is None or target.tag!=tag:
+            raise ValueError('单声道音频通道对象引用或类型不符')
+        return target
+
+    def entries(container,tag):
+        if container is None:
+            raise ValueError('单声道音频缺少通道容器')
+        rows=container.findall(tag)
+        if len(rows)!=count or len(container)!=count or [row.get('Index') for row in rows]!=list(map(str,range(count))):
+            raise ValueError('单声道音频通道数量或顺序不符')
+        return rows
+
+    secondary=entries(clip.find('SecondaryContents'),'SecondaryContentItem')
+    chains=entries(master.find('AudioComponentChains'),'AudioComponentChain')
+    group=resolve(master.find('AudioClipChannelGroups'),'ClipChannelGroupVectorSerializer')
+    vectors=entries(group.find('ClipChannelVectors'),'ClipChannelVectorItem')
+    source_ref=ref(clip.find('Clip/Source'))
+    if not source_ref or objects.get(source_ref) is None or objects[source_ref].find('MediaSource/Media') is None:
+        raise ValueError('单声道音频缺少媒体来源对象')
+    resolved_secondary=[]
+    resolved_chains=[]
+    resolved_vectors=[]
+    resolved_serializers=[]
+    for i in range(count):
+        content=resolve(secondary[i],'SecondaryContent')
+        chain=resolve(chains[i],'AudioComponentChain')
+        vector=resolve(vectors[i],'ClipChannelVectorSerializer')
+        channel_container=vector.find('ClipChannels')
+        channel_rows=channel_container.findall('ClipChannelItem') if channel_container is not None else []
+        if (content.findtext('ChannelIndex')!=str(i) or ref(content.find('Content'))!=source_ref or
+                vector.findtext('ChannelType')!='0' or len(channel_rows)!=1 or len(channel_container)!=1 or
+                channel_rows[0].get('Index')!='0'):
+            raise ValueError('单声道音频来源或声道映射不符')
+        serializer=resolve(channel_rows[0],'ClipChannelSerializer')
+        if serializer.findtext('SourceClipIndex')!='0' or serializer.findtext('mSourceChannelIndex')!=str(i):
+            raise ValueError('单声道音频来源索引不符')
+        resolved_secondary.append(content)
+        resolved_chains.append(chain)
+        resolved_vectors.append(vector)
+        resolved_serializers.append(serializer)
+    for nodes in (resolved_secondary,resolved_chains,resolved_vectors,resolved_serializers):
+        if len({identity(node) for node in nodes})!=count:
+            raise ValueError('单声道音频通道对象重复引用')
+    return secondary,chains,vectors,resolved_secondary,resolved_chains,resolved_vectors,resolved_serializers
+
+
 class NativeTimeline:
     def __init__(self,donor,*,fps=30):
         self.fps=validate_fps(fps)
@@ -87,6 +179,7 @@ class NativeTimeline:
         self.root.insert(0,ET.Element('Project',{'ObjectRef':identity(self.project)}))
         self.clip_types={}
         self.master_types={}
+        self.mono_master_types=[]
         self.source_masters={}
         self.sequence_donor=None
         for item in source.findall('ClipProjectItem'):
@@ -110,11 +203,18 @@ class NativeTimeline:
             if suffix:
                 original=(item,master,clips,media)
                 self.source_masters.setdefault(Path(path).name.casefold(),[]).append(original)
+                self.source_masters.setdefault(canonical_media_name(path).casefold(),[]).append(original)
                 video_stream=media.find('VideoStream')
                 alpha=video_stream is not None and self.donors[ref(video_stream)].findtext('AlphaType') in {'1','2'}
                 audio_stream=media.find('AudioStream')
-                if audio_stream is not None and len(self.audio_layout(media))!=2:
-                    continue
+                if audio_stream is not None:
+                    layout=self.audio_layout(media)
+                    if layout and all(channel=={'channellabel':0} for channel in layout):
+                        if self.is_mono_master(master,clips,media):
+                            self.mono_master_types.append(original)
+                            continue
+                    if len(layout)!=2:
+                        continue
                 key=('still' if suffix in {'.png','.jpg','.jpeg','.webp','.tif','.bmp'} else 'movie',
                      'VideoClip' in clips,'AudioClip' in clips,alpha)
                 self.master_types.setdefault(key,original)
@@ -140,33 +240,59 @@ class NativeTimeline:
         self.assets={}
         self.sequences={}
 
+    def is_mono_master(self,master,clips,media):
+        audio=clips.get('AudioClip')
+        if audio is None:
+            return False
+        layout=self.audio_layout(media)
+        if not layout or any(channel!={'channellabel':0} for channel in layout):
+            return False
+        try:
+            if json.loads(audio.findtext('AudioChannelLayout','[]'))!=layout:
+                return False
+            mono_channel_objects(master,audio,self.donors,len(layout))
+            return True
+        except (ValueError,TypeError):
+            return False
+
     def add_bin_item(self,item):
         items=root_items(self.bin)
         link(items,'Item',item,len(items))
 
     def audio_layout(self,media):
         entry=media.find('AudioStream')
-        return json.loads(self.donors[ref(entry)].findtext('AudioChannelLayout','[]')) if entry is not None else []
+        if entry is None:
+            return []
+        try:
+            return json.loads(self.donors[ref(entry)].findtext('AudioChannelLayout','[]'))
+        except (ValueError,TypeError) as error:
+            raise ValueError('样品工程音频通道布局无法解析，请重新登记样品工程') from error
 
     def original_master(self,path,record):
         audio=record['audio']
         video=record.get('video')
-        for original in self.source_masters.get(path.name.casefold(),[]):
+        seen=set()
+        for original in self.source_masters.get(canonical_media_name(path.name).casefold(),[]):
             _,master,_,media=original
+            if identity(master) in seen:
+                continue
+            seen.add(identity(master))
             stream=media.find('VideoStream')
             rate=media.findtext('ConformedAudioRate')
             channels=self.audio_layout(media)
-            if (audio.get('streamChannels')!=[1]*len(channels) or not channels
-                    or any(channel!={'channellabel':0} for channel in channels)
-                    or len(master.findall('AudioComponentChains/AudioComponentChain'))!=len(channels)
-                    or rate!=str(round(SECOND/audio['sampleRate'])) or video is None or stream is None):
+            if (audio.get('streamChannels')!=[1]*len(channels) or not self.is_mono_master(master,original[2],media)
+                    or rate!=str(round(SECOND/audio['sampleRate'])) or bool(video)!=bool(stream)
+                    or canonical_media_name(media.findtext('FilePath','')).casefold()!=canonical_media_name(path.name).casefold()
+                    or int(self.donors[ref(media.find('AudioStream'))].findtext('Duration','0'))!=record.get('sourceDurationTicks')):
                 continue
+            if video is None:
+                return original
             video_stream=self.donors[ref(stream)]
             if (video_stream.findtext('FrameRect')==f"0,0,{video['w']},{video['h']}"
                     and video_stream.findtext('FrameRate')==str(round(SECOND/video['fps']))
-                    and int(video_stream.findtext('Duration'))==record['sourceDurationTicks']):
+                    and int(video_stream.findtext('Duration','0'))==record.get('sourceDurationTicks')):
                 return original
-        raise ValueError(f'已登记样品缺同名且通道、帧率和时长一致的原生多轨媒体记录：{path.name}')
+        return None
 
     def append_remapped(self,node):
         if 'ObjectID' in node.attrib:
@@ -177,15 +303,70 @@ class NativeTimeline:
         self.root.append(node)
         return node
 
+    def prune_unreferenced(self,identifiers):
+        pending=list(identifiers)
+        while pending:
+            identifier=pending.pop()
+            objects=index(self.root)
+            node=objects.get(identifier)
+            if node is None or any(target==identifier for parent in self.root if parent is not node
+                                   for _,_,target in references(parent)):
+                continue
+            pending.extend(target for _,_,target in references(node))
+            self.root.remove(node)
+
+    def adapt_mono(self,master,clip,stream,count):
+        objects=index(self.root)
+        old_count=len(clip.findall('SecondaryContents/SecondaryContentItem'))
+        secondary,chains,vectors,_,_,_,_=mono_channel_objects(master,clip,objects,old_count)
+        group=objects[ref(master.find('AudioClipChannelGroups'))]
+        layout=json.dumps([{'channellabel':0}]*count)
+        field(stream,'AudioChannelLayout',layout)
+        field(clip,'AudioChannelLayout',layout)
+        containers=(clip.find('SecondaryContents'),master.find('AudioComponentChains'),group.find('ClipChannelVectors'))
+        removed=[]
+        for container,rows in zip(containers,(secondary,chains,vectors),strict=True):
+            for entry in rows[count:]:
+                removed.append(ref(entry))
+                container.remove(entry)
+        self.prune_unreferenced(removed)
+        for i in range(old_count,count):
+            objects=index(self.root)
+            base_secondary=objects[ref(secondary[0])]
+            new_secondary=self.append_remapped(copy.deepcopy(base_secondary))
+            new_secondary.find('Content').set('ObjectRef',ref(clip.find('Clip/Source')))
+            field(new_secondary,'ChannelIndex',i)
+            link(containers[0],'SecondaryContentItem',new_secondary,i)
+            new_chain=self.writer.clone(objects[ref(chains[0])],{},objects)
+            link(containers[1],'AudioComponentChain',new_chain,i)
+            new_vector=self.writer.clone(objects[ref(vectors[0])],{},objects)
+            field(new_vector,'ChannelType',0)
+            serializer=index(self.root)[ref(new_vector.find('ClipChannels/ClipChannelItem'))]
+            field(serializer,'SourceClipIndex',0)
+            field(serializer,'mSourceChannelIndex',i)
+            link(containers[2],'ClipChannelVectorItem',new_vector,i)
+        mono_channel_objects(master,clip,index(self.root),count)
+
     def asset(self,record):
         path=Path(record['path']).resolve(strict=True)
         video,audio=record.get('video'),record.get('audio')
         kind='still' if video and video.get('still') else 'movie'
         alpha=bool((video or {}).get('alpha'))
         key=(kind,bool(video),bool(audio),alpha)
-        multitrack=bool(audio and audio.get('streamChannels') and audio['streamChannels']!=[2])
-        original=self.original_master(path,record) if multitrack else self.master_types.get(key)
-        if original is None and not alpha:
+        mode=audio_layout_mode(audio)
+        exact=self.original_master(path,record) if mode=='mono_tracks' else None
+        original=exact if exact else self.master_types.get(key) if mode!='mono_tracks' else None
+        if original is None and mode=='mono_tracks':
+            if not self.mono_master_types:
+                raise ValueError(MISSING_MONO)
+            wanted=len(audio['streamChannels'])
+            original=next((row for row in self.mono_master_types if bool(video)==('VideoClip' in row[2])
+                           and len(self.audio_layout(row[3]))==wanted),None)
+            if original is None:
+                original=next((row for row in self.mono_master_types if bool(video)==('VideoClip' in row[2])),None)
+            if original is None and not video:
+                original=self.mono_master_types[0]
+        if original is None and not alpha and mode!='mono_tracks':
             original=self.master_types.get((kind,True,True,False))
         if original is None:
             raise ValueError(f'样品缺可复核的媒体对象结构：{path.name}')
@@ -203,16 +384,17 @@ class NativeTimeline:
         if not audio:
             clear(m,'AudioComponentChains')
             clear(m,'DefMappingID')
-        m.find('Name').text=record['name']
+        display=self.display_names[record['id']]
+        m.find('Name').text=display
         source_media=copy.deepcopy(media)
         duration=record.get('sourceDurationTicks',record['durationFrames']*self.frame)
         for entry in list(source_media):
             if (entry.tag.startswith('MediaFileHistory') or entry.tag in {'ModificationState',
                     'ContentAndMetadataState','ActualMediaFilePath','RelativePath'} or
-                    entry.tag=='ImplementationID' and not multitrack):
+                     entry.tag=='ImplementationID' and not exact):
                 source_media.remove(entry)
         field(source_media,'FilePath',str(path))
-        field(source_media,'Title',record['name'])
+        field(source_media,'Title',display)
         field(source_media,'FileKey',uuid_text())
         memo={}
         for tag,stream in (('VideoStream',video),('AudioStream',audio)):
@@ -232,8 +414,8 @@ class NativeTimeline:
                 field(source_media,'ConformedAudioRate',rate)
                 for stale in ('ConformedAudioPath','PeakFilePath'):
                     clear(document,stale)
-                if stream['channels']!=2 and not multitrack:
-                    raise ValueError(f'需要已核验的 {stream["channels"]} 声道媒体结构：{path.name}')
+                if mode=='mono_tracks':
+                    field(document,'AudioChannelLayout',json.dumps([{'channellabel':0}]*len(audio['streamChannels'])))
             self.writer.clone(document,memo,self.donors)
         self.writer.clone(source_media,memo,self.donors)
         for name,node in clips.items():
@@ -244,8 +426,11 @@ class NativeTimeline:
             field(new,'OriginalDuration',duration)
             self.writer.clone(new,memo,self.donors)
         obj=self.writer.clone(m,memo,self.donors)
+        if mode=='mono_tracks' and not exact:
+            self.adapt_mono(obj,memo[identity(clips['AudioClip'])],
+                            memo[ref(media.find('AudioStream'))],len(audio['streamChannels']))
         node=copy.deepcopy(item)
-        node.find('ProjectItem/Name').text=record['name']
+        node.find('ProjectItem/Name').text=display
         result=self.writer.clone(node,memo,self.donors)
         self.add_bin_item(result)
         self.assets[record['id']]=(obj,{name:memo[identity(node)] for name,node in clips.items() if chosen[name]},video)
@@ -462,6 +647,7 @@ class NativeTimeline:
         rate=(timeline.get('rate') or {}).get('fps')
         if rate is not None and validate_fps(rate)!=self.fps:
             raise ValueError('时间线帧率与离线工程写入器目标帧率不一致')
+        self.display_names=media_display_names(timeline['files'])
         for item in timeline['files']:
             self.asset(item)
         main={**timeline,'id':'main'}
@@ -487,6 +673,57 @@ def verify_references(root):
     return objects
 
 
+def verify_source_audio_media(root,objects,files):
+    source_items={}
+    for item in root.findall('ClipProjectItem'):
+        master_link=item.find('MasterClip')
+        if master_link is None:
+            continue
+        master=objects[ref(master_link)]
+        clips={objects[ref(link)].tag:objects[ref(link)] for link in master.findall('Clips/Clip')}
+        audio_clip=clips.get('AudioClip')
+        if audio_clip is None:
+            continue
+        source=objects[ref(audio_clip.find('Clip/Source'))]
+        media_link=source.find('MediaSource/Media')
+        if media_link is None:
+            continue
+        media=objects[ref(media_link)]
+        source_items.setdefault(str(Path(media.findtext('FilePath','')).resolve()).casefold(),[]).append((item,master,audio_clip,media))
+    evidence=[]
+    display_names=media_display_names(files)
+    for record in files:
+        audio=record.get('audio')
+        if not audio:
+            continue
+        mode=audio_layout_mode(audio)
+        path=str(Path(record['path']).resolve()).casefold()
+        matches=source_items.get(path,[])
+        if len(matches)!=1:
+            raise ValueError(f'源媒体音频项目或真实文件路径不符：{record["path"]}')
+        item,master,clip,media=matches[0]
+        display=display_names[record['id']]
+        if (item.findtext('ProjectItem/Name')!=display or master.findtext('Name')!=display or
+                media.findtext('Title')!=display):
+            raise ValueError(f'源媒体显示名与规范化命名不符：{record["path"]}')
+        stream=objects[ref(media.find('AudioStream'))]
+        channels=json.loads(stream.findtext('AudioChannelLayout','[]'))
+        if mode=='mono_tracks':
+            count=len(audio['streamChannels'])
+            wanted=[{'channellabel':0}]*count
+            clip_channels=json.loads(clip.findtext('AudioChannelLayout','[]'))
+            if channels!=wanted or clip_channels!=wanted:
+                raise ValueError(f'源媒体单声道通道数量或布局不符：{record["path"]}')
+            try:
+                mono_channel_objects(master,clip,objects,count)
+            except ValueError as error:
+                raise ValueError(f'源媒体单声道通道结构不符：{record["path"]}：{error}') from error
+        evidence.append({'path':str(Path(record['path']).resolve()),'display_name':display,
+                         'stream_channels':audio.get('streamChannels',[audio['channels']]),
+                         'audio_layout_mode':mode,'audio_channel_layout':channels})
+    return evidence
+
+
 def verify_native_timeline(path,timeline):
     expected_fps=validate_fps((timeline.get('rate') or {}).get('fps',30))
     expected_step=frame_ticks(expected_fps)
@@ -496,6 +733,7 @@ def verify_native_timeline(path,timeline):
     records=[timeline,*timeline.get('nestedSequences',[])]
     by_id={node['id']:node['name'] for node in timeline.get('nestedSequences',[])}
     files={entry['id']:Path(entry['path']).resolve() for entry in timeline['files']}
+    source_audio=verify_source_audio_media(root,objects,timeline['files'])
     if len(by_name)!=len(records) or set(by_name)!={entry['name'] for entry in records}:
         raise ValueError('原生工程中的主序列及嵌套序列与任务清单不符')
     result=[]
@@ -557,6 +795,8 @@ def verify_native_timeline(path,timeline):
         except (KeyError,AttributeError,StopIteration,ValueError) as error:
             raise ValueError(f'原生序列「{name}」回读失败：{error}') from error
         result.append(row)
+    if result:
+        result[0]['source_audio_media']=source_audio
     return result
 
 
@@ -577,10 +817,6 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None):
     donor=service.store.owned_path(project['id'],source['path'])
     if not donor.is_file() or fingerprint(donor)!=source['fingerprint']:
         raise ValueError('样品 Premiere 工程的文件指纹已变化')
-    for scene in lesson['scenes']:
-        if any(layer['kind']=='person' and layer['opacity']>0 and not layer.get('frame')
-               for layer in scene['plan']['layers']):
-            raise ValueError(f"分镜 {scene['id']}：离线抠像参数的原生回读尚待核验")
     if not lesson.get('layered_design'):
         raise ValueError('离线原生工程需要已通过审核的分层设计稿')
     signature=current_design_signature(lesson)
@@ -630,6 +866,14 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None):
             item['audio']={'channels':sum(channels),'sampleRate':next(iter(rates)),'streamChannels':channels}
         timeline['files'].append(item)
         known.add(file)
+    display_names=media_display_names(timeline['files'])
+    by_path={str(Path(row['path']).resolve()).casefold():row for row in timeline['files']}
+    for source_row in original_sources:
+        item=by_path[str(Path(source_row['path']).resolve()).casefold()]
+        audio=item.get('audio')
+        source_row.update(stream_channels=audio.get('streamChannels',[audio['channels']]) if audio else None,
+                          audio_layout_mode=audio_layout_mode(audio),
+                          display_name=display_names[item['id']])
     filename=work/f'课节-V{version}.prproj'
     pending=work/f'课节-V{version}-校验中.prproj'
     raster=[]
@@ -655,6 +899,8 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None):
     report=finish_graphics(pending,project,lesson,timeline,animation=animation,strict_native=True,fps=target_fps)
     final_root=read_project(pending)
     final_objects=verify_references(final_root)
+    if timeline_result:
+        timeline_result[0]['source_audio_media']=verify_source_audio_media(final_root,final_objects,timeline['files'])
     final_sequences=[]
     for sequence in final_root.findall('Sequence'):
         groups=[final_objects[ref(link)] for link in sequence.findall('TrackGroups/TrackGroup/Second')]

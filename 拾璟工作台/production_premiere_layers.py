@@ -752,6 +752,7 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
         counts['native_readback']=verify_native_graphics(project_path,lesson,timeline,counts['layers'],frame_graphics)
         if frame_graphics:
             counts['presenter_frames']=verify_presenter_frames(project_path,lesson,timeline,frame_graphics,fps=target_fps)
+        counts['unframed_presenters']=verify_unframed_presenters(project_path,lesson,timeline,fps=target_fps)
     if animation:
         counts['animation_readback']=verify_application(project_path,writes)
     from production_usage_report import write_records
@@ -762,6 +763,103 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
     write_records(Path(project_path).parent,Path(project_path).stem+'-图层与转场依据',
                   [summary,*counts['layers'],*counts['transition_evidence'],*counts.get('animation_entries',[])])
     return counts
+
+
+def verify_unframed_presenters(path,lesson,timeline,*,fps=None):
+    from production_premiere_masks import OPACITY,components,parameters,value
+    from production_premiere_offline import ULTRA_KEY,serialized_key_color,verify_references
+
+    target_fps=fps if fps is not None else (timeline.get('rate') or {}).get('fps',30)
+    frame=frame_ticks(target_fps)
+    offset_sec=timeline.get('bodyOffset',0)/target_fps
+    root=read_project(path)
+    objects=verify_references(root)
+    tracks=main_video_tracks(root,objects,timeline)
+    expected={(scene['id'],layer['id']): (scene,layer) for scene in lesson['scenes']
+              for layer in scene['plan']['layers']
+              if layer['kind']=='person' and layer['opacity']>0 and not layer.get('frame')}
+    covered={}
+    result=[]
+    sequences={row['id']:row['name'] for row in timeline.get('nestedSequences',[])}
+    for track_index,(track,authored) in enumerate(zip(tracks,timeline['video'],strict=True)):
+        for entry,row in zip(track.findall(CLIP_ITEMS),authored['clips'],strict=True):
+            if not row.get('presenter') and not (row.get('sequenceId')=='lecturer-rough' and not row.get('enabled',True)):
+                continue
+            clip=objects[ref(entry)]
+            timing=clip.find('ClipTrackItem/TrackItem')
+            chain=objects[ref(clip.find(CHAIN))]
+            native=components(chain,objects)
+            by_name={node.findtext('MatchName'):node for node in native}
+            if len(by_name)!=len(native):
+                raise ValueError('讲师片段存在重复的原生效果组件')
+            if not row.get('enabled',True):
+                if timing.findtext('Enabled','true')!='false' or ULTRA_KEY in by_name:
+                    raise ValueError('不出镜讲师片段的隐藏状态或超级键组件不符')
+                continue
+            segments=row.get('presenter_segments')
+            if not segments:
+                continue
+            if (int(timing.findtext('Start','0')),int(timing.findtext('End','0')))!=(row['start']*frame,row['end']*frame) or timing.findtext('Enabled','true')=='false':
+                raise ValueError('无框讲师入出场时间或启用状态不符')
+            part=media_clip(objects,clip)
+            if (int(part.findtext('InPoint','-1')),int(part.findtext('OutPoint','-1')))!=(row['in']*frame,row['out']*frame):
+                raise ValueError('无框讲师源素材入出点不符')
+            source=objects[ref(part.find('Source'))]
+            sequence_link=source.find('SequenceSource/Sequence')
+            lecturer=sequences.get(row.get('sequenceId'))
+            if (row.get('sequenceId')!='lecturer-rough' or sequence_link is None or lecturer is None or
+                    objects[ref(sequence_link)].findtext('Name')!=lecturer):
+                raise ValueError('无框讲师没有引用讲师粗剪嵌套序列')
+            if chain.find('DefaultMotion') is not None or 'AE.ADBE Motion' not in by_name:
+                raise ValueError('无框讲师缺少原生运动或保留了默认运动')
+            motion=parameters(by_name['AE.ADBE Motion'],objects)
+            if 1 not in motion or 2 not in motion:
+                raise ValueError('无框讲师缺少可复核的原生位置或缩放参数')
+            target=row['motion']
+            center=tuple(map(float,value(motion[1]).split(':')))
+            if (any(abs(actual-(.5+target['center'][axis]))>1e-10
+                    for actual,axis in zip(center,('h','v'),strict=True)) or
+                    abs(float(value(motion[2]))-target['scale'])>1e-7):
+                raise ValueError('无框讲师的原生位置或缩放与设计稿不符')
+            key=by_name.get(ULTRA_KEY)
+            if (key is None or 3 not in parameters(key,objects) or 'offline_key_color' not in row or
+                    int(value(parameters(key,objects)[3]))!=serialized_key_color(row['offline_key_color'])):
+                raise ValueError('无框讲师超级键的主要颜色与设计稿不符')
+            opacity=row.get('opacity',1)
+            if opacity!=1:
+                component=by_name.get(OPACITY)
+                if (chain.find('DefaultOpacity') is not None or component is None or
+                        1 not in parameters(component,objects) or
+                        abs(float(value(parameters(component,objects)[1]))-opacity*100)>1e-7):
+                    raise ValueError('无框讲师的原生不透明度与设计稿不符')
+            cursor=row['start']
+            for segment in segments:
+                binding=(segment['scene'],segment['layer'])
+                if binding not in expected or binding in covered:
+                    raise ValueError('无框讲师分镜图层存在遗漏或重复绑定')
+                scene,layer=expected[binding]
+                interval=scene['plan']['scene']
+                expected_start=round((offset_sec+interval['start'])*target_fps)
+                expected_end=round((offset_sec+interval['end'])*target_fps)
+                if (segment['start']!=cursor or segment['end']<=cursor or
+                        segment['start']!=expected_start or segment['end']!=expected_end or
+                        segment['opacity']!=layer['opacity'] or segment['color']!=row['offline_key_color'] or
+                        segment['out']-segment['in']!=segment['end']-segment['start']):
+                    raise ValueError('无框讲师分镜片段覆盖、取色或透明度不符')
+                covered[binding]=segment
+                cursor=segment['end']
+            if cursor!=row['end']:
+                raise ValueError('无框讲师合并片段没有完整覆盖分镜时段')
+            result.append({'track':track_index,'clip':clip.get('ObjectID'),'sequence':lecturer,
+                           'start_frame':row['start'],'end_frame':row['end'],
+                           'in_frame':row['in'],'out_frame':row['out'],'segments':segments,
+                           'motion':target,'opacity':opacity,
+                           'key':{'match_name':ULTRA_KEY,'component':key.get('ObjectID'),
+                                  'color':row['offline_key_color'],'source':'current_media'},
+                           'host_review':'pending'})
+    if set(covered)!=set(expected):
+        raise ValueError('无框讲师工程片段未完整覆盖已确认设计稿')
+    return result
 
 
 def verify_native_graphics(path,lesson,timeline,rows,frame_graphics=()):

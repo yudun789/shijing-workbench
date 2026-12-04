@@ -189,6 +189,17 @@ def layered_video_tracks(service,project,lesson,work,progress,offset,media,clip,
                     key=nested['lecturer']
                     row={**clip(key,scene['id']+' 讲师粗剪',offset+start,end-start,start),
                          'sequenceId':key,'presenter':True,'motion':motion,'enabled':layer['opacity']>0}
+                    if offline_native and row['enabled'] and not layer.get('frame'):
+                        from production_premiere_offline import serialized_key_color
+
+                        settings=layer.get('keying') or lesson.get('_premiere_keying') or keying_settings(project,lesson)
+                        serialized_key_color(settings.get('color') if isinstance(settings,dict) else None)
+                        row.update(offline_key_color=settings['color'],
+                                   presenter_keying={'color':settings['color']},opacity=layer['opacity'],
+                                   presenter_segments=[{'scene':scene['id'],'layer':layer['id'],
+                                                        'start':row['start'],'end':row['end'],
+                                                        'in':row['in'],'out':row['out'],
+                                                        'opacity':layer['opacity'],'color':settings['color']}])
                     if layer.get('frame') and row['enabled']:
                         shot=layer['frame']; cx,cy,cw,ch=shot['crop']; border=shot['stroke_width']
                         ratio=max((w-2*border)/cw,(h-2*border)/ch)
@@ -303,8 +314,12 @@ def layered_video_tracks(service,project,lesson,work,progress,offset,media,clip,
                         previous.get('enabled') and row.get('enabled') and
                         not (previous.get('presenter_frame') or row.get('presenter_frame')) and
                         not (previous.get('layer_id') or row.get('layer_id')) and
-                        previous['end']==row['start'] and previous['out']==row['in'] and previous['motion']==row['motion']):
+                        previous['end']==row['start'] and previous['out']==row['in'] and previous['motion']==row['motion'] and
+                        previous.get('offline_key_color')==row.get('offline_key_color') and
+                        previous.get('opacity',1)==row.get('opacity',1)):
                     previous.update(end=row['end'],out=row['out'])
+                    if row.get('presenter_segments'):
+                        previous['presenter_segments'].extend(row['presenter_segments'])
                 else:
                     filled.append(row)
                 cursor=row['end']-round(offset*fps)
