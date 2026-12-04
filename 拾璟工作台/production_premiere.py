@@ -26,7 +26,9 @@ def next_premiere_version(lesson,saved_attempts=()):
     return max([len(projects),*numbered])+1
 
 
-def build_timeline(service, project, lesson, work, progress, version, *, offline_native=False):
+def build_timeline(service, project, lesson, work, progress, version, *, offline_native=False, fps=None):
+    from production_premiere_layers import resolve_project_fps
+    target_fps=resolve_project_fps(project,explicit_fps=fps)
     from production_nle import export_nle
     from production_workflow import current_artifact
     from production_background_variants import options
@@ -44,12 +46,13 @@ def build_timeline(service, project, lesson, work, progress, version, *, offline
             framing=digest(lesson.get('_premiere_keying') or lesson.get('keying') or project.get('keying'))
             if (candidate.get('strategy')==STRATEGY and candidate.get('sequenceVersion')==version
                     and candidate.get('framingSignature')==framing and layers and
+                    (candidate.get('rate') or {}).get('fps')==target_fps and
                     all(service.store.owned_path(project['id'],asset['path']).is_file() for asset in candidate['files'])):
                 return folder,candidate
     folder=work/'timeline'
     folder.mkdir(exist_ok=True)
     export_nle(service,project,lesson,folder,progress,archive_media=False,production_transitions=True,
-               sequence_version=version,offline_native=offline_native)
+               sequence_version=version,offline_native=offline_native,fps=target_fps)
     return folder,read(folder/'nle-task.json')['timeline']
 
 
@@ -162,7 +165,7 @@ def background_at(timeline,frame):
             return None
         seek=seek-clip['start']+clip['in']
     asset=next((row for row in timeline['files'] if row['id']==clip.get('fileId')),None)
-    return (asset['path'],seek/30) if asset else None
+    return (asset['path'],seek/(timeline.get('rate') or {}).get('fps',30)) if asset else None
 
 
 def review_native_frames(service, project, lesson, work, shots, progress, timeline=None):
@@ -171,6 +174,7 @@ def review_native_frames(service, project, lesson, work, shots, progress, timeli
     from production_agent_policy import stopped
     from production_render import _poster
 
+    fps=(timeline.get('rate') or {}).get('fps',30) if timeline else 30
     if not shots:
         return {'checks':[],'model':None}
     progress('premiere_produce',f'本机 Codex 正在核对 Premiere 渲染的 {len(shots)} 处人物试样')
@@ -180,14 +184,14 @@ def review_native_frames(service, project, lesson, work, shots, progress, timeli
         still=Path(shot['path']).with_suffix('.png')
         run([MEDIA_BIN/'ffmpeg.exe','-v','error','-y','-ss',shot.get('sample_offset',.15),'-i',shot['path'],
              '-frames:v','1',still],45)
-        picture={'id':f'shot-{index}','second':shot['frame']/30,'kind':'composite','path':str(still)}
+        picture={'id':f'shot-{index}','second':shot['frame']/fps,'kind':'composite','path':str(still)}
         if shot.get('framed_presenter'):
             picture['framed_presenter']=True
         pictures.append(picture)
         if isinstance(shot.get('source_frame'),(int,float)) and shot['source_frame']>=0:
-            original=_poster(lesson['assets']['main_video']['path'],shot['source_frame']/30,
+            original=_poster(lesson['assets']['main_video']['path'],shot['source_frame']/fps,
                              work/f'原片-{index}.jpg')
-            sources.append({'id':f'source-{index}','second':shot['source_frame']/30,
+            sources.append({'id':f'source-{index}','second':shot['source_frame']/fps,
                             'kind':'source','path':str(original)})
     bg=project['shared']['person_background']['path']
     seams=[]
@@ -309,7 +313,7 @@ def produce(service, project, lesson, work, progress):
             raise ValueError(str(error).replace('本地媒体处理失败：','').strip()) from error
 
     def deliver(record):
-        duration=task['timeline']['durationFrames']/30
+        duration=task['timeline']['durationFrames']/(task['timeline'].get('rate') or {}).get('fps',30)
         if not pr_project.is_file() or record['design_signature']!=current_design_signature(lesson):
             raise ValueError('Premiere 工程或设计签名已变化，请重新制作')
         if animation_plan:
@@ -368,7 +372,7 @@ def produce(service, project, lesson, work, progress):
         folder,timeline=build_timeline(service,project,timeline_lesson,attempt,progress,version)
         if timeline.get('strategy')!=STRATEGY:
             soundtrack=next(asset['path'] for asset in timeline['files'] if asset['name']=='program-audio.wav')
-            duration=timeline['durationFrames']/30
+            duration=timeline['durationFrames']/(timeline.get('rate') or {}).get('fps',30)
             if abs(probe(soundtrack)['duration']-duration)>.034:
                 raise ValueError('课程音轨与已确认的时间线长度不符')
             audio=attempt/'整课声音.wav'

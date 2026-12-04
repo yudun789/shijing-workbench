@@ -34,18 +34,18 @@ def prepare_preview(path,work,poster_at=None):
             'full_canvas':full_canvas(stream['width'],stream['height']),
             'poster':{'path':str(poster)},'fingerprint':info['fingerprint']}
 
-def prepare_overlay(bar,assets,duration,container):
+def prepare_overlay(bar,assets,duration,container,*,fps=30):
     video=bar['video'];source=within(video['path'])
     if fingerprint(source)!=video['fingerprint']:raise ValueError('人名条视频已变化，请重新导入和核对')
-    frames=max(1,min(round(duration*30),round(video['duration']*30)))
-    key=digest([video['fingerprint'],frames,bar['full_canvas'],bar.get('asset_box')])[:16]
+    frames=max(1,min(round(duration*fps),round(video['duration']*fps)))
+    key=digest([video['fingerprint'],frames,bar['full_canvas'],bar.get('asset_box'),fps])[:16]
     target=assets/('namebar-'+key+'.'+container)
     if not target.exists():
         x,y,w,h=asset_box(bar['full_canvas'],bar.get('asset_box'))
         vf=(f'format=rgba,scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,'
-            f'pad=1920:1080:{x}+floor(({w}-iw)/2):{y}+floor(({h}-ih)/2):color=black@0,setsar=1,fps=30')
+            f'pad=1920:1080:{x}+floor(({w}-iw)/2):{y}+floor(({h}-ih)/2):color=black@0,setsar=1,fps={fps}')
         codec=['-c:v','prores_ks','-profile:v','4','-pix_fmt','yuva444p10le'] if container=='mov' else [
             '-c:v','libvpx-vp9','-pix_fmt','yuva420p','-auto-alt-ref','0','-lossless','1','-b:v','0','-deadline','realtime','-cpu-used','5']
         run([MEDIA_BIN/'ffmpeg.exe','-v','error','-y',*input_args(source,video['codec']),'-map',f'0:{video["stream_index"]}',
              '-an','-vf',vf,'-frames:v',frames,*codec,target])
-    return {'file':target.name,'duration':min(frames/30,probe(target)['duration'])}
+    return {'file':target.name,'duration':min(frames/fps,probe(target)['duration'])}

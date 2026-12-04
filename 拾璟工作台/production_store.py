@@ -93,7 +93,7 @@ class ProjectStore:
         pid=uid();d={'format':'shijing-project-v1','id':pid,'name':name,'revision':0,'created':now(),'updated':now(),
             'shared':{},'lessons':[],'typography':{'status':'needs_reference_measurement','roles':{},'confirmed':False},
             'style_version':1,'regions':{},'budget':None,'calls':[],'artifacts':[],'events':[],
-            'output':{'width':1920,'height':1080,'fps':30,'burn_subtitles':False,'subtitle_y':1030,'denoise':True,'loudness':-16,'music_gain':0.12},
+            'output':{'width':1920,'height':1080,'fps':30,'fps_confirmed':False,'burn_subtitles':False,'subtitle_y':1030,'denoise':True,'loudness':-16,'music_gain':0.12},
             'providers':{},'rule_bundle':None}
         return self.save(d,'create_project')
     def save(self,data,event,expected=None,design=None):

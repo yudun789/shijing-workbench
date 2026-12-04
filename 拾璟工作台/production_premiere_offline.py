@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from production_premiere_layers import CHAIN, CLIP_ITEMS, FRAME, SECOND, Graphics, index, read_project, ref, write_project
+from production_premiere_layers import CHAIN, CLIP_ITEMS, SECOND, Graphics, frame_ticks, index, read_project, ref, resolve_project_fps, validate_fps, write_project
 from production_premiere_masks import OPACITY, add_mask
 
 
@@ -60,11 +60,13 @@ def link(container,tag,node,index_):
 
 
 class NativeTimeline:
-    def __init__(self,donor):
+    def __init__(self,donor,*,fps=30):
+        self.fps=validate_fps(fps)
+        self.frame=frame_ticks(self.fps)
         source=read_project(donor)
         self.donors=index(source)
         self.root=ET.Element(source.tag,source.attrib)
-        self.writer=Graphics(self.root)
+        self.writer=Graphics(self.root,fps=self.fps)
         root_ref=source.find('Project')
         project=copy.deepcopy(self.donors[ref(root_ref)])
         bin_ref=project.find('RootProjectItem')
@@ -203,7 +205,7 @@ class NativeTimeline:
             clear(m,'DefMappingID')
         m.find('Name').text=record['name']
         source_media=copy.deepcopy(media)
-        duration=record.get('sourceDurationTicks',record['durationFrames']*FRAME)
+        duration=record.get('sourceDurationTicks',record['durationFrames']*self.frame)
         for entry in list(source_media):
             if (entry.tag.startswith('MediaFileHistory') or entry.tag in {'ModificationState',
                     'ContentAndMetadataState','ActualMediaFilePath','RelativePath'} or
@@ -223,8 +225,7 @@ class NativeTimeline:
             if tag=='VideoStream':
                 field(document,'FrameRect',f"0,0,{stream['w']},{stream['h']}")
                 field(document,'IgnoreAlpha',str(not stream.get('alpha')).lower())
-                if not stream.get('still'):
-                    field(document,'FrameRate',round(SECOND/stream.get('fps',30)))
+                field(document,'FrameRate',round(SECOND/stream.get('fps',self.fps)))
             else:
                 rate=round(SECOND/stream['sampleRate'])
                 field(document,'FrameRate',rate)
@@ -266,7 +267,7 @@ class NativeTimeline:
             clear(track_settings,'Tracks')
             field(track_settings,'NextTrackID',2)
             if group.tag!='AudioTrackGroup':
-                field(track_settings,'FrameRate',FRAME)
+                field(track_settings,'FrameRate',self.frame)
             if group.tag=='VideoTrackGroup':
                 field(new,'FrameRect',f"0,0,{record['width']},{record['height']}")
             if group.tag=='AudioTrackGroup':
@@ -279,7 +280,7 @@ class NativeTimeline:
                 self.writer.clone(mix,sources,self.donors)
             self.writer.clone(new,sources,self.donors)
         built=self.writer.clone(sequence,sources,self.donors)
-        duration=record['durationFrames']*FRAME
+        duration=record['durationFrames']*self.frame
         for clip in clips.values():
             media=copy.deepcopy(self.donors[ref(clip.find('Clip/Source'))])
             field(media,'OriginalDuration',duration)
@@ -303,8 +304,8 @@ class NativeTimeline:
         for field_name in ('HeadTransition','TailTransition','Link'):
             clear(item,'ClipTrackItem/'+field_name)
         timing=item.find('ClipTrackItem/TrackItem')
-        field(timing,'Start',row['start']*FRAME)
-        field(timing,'End',row['end']*FRAME)
+        field(timing,'Start',row['start']*self.frame)
+        field(timing,'End',row['end']*self.frame)
         if not row.get('enabled',True):
             field(timing,'Enabled','false')
         if kind=='Audio':
@@ -315,8 +316,8 @@ class NativeTimeline:
         field(sub,'Name',row['name'])
         clip=copy.deepcopy(media[kind+'Clip'])
         clip_timing=clip.find('Clip')
-        field(clip_timing,'InPoint',row['in']*FRAME)
-        field(clip_timing,'OutPoint',row['out']*FRAME)
+        field(clip_timing,'InPoint',row['in']*self.frame)
+        field(clip_timing,'OutPoint',row['out']*self.frame)
         field(clip_timing,'InUse','true')
         clip_timing.find('ClipID').text=uuid_text()
         clip_node=self.append_remapped(clip)
@@ -446,7 +447,7 @@ class NativeTimeline:
             marker_id=uuid_text()
             item=copy.deepcopy(marker)
             object_=json.loads(item.findtext('DVAMarker'))['DVAMarker']
-            object_.update(mMarkerID=marker_id,mStartTime={'ticks':row['at']*FRAME},
+            object_.update(mMarkerID=marker_id,mStartTime={'ticks':row['at']*self.frame},
                            mName=row['name'],mComment=row['comment'])
             field(item,'DVAMarker',json.dumps({'DVAMarker':object_},ensure_ascii=False))
             result=self.writer.clone(item,{},self.donors)
@@ -458,6 +459,9 @@ class NativeTimeline:
         ET.SubElement(owner,'Markers',{'ObjectRef':identity(result)})
 
     def write(self,path,timeline):
+        rate=(timeline.get('rate') or {}).get('fps')
+        if rate is not None and validate_fps(rate)!=self.fps:
+            raise ValueError('时间线帧率与离线工程写入器目标帧率不一致')
         for item in timeline['files']:
             self.asset(item)
         main={**timeline,'id':'main'}
@@ -484,6 +488,8 @@ def verify_references(root):
 
 
 def verify_native_timeline(path,timeline):
+    expected_fps=validate_fps((timeline.get('rate') or {}).get('fps',30))
+    expected_step=frame_ticks(expected_fps)
     root=read_project(path)
     objects=verify_references(root)
     by_name={node.findtext('Name'):node for node in root.findall('Sequence')}
@@ -498,6 +504,12 @@ def verify_native_timeline(path,timeline):
         sequence=by_name[name]
         row={'id':identity(sequence),'name':name,'markers':0}
         try:
+            nodes=[objects[ref(entry.find('Second'))] for entry in sequence.findall('TrackGroups/TrackGroup')]
+            video_group=next(node for node in nodes if node.tag=='VideoTrackGroup')
+            actual_ticks=int(video_group.findtext('TrackGroup/FrameRate','0'))
+            if actual_ticks!=expected_step:
+                raise ValueError('序列帧率与目标帧率不一致')
+            row.update(frame_rate_ticks=actual_ticks,fps=SECOND/actual_ticks)
             for capital in ('Video','Audio'):
                 nodes=[objects[ref(entry.find('Second'))] for entry in sequence.findall('TrackGroups/TrackGroup')]
                 group=next(node for node in nodes if node.tag==capital+'TrackGroup')
@@ -512,7 +524,9 @@ def verify_native_timeline(path,timeline):
                         fields=(current.findtext('TrackItem/Start'),current.findtext('TrackItem/End'))
                         clip=objects[ref(sub.find('Clip'))].find('Clip')
                         fields+=clip.findtext('InPoint'),clip.findtext('OutPoint')
-                        if tuple(int(x) for x in fields)!=tuple(authored_clip[k]*FRAME for k in ('start','end','in','out')):
+                        if any(int(x)%expected_step for x in fields):
+                            raise ValueError('片段时间点未对齐目标帧率网格')
+                        if tuple(int(x) for x in fields)!=tuple(authored_clip[k]*expected_step for k in ('start','end','in','out')):
                             raise ValueError('发生片段或源素材时码偏移')
                         source=objects[ref(clip.find('Source'))]
                         key=authored_clip['fileId']
@@ -535,7 +549,9 @@ def verify_native_timeline(path,timeline):
                 for marker in markers.findall('Markers/Marker/Second'):
                     params=json.loads(objects[ref(marker)].findtext('DVAMarker'))['DVAMarker']
                     actual.append((params['mStartTime']['ticks'],params['mName'],params['mComment']))
-            if actual!=[(m['at']*FRAME,m['name'],m['comment']) for m in original]:
+            if any(at%expected_step for at,_,_ in actual):
+                raise ValueError('标记时间点未对齐目标帧率网格')
+            if actual!=[(m['at']*expected_step,m['name'],m['comment']) for m in original]:
                 raise ValueError('课程标记与确认的时间线不一致')
             row['markers']=len(actual)
         except (KeyError,AttributeError,StopIteration,ValueError) as error:
@@ -544,7 +560,7 @@ def verify_native_timeline(path,timeline):
     return result
 
 
-def produce_offline(service,project,lesson,work,progress):
+def produce_offline(service,project,lesson,work,progress,*,fps=None):
     from atomic_json import write
     from decision_engine import digest
     from production_animation_cases import resolve_plan
@@ -554,6 +570,7 @@ def produce_offline(service,project,lesson,work,progress):
     from production_premiere_layers import finish_graphics
     from production_store import current_design_signature,now,uid
 
+    target_fps=resolve_project_fps(project,explicit_fps=fps,require_confirmed=True)
     source=project.get('shared',{}).get('sample_project')
     if not source:
         raise ValueError('请先登记用于离线工程写入的 Premiere 样品工程')
@@ -576,7 +593,7 @@ def produce_offline(service,project,lesson,work,progress):
         failed='；'.join(f"{name}: {row['error']}" for name,row in compatibility['templates'].items()
                         if row['status']=='blocked')
         raise ValueError(f'Premiere 母版离线兼容检查未通过：{failed}')
-    plan,cases=resolve_plan(service.store,project,lesson)
+    plan,cases=resolve_plan(service.store,project,lesson,fps=target_fps)
     animation=(plan,cases) if plan else ({'entries':[]}, {})
     versions=[row['pr_project']['path'] for row in lesson.get('premiere_revisions',[]) if row.get('pr_project')]
     for row in service.jobs():
@@ -584,7 +601,7 @@ def produce_offline(service,project,lesson,work,progress):
             versions.extend((work.parent/row['id']).glob('课节-V*.prproj'))
     version=next_premiere_version(lesson,versions)
     progress('premiere_produce','准备已确认的素材、序列、轨道和课程标记')
-    folder,timeline=build_timeline(service,project,lesson,work,progress,version,offline_native=True)
+    folder,timeline=build_timeline(service,project,lesson,work,progress,version,offline_native=True,fps=target_fps)
     if not timeline.get('nestedSequences'):
         raise ValueError('离线工程缺少已确认的讲师粗剪及嵌套结构')
     original_sources=[]
@@ -598,7 +615,7 @@ def produce_offline(service,project,lesson,work,progress):
         video=next((stream for stream in info['streams'] if stream['codec_type']=='video'),None)
         audio=[stream for stream in info['streams'] if stream['codec_type']=='audio']
         item={'id':'original-'+str(len(timeline['files'])),'name':file.name,'path':str(file),
-              'durationFrames':round(info['duration']*30),'sourceDurationTicks':round(info['duration']*SECOND)}
+              'durationFrames':round(info['duration']*target_fps),'sourceDurationTicks':round(info['duration']*SECOND)}
         if video:
             from fractions import Fraction
             native_rate=video.get('avg_frame_rate') or video.get('r_frame_rate')
@@ -632,17 +649,45 @@ def produce_offline(service,project,lesson,work,progress):
             raster.append({'scene':scene['id'],'layer':layer['id'],'source':layer.get('source'),
                            'path':layer['path'],'reason':category})
     progress('premiere_produce','后台写入 Premiere 原生序列和源媒体关联')
-    NativeTimeline(donor).write(pending,timeline)
+    NativeTimeline(donor,fps=target_fps).write(pending,timeline)
     timeline_result=verify_native_timeline(pending,timeline)
     progress('premiere_produce','写入并回读原生文字、形状和批准动画')
-    report=finish_graphics(pending,project,lesson,timeline,animation=animation,strict_native=True)
-    verify_references(read_project(pending))
+    report=finish_graphics(pending,project,lesson,timeline,animation=animation,strict_native=True,fps=target_fps)
+    final_root=read_project(pending)
+    final_objects=verify_references(final_root)
+    final_sequences=[]
+    for sequence in final_root.findall('Sequence'):
+        groups=[final_objects[ref(link)] for link in sequence.findall('TrackGroups/TrackGroup/Second')]
+        video_group=next(node for node in groups if node.tag=='VideoTrackGroup')
+        actual_ticks=int(video_group.findtext('TrackGroup/FrameRate','0'))
+        if actual_ticks!=frame_ticks(target_fps):
+            raise ValueError('最终 Premiere 工程序列帧率与已确认目标帧率不一致')
+        final_sequences.append({'id':sequence.get('ObjectUID'),'name':sequence.findtext('Name'),
+                                'fps':SECOND/actual_ticks,'frame_rate_ticks':actual_ticks})
+    if len(final_sequences)!=len(timeline_result):
+        raise ValueError('最终 Premiere 工程序列数量发生异常变化')
+    graphic_clips={row['clip'] for row in report.get('layers',[])
+                   if row.get('representation') in {'native_text','native_shape'}}
+    for clip_id in graphic_clips:
+        clip=final_objects[clip_id]
+        sub=final_objects[ref(clip.find('ClipTrackItem/SubClip'))]
+        master=final_objects[ref(sub.find('MasterClip'))]
+        logging=final_objects[ref(master.find('LoggingInfo'))]
+        source_clip=final_objects[ref(sub.find('Clip'))]
+        source=final_objects[ref(source_clip.find('Clip/Source'))]
+        media=final_objects[ref(source.find('MediaSource/Media'))]
+        stream=final_objects[ref(media.find('VideoStream'))]
+        for label,node in (('FrameRate',stream),('MediaFrameRate',logging)):
+            if int(node.findtext(label,'0'))!=frame_ticks(target_fps):
+                raise ValueError(f'原生图形媒体流 {label} 与已确认目标帧率不一致')
+    main=next(row for row in final_sequences if row['name']==timeline['name'])
     report.update(raster_layers=raster,design_signature=signature,source_fingerprint=fingerprint(donor),
                   source_sha256=sha(donor),project_sha256=sha(pending),version=version,
+                  target_fps=target_fps,project_output_fps=(project.get('output') or {}).get('fps'),
+                  main_sequence_fps=main['fps'],main_sequence_frame_rate_ticks=main['frame_rate_ticks'],
                   original_sources=original_sources,timeline_readback=timeline_result,
                   compatibility_report={'path':str(compatibility_path),'sha256':sha(compatibility_path)},
-                  sequences=[{'id':node.get('ObjectUID'),'name':node.findtext('Name')}
-                             for node in read_project(pending).findall('Sequence')])
+                  sequences=final_sequences)
     report_path=work/f'课节-V{version}-工程回读.json'
     write(report_path,report)
     pending.replace(filename)
@@ -650,7 +695,7 @@ def produce_offline(service,project,lesson,work,progress):
                    'phase':item['phase'],'status':'unknown','reason':'待人工打开目标宿主核对'}
                   for item in report.get('animation_entries',[]) if item.get('case_id')
                   for dep in cases[item['case_id']]['requires']]
-    return {'id':uid(),'kind':'premiere_project','path':str(filename),
+    return {'id':uid(),'kind':'premiere_project','path':str(filename),'fps':target_fps,
             'pr_project':{'path':str(filename),'sha256':report['project_sha256'],'version':version},
             'subtitle_file':{'path':str(folder/'字幕.srt')},'structure_report':{'path':str(report_path)},
             'created':now(),'design_signature':signature,'input_version':lesson['input_version'],

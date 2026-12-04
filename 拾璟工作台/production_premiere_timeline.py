@@ -15,18 +15,19 @@ LECTURER = '讲师 · 整课粗剪'
 BOARD_NAMES = {'background':'人物背景','full':'全屏板','side':'侧板'}
 
 
-def frame(seconds):
-    return round(seconds*30)
+def frame(seconds, fps=30):
+    return round(seconds*fps)
 
 
-def timecode(value):
-    seconds,rest=divmod(value,30)
+def timecode(value, fps=30):
+    seconds,rest=divmod(value,fps)
     minutes,seconds=divmod(seconds,60)
     hours,minutes=divmod(minutes,60)
     return f'{hours:02d}:{minutes:02d}:{seconds:02d}:{rest:02d}'
 
 
-def lecturer_sequence(project, lesson, work, progress, media, clip, register):
+def lecturer_sequence(project, lesson, work, progress, media, clip, register, *, fps=30):
+    frame=lambda seconds:round(seconds*fps)
     from production_nle import unkeyed_source
 
     source=lesson['assets']['main_video']['path']
@@ -37,8 +38,8 @@ def lecturer_sequence(project, lesson, work, progress, media, clip, register):
     if not stream:
         raise ValueError('已选主收音音轨已不存在')
     # Keep the entire recording in the working file; the original is imported separately.
-    # A 30 fps intermediate keeps the source trim timebase consistent for variable-rate recordings.
-    raw=unkeyed_source(lesson,work,progress)
+    # An output-rate intermediate keeps source trims aligned for variable-rate recordings.
+    raw=unkeyed_source(lesson,work,progress,fps=fps)
     video=next(row for row in probe(raw)['streams'] if row['codec_type']=='video')
     sound=work/'讲师完整收音.wav'
     filters=[]
@@ -70,7 +71,7 @@ def lecturer_sequence(project, lesson, work, progress, media, clip, register):
         if end<=start or (previous is not None and previous['end']!=start) or (previous is None and start!=0):
             raise ValueError('讲师粗剪接点未连续覆盖整课')
         label=f'{index:03d} · 讲师'
-        video_clip=clip(raw_key,label,start/30,(end-start)/30,source_at/30)
+        video_clip=clip(raw_key,label,start/fps,(end-start)/fps,source_at/fps)
         group=f'lecturer-{index}'
         video_clip['linkGroup']=group
         videos.append(video_clip)
@@ -78,12 +79,12 @@ def lecturer_sequence(project, lesson, work, progress, media, clip, register):
         audio_start=max(0,-audio_at)
         audio_stop=min(end-start,limit-audio_at)
         if audio_stop>audio_start:
-            audio.append({**clip(audio_key,label+'收音',(start+audio_start)/30,(audio_stop-audio_start)/30,
-                                 (audio_at+audio_start)/30),'linkGroup':group})
+            audio.append({**clip(audio_key,label+'收音',(start+audio_start)/fps,(audio_stop-audio_start)/fps,
+                                 (audio_at+audio_start)/fps),'linkGroup':group})
         marker={'at':start,'name':'讲师开头' if index==1 else f'粗剪接点 {index-1:02d}',
-                'comment':f'接入原片 {timecode(source_at)}'}
+                'comment':f'接入原片 {timecode(source_at,fps)}'}
         if previous is not None:
-            marker['comment']=f'原片 {timecode(previous["source"]+previous["end"]-previous["start"])} → {timecode(source_at)}'
+            marker['comment']=f'原片 {timecode(previous["source"]+previous["end"]-previous["start"],fps)} → {timecode(source_at,fps)}'
         markers.append(marker)
         previous={'start':start,'end':end,'source':source_at}
         cuts.append(previous)
@@ -96,7 +97,8 @@ def lecturer_sequence(project, lesson, work, progress, media, clip, register):
     return item,cuts,list(dict.fromkeys([source,selected['path']]))
 
 
-def sequence_markers(lesson, offset, cuts):
+def sequence_markers(lesson, offset, cuts, fps=30):
+    frame=lambda seconds:round(seconds*fps)
     from production_layered_design import layered_visual_mode
 
     names={'presenter':'讲师出镜','full':'全屏','side':'讲师＋侧板','full_presenter':'全屏＋讲师出镜框'}
@@ -114,7 +116,7 @@ def sequence_markers(lesson, offset, cuts):
         last=mode
     for index,span in enumerate(cuts[1:],1):
         at=frame(offset)+span['start']
-        comment=f'粗剪接点 {index:02d} · 原片 {timecode(span["source"])}'
+        comment=f'粗剪接点 {index:02d} · 原片 {timecode(span["source"],fps)}'
         if at in markers:
             markers[at]['comment']='。'.join(filter(None,(markers[at]['comment'],comment)))
         else:
@@ -131,7 +133,7 @@ def board_role(layer):
     return None
 
 
-def visible_board_range(coverage, duration):
+def visible_board_range(coverage, duration, fps=30):
     """Use the longest stable portion of a transparent board, excluding its fades."""
     peak=float(np.percentile(coverage,90)) if len(coverage) else 0
     if peak<=0:
@@ -139,14 +141,14 @@ def visible_board_range(coverage, duration):
     visible=np.r_[False,coverage>=peak*.90,False]
     edges=np.flatnonzero(visible[1:]!=visible[:-1])
     start,stop=max(zip(edges[::2],edges[1::2],strict=True),key=lambda pair:pair[1]-pair[0])
-    first=int(start)*3
-    end=min(duration,int(stop)*3)
+    first=round(int(start)*fps/10)
+    end=min(duration,round(int(stop)*fps/10))
     if end<=first:
         raise ValueError('视频底板的可见片段过短')
     return first,end
 
 
-def board_loop_span(path, duration, alpha):
+def board_loop_span(path, duration, alpha, fps=30):
     if not alpha:
         return 0,duration
     try:
@@ -155,12 +157,13 @@ def board_loop_span(path, duration, alpha):
                               '-f','rawvideo','pipe:1'],capture_output=True,timeout=90,check=True,
                              creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         coverage=np.frombuffer(check.stdout,dtype=np.uint8).reshape(-1,16*9).mean(axis=1)
-        return visible_board_range(coverage,duration)
+        return visible_board_range(coverage,duration,fps=fps)
     except (OSError,ValueError,subprocess.SubprocessError) as error:
         raise ValueError(f'无法确认视频底板「{Path(path).name}」的稳定显示区间') from error
 
 
-def board_tracks(service, project, scenes, assets, work, offset, media, clip, register, *, animated=()):
+def board_tracks(service, project, scenes, assets, work, offset, media, clip, register, *, animated=(), fps=30):
+    frame=lambda seconds:round(seconds*fps)
     from production_nle import motion_packaging
 
     groups={role:[] for role in BOARD_NAMES}
@@ -210,12 +213,12 @@ def board_tracks(service, project, scenes, assets, work, offset, media, clip, re
                     # One standard-sized cycle, then editable repetitions within the named nest.
                     template={**layer,'x':0,'y':0,'w':1920,'h':1080,'opacity':1,
                               'moving_asset':{**moving,'once':True}}
-                    path,seconds,alpha=motion_packaging(service,project,template,work,natural)
-                    first,end=board_loop_span(path,frame(seconds),alpha)
+                    path,seconds,alpha=motion_packaging(service,project,template,work,natural,fps=fps)
+                    first,end=board_loop_span(path,frame(seconds),alpha,fps=fps)
                     cycle=end-first
                     source_key=media(path,alpha=alpha)
                     length=max(cycle,durations[identity])
-                    repeated=[clip(source_key,name,begin/30,min(cycle,length-begin)/30,first/30)
+                    repeated=[clip(source_key,name,begin/fps,min(cycle,length-begin)/fps,first/fps)
                               for begin in range(0,length,cycle)]
                     base_name=f'{BOARD_NAMES[role]} · {name}'
                     nest_name=base_name
@@ -240,7 +243,7 @@ def board_tracks(service, project, scenes, assets, work, offset, media, clip, re
             if row['animation']:
                 scene_id,layer_id=row['animation']
                 extra.update(scene_id=scene_id,layer_id=layer_id,animation_scene_start=frame(offset)+row['start'])
-            clips.append({**clip(asset,f'{BOARD_NAMES[role]} · {name}',offset+row['start']/30,duration/30),
+            clips.append({**clip(asset,f'{BOARD_NAMES[role]} · {name}',offset+row['start']/fps,duration/fps),
                           **extra,'board_role':role,'motion_asset':bool(moving)})
         if clips:
             tracks.append({'name':BOARD_NAMES[role],'enabled':True,'clips':clips})

@@ -54,6 +54,7 @@ class LayeredDesignTests(unittest.TestCase):
         self.store=self.service.store
         project=fixture()
         project['workflow_version']=2
+        project['output'].update({'fps':30,'fps_confirmed':True})
         asset={'path':str(self.source),'fingerprint':fingerprint(self.source)}
         project['shared']={role:asset for role in (*REQUIRED_MATERIALS,'sample')}
         project['regions']={'full':{'confirmed':True,'x':185,'y':160,'w':1500,'h':750}}

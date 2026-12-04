@@ -7,30 +7,30 @@ from decision_engine import digest
 from production_media import fingerprint,probe,run
 from production_store import uid,now,current_design_signature
 
-def presenter_spans(lesson,interval):
+def presenter_spans(lesson,interval,*,fps=30):
     for span in lesson['kept_spans']:
         start=max(interval['start'],span['output_start'])
         end=min(interval['end'],span['output_end'])
-        if round(end*30)<=round(start*30):
+        if round(end*fps)<=round(start*fps):
             continue
         source=span['source_start']+start-span['output_start']
         yield start,end,source
 
 
-def presenter_segments(lesson):
+def presenter_segments(lesson,*,fps=30):
     for scene in lesson['scenes']:
         plan=scene['plan']
         if plan['mode'] in {'side','presenter'} or plan.get('presenter_inset'):
-            for start,end,source in presenter_spans(lesson,plan['scene']):
+            for start,end,source in presenter_spans(lesson,plan['scene'],fps=fps):
                 yield scene,start,end,source
 
 
-def unkeyed_source(lesson,work,progress):
+def unkeyed_source(lesson,work,progress,*,fps=30):
     progress('export_nle','准备未抠像的正机位视频')
     raw=work/'正机位-未抠像.mp4'
     # Preserve source time and the green screen, using the sequence frame rate.
     run([MEDIA_BIN/'ffmpeg.exe','-v','error','-y','-i',lesson['assets']['main_video']['path'],
-         '-map','0:v:0','-an','-vf','fps=30','-c:v','libx264','-preset','ultrafast',
+         '-map','0:v:0','-an','-vf',f'fps={fps}','-c:v','libx264','-preset','ultrafast',
          '-crf','17','-pix_fmt','yuv420p',raw])
     return raw
 
@@ -80,7 +80,7 @@ def layered_art(service,project,scenes,work,progress):
     return assets
 
 
-def motion_packaging(service,project,layer,work,seconds):
+def motion_packaging(service,project,layer,work,seconds,*,fps=30):
     from production_namebars import input_args
 
     motion=layer['moving_asset']
@@ -92,31 +92,31 @@ def motion_packaging(service,project,layer,work,seconds):
     if stream is None:
         raise ValueError('动态包装缺少可用的视频轨')
     duration=float(info['duration'] if stream.get('duration') in (None,'N/A') else stream['duration'])
-    frames=min(round(seconds*30),max(1,int(duration*30))) if motion['once'] else round(seconds*30)
+    frames=min(round(seconds*fps),max(1,int(duration*fps))) if motion['once'] else round(seconds*fps)
     if frames<=0:
         raise ValueError('动态包装时长过短')
     x,y,w,h=(layer[k] for k in ('x','y','w','h'))
     source_alpha=stream.get('pix_fmt') or ''
     opaque=layer.get('opacity',1)==1 and (x,y,w,h)==(0,0,1920,1080) and not source_alpha.startswith(('yuva','gbrap','argb','rgba','bgra'))
-    key=digest([motion['fingerprint'],frames,x,y,w,h,layer.get('opacity',1)])[:16]
+    key=digest([motion['fingerprint'],frames,x,y,w,h,layer.get('opacity',1),fps])[:16]
     output=work/('包装-'+key+('.mp4' if opaque else '.mov'))
     if not output.is_file():
         codec=['-c:v','libx264','-preset','fast','-crf','20','-pix_fmt','yuv420p'] if opaque else [
             '-c:v','prores_ks','-profile:v','4','-pix_fmt','yuva444p10le']
-        graph=(f'[1:v]fps=30,format=rgba,scale={round(w)}:{round(h)}:force_original_aspect_ratio=decrease,'
+        graph=(f'[1:v]fps={fps},format=rgba,scale={round(w)}:{round(h)}:force_original_aspect_ratio=decrease,'
                f'colorchannelmixer=aa={layer.get("opacity",1)}[layer];[0:v][layer]overlay='
                f'x={x}+({w}-overlay_w)/2:y={y}+({h}-overlay_h)/2:shortest=1:format=auto[out]')
-        canvas='color=black@0.0:size=1920x1080:rate=30,format=rgba'
+        canvas=f'color=black@0.0:size=1920x1080:rate={fps},format=rgba'
         loop=[] if motion['once'] else ['-stream_loop','-1']
         pending=output.with_name(output.stem+'.pending'+output.suffix)
         run([MEDIA_BIN/'ffmpeg.exe','-v','error','-y','-f','lavfi','-i',canvas,*loop,
              *input_args(source,stream['codec_name']),'-filter_complex_threads','1','-filter_complex',graph,
              '-map','[out]','-an','-frames:v',frames,*codec,pending],180)
         pending.replace(output)
-    return output,frames/30,not opaque
+    return output,frames/fps,not opaque
 
 
-def layered_video_tracks(service,project,lesson,work,progress,offset,media,clip,*,nested=None,offline_native=False):
+def layered_video_tracks(service,project,lesson,work,progress,offset,media,clip,*,nested=None,offline_native=False,fps=30):
     from production_animation_cases import animated_targets
     from production_background_variants import keying_settings
     from production_layered_design import source_role,without_transitions
@@ -136,7 +136,7 @@ def layered_video_tracks(service,project,lesson,work,progress,offset,media,clip,
     if nested:
         raw_video=nested['source']
     elif any(layer['kind']=='person' and not layer.get('frame') for layers in scene_layers for layer in layers):
-        raw=unkeyed_source(lesson,work,progress)
+        raw=unkeyed_source(lesson,work,progress,fps=fps)
         raw_video=next(s for s in probe(raw)['streams'] if s['codec_type']=='video')
         raw_key=media(raw)
     assets=layered_art(service,project,scenes,work,progress)
@@ -149,7 +149,7 @@ def layered_video_tracks(service,project,lesson,work,progress,offset,media,clip,
     frame_assets={}
     lanes={}
     names={'text':'文字','rect':'装饰','image':'配图'}
-    cues=cue_layers(lesson) if nested else {}
+    cues=cue_layers(lesson,fps=fps) if nested else {}
     selected=animated_targets(lesson)
     for scene,position,layers in zip(scenes,positions,scene_layers,strict=True):
         interval=scene['plan']['scene']
@@ -209,7 +209,7 @@ def layered_video_tracks(service,project,lesson,work,progress,offset,media,clip,
                                       'sequenceId':key,'motion':framing,'frame_source_motion':framing}
                             if offline_native:
                                 reframed['offline_key_color']=settings.get('color')
-                            nested['register'](frame_key,name,round(lesson['duration']*30),
+                            nested['register'](frame_key,name,round(lesson['duration']*fps),
                                                [{'name':'讲师近景取景','enabled':True,'clips':[reframed]}],[],[])
                             frame_sources.add(frame_key)
                         row.update(fileId=frame_key,sequenceId=frame_key,presenter_frame=True,frame_keying=settings)
@@ -230,25 +230,25 @@ def layered_video_tracks(service,project,lesson,work,progress,offset,media,clip,
                                 items.append({**clip(frame_assets[path],scene['id']+' '+kind,offset+start,end-start),
                                               'frame_art':True})
                     if (scene['id'],layer['id']) in selected:
-                        row.update(layer_id=layer['id'],scene_id=scene['id'],animation_scene_start=round((offset+start)*30))
+                        row.update(layer_id=layer['id'],scene_id=scene['id'],animation_scene_start=round((offset+start)*fps))
                     track.append(row)
                     continue
                 if layer.get('frame'):
                     progress('export_nle','生成讲师近景出镜框')
                     settings=layer.get('frame_keying') or keying_settings(project,lesson)
-                    for at,stop,source in presenter_spans(lesson,interval):
-                        frames=round(stop*30)-round(at*30)
-                        frame_path=render_video(lesson['assets']['main_video']['path'],round(source*30)/30,
-                                                frames,layer,settings,work)
+                    for at,stop,source in presenter_spans(lesson,interval,fps=fps):
+                        frames=round(stop*fps)-round(at*fps)
+                        frame_path=render_video(lesson['assets']['main_video']['path'],round(source*fps)/fps,
+                                                frames,layer,settings,work,fps=fps)
                         if frame_path not in framed_media:
                             framed_media[frame_path]=media(frame_path,alpha=True)
                         track.append({**clip(framed_media[frame_path],scene['id']+' 讲师出镜框',offset+at,stop-at),
-                                      'motion_asset':True,'presenter_frame':True,'source_frame':round(source*30)})
+                                      'motion_asset':True,'presenter_frame':True,'source_frame':round(source*fps)})
                     continue
                 x,y,w,h=(layer[k] for k in ('x','y','w','h'))
                 motion={'scale':min(w/raw_video['width'],h/raw_video['height'])*100,
                         'center':{'h':(x+w/2)/1920-.5,'v':(y+h/2)/1080-.5}}
-                for at,stop,source in presenter_spans(lesson,interval):
+                for at,stop,source in presenter_spans(lesson,interval,fps=fps):
                     track.append({**clip(raw_key,scene['id']+' 正机位 · 未抠像',offset+at,stop-at,source),
                                   'motion':motion})
             else:
@@ -256,10 +256,10 @@ def layered_video_tracks(service,project,lesson,work,progress,offset,media,clip,
                 visual_overlay=role=='namebar'
                 reveal=layer.get('reveal_at',0) if visual_overlay else 0
                 visible=min(end-start-reveal,layer.get('visible_for',5 if role=='namebar' else end-start))
-                if round(visible*30)<=0:
+                if round(visible*fps)<=0:
                     continue
                 if layer.get('moving_asset'):
-                    video,visible,alpha=motion_packaging(service,project,layer,work,visible)
+                    video,visible,alpha=motion_packaging(service,project,layer,work,visible,fps=fps)
                     if video not in moving:
                         moving[video]=media(video,alpha=alpha)
                     asset_key=moving[video]
@@ -275,7 +275,7 @@ def layered_video_tracks(service,project,lesson,work,progress,offset,media,clip,
                      'visual_overlay':visual_overlay,'motion_asset':bool(layer.get('moving_asset')),
                      'layer_id':layer['id'],'scene_id':scene['id']}
                 if (scene['id'],layer['id']) in selected:
-                    row['animation_scene_start']=round((offset+start)*30)
+                    row['animation_scene_start']=round((offset+start)*fps)
                 if group:=group_at.get(layer['id']):
                     row.update(layer_ids=[item['id'] for item in group],graphic_files={
                         str(item['id']):str(assets[scene['id'],item['id']]) for item in group if item['kind']=='text'})
@@ -292,10 +292,10 @@ def layered_video_tracks(service,project,lesson,work,progress,offset,media,clip,
         key=nested['lecturer']
         cursor=0
         filled=[]
-        for row in [*lecturer['clips'],{'start':round((offset+lesson['duration'])*30)}]:
-            at=row['start']-round(offset*30)
+        for row in [*lecturer['clips'],{'start':round((offset+lesson['duration'])*fps)}]:
+            at=row['start']-round(offset*fps)
             if at>cursor:
-                filled.append({**clip(key,'讲师粗剪 · 不出镜',offset+cursor/30,(at-cursor)/30,cursor/30),
+                filled.append({**clip(key,'讲师粗剪 · 不出镜',offset+cursor/fps,(at-cursor)/fps,cursor/fps),
                                'sequenceId':key,'enabled':False})
             if 'end' in row:
                 previous=filled[-1] if filled else None
@@ -307,18 +307,18 @@ def layered_video_tracks(service,project,lesson,work,progress,offset,media,clip,
                     previous.update(end=row['end'],out=row['out'])
                 else:
                     filled.append(row)
-                cursor=row['end']-round(offset*30)
+                cursor=row['end']-round(offset*fps)
         lecturer['clips']=filled
         if frame_backings:
             index=tracks.index(lecturer)
             tracks[index:index]=[{'name':'讲师出镜框','enabled':True,'clips':frame_backings}]
         if frame_mattes:
             tracks[index+2:index+2]=[{'name':'讲师出镜框遮罩','enabled':True,'clips':frame_mattes}]
-        tracks=board_tracks(service,project,scenes,assets,work,offset,media,clip,nested['register'],animated=selected)+tracks
+        tracks=board_tracks(service,project,scenes,assets,work,offset,media,clip,nested['register'],animated=selected,fps=fps)+tracks
     return tracks
 
 
-def production_transition_track(service,project,lesson,work,offset,media,clip):
+def production_transition_track(service,project,lesson,work,offset,media,clip,*,fps=30):
     """Put optional packaging stingers on an independent PR track at layout changes."""
     from production_background_variants import options
     from production_backgrounds import motion
@@ -374,7 +374,7 @@ def production_transition_track(service,project,lesson,work,offset,media,clip):
         moving=motion(source)
         if moving:
             transform={'x':0,'y':0,'w':1920,'h':1080,'moving_asset':{'path':str(source),'fingerprint':stamp,'once':True}}
-            path,visible,alpha=motion_packaging(service,project,transform,work,available)
+            path,visible,alpha=motion_packaging(service,project,transform,work,available,fps=fps)
         else:
             path,visible,alpha=source,min(.6,available),True
             # Package a 1920×1080 image so every transition imports with the same canvas geometry.
@@ -393,7 +393,9 @@ def production_transition_track(service,project,lesson,work,offset,media,clip):
     return {'name':'出片转场素材','enabled':True,'clips':clips} if clips else None
 
 
-def export_nle(service,d,l,work,progress,archive_media=True,production_transitions=False,sequence_version=None,*,offline_native=False):
+def export_nle(service,d,l,work,progress,archive_media=True,production_transitions=False,sequence_version=None,*,offline_native=False,fps=None):
+    from production_premiere_layers import resolve_project_fps
+    fps=resolve_project_fps(d,explicit_fps=fps)
     from production_render import prepare_pages,NODE,subtitle_for
     from production_subtitles import shift_srt
     from production_agent_policy import active
@@ -404,7 +406,7 @@ def export_nle(service,d,l,work,progress,archive_media=True,production_transitio
     plans=[] if layered else prepare_pages(service,d,l,work,progress=progress,motion_asset=True,premiere_finishing=premiere)
     files=[];video=[];plates=[];overlays=[];namebars=[];audio=[]
     people=[];backgrounds=[]
-    rate={'timebase':30,'ntsc':False,'fps':30};frame=lambda sec:round(sec*30)
+    rate={'timebase':fps,'ntsc':False,'fps':fps};frame=lambda sec:round(sec*fps)
     sequences=[]
 
     def sequence_name(name):
@@ -429,7 +431,7 @@ def export_nle(service,d,l,work,progress,archive_media=True,production_transitio
             a=next((s for s in info['streams'] if s['codec_type']=='audio'),None)
             length=frame(float((v or {}).get('duration') or info['duration']))
         item={'id':key,'name':Path(path).name,'path':str(path),'job':{'kind':'link','from':str(path)},'durationFrames':length}
-        if v:item['video']={'w':v['width'],'h':v['height'],'alpha':alpha,'still':still,'fps':30}
+        if v:item['video']={'w':v['width'],'h':v['height'],'alpha':alpha,'still':still,'fps':fps}
         if a:item['audio']={'channels':a.get('channels') or 2,'sampleRate':int(a.get('sample_rate') or 48000)}
         files.append(item);return key
     def clip(key,name,at,length,start=0):
@@ -441,13 +443,13 @@ def export_nle(service,d,l,work,progress,archive_media=True,production_transitio
         progress('export_nle','准备 '+role);source=d['shared'][role]['path'];out=work/(role+'.mp4');info=probe(source)
         cmd=[MEDIA_BIN/'ffmpeg.exe','-v','error','-y','-i',source]
         if not any(s['codec_type']=='audio' for s in info['streams']):cmd+=['-f','lavfi','-i','anullsrc=r=48000:cl=stereo','-map','0:v:0','-map','1:a:0','-t',info['duration']]
-        run(cmd+['-vf','scale=1920:1080,fps=30,setsar=1','-c:v','libx264' if premiere else 'h264_nvenc','-pix_fmt','yuv420p','-c:a','aac','-ar','48000','-ac','2',out])
-        key=media(out);duration=files[-1]['durationFrames']/30;at=0 if role=='intro' else offset+l['duration'];c=clip(key,role,at,duration);c['linkGroup']=key;video.append(c);audio.append({**clip(key,role+'原声',at,duration),'linkGroup':key,'gain':1})
+        run(cmd+['-vf',f'scale=1920:1080,fps={fps},setsar=1','-c:v','libx264' if premiere else 'h264_nvenc','-pix_fmt','yuv420p','-c:a','aac','-ar','48000','-ac','2',out])
+        key=media(out);duration=files[-1]['durationFrames']/fps;at=0 if role=='intro' else offset+l['duration'];c=clip(key,role,at,duration);c['linkGroup']=key;video.append(c);audio.append({**clip(key,role+'原声',at,duration),'linkGroup':key,'gain':1})
         if role=='intro':offset=duration
         else:total=at+duration
     from production_audio import master_timeline
     if layered:
-        lecturer,cuts,originals=lecturer_sequence(d,l,work,progress,media,clip,register)
+        lecturer,cuts,originals=lecturer_sequence(d,l,work,progress,media,clip,register,fps=fps)
         nested=sequences[0]
         audio.append({**clip(lecturer,'讲师 · 整课粗剪',offset,l['duration']), 'sequenceId':lecturer})
         music=[]
@@ -459,15 +461,15 @@ def export_nle(service,d,l,work,progress,archive_media=True,production_transitio
             length=files[-1]['durationFrames']
             if length>0:
                 for at in range(0,frame(total),length):
-                    music.append({**clip(key,'背景音乐',at/30,min(length,frame(total)-at)/30),
+                    music.append({**clip(key,'背景音乐',at/fps,min(length,frame(total)-at)/fps),
                                   'gain':float(d['output']['music_gain'])})
     elif premiere:
         from production_background_variants import asset
         from production_backgrounds import STILLS, make_motion_asset
 
-        segments=[] if layered else list(presenter_segments(l))
+        segments=[] if layered else list(presenter_segments(l,fps=fps))
         if segments:
-            raw_key=media(unkeyed_source(l,work,progress))
+            raw_key=media(unkeyed_source(l,work,progress,fps=fps))
             background_files={}
             body_length=l['duration']
             for scene,start,end,source in segments:
@@ -479,19 +481,19 @@ def export_nle(service,d,l,work,progress,archive_media=True,production_transitio
                     if still:
                         shutil.copy2(path,target)
                     else:
-                        make_motion_asset(path,target,body_length,encoder='libx264')
+                        make_motion_asset(path,target,body_length,encoder='libx264',fps=fps)
                     background_files[selected['id']]=(media(target,still=still),still)
                 bg_key,still=background_files[selected['id']]
                 backgrounds.append(clip(bg_key,scene['id']+' 人物背景',offset+start,end-start,0 if still else start))
                 people.append(clip(raw_key,scene['id']+' 正机位 · 抠像与构图',offset+start,end-start,source))
         soundtrack,_=master_timeline(d,l,work,progress,rough_audio=l['rough_audio']['path'],
-                                     durations=[offset,l['duration'],total-offset-l['duration']])
+                                     durations=[offset,l['duration'],total-offset-l['duration']],fps=fps)
     else:
         rough=work/'course.mp4'
         shutil.copy2(l['composition']['path'],rough)
         key=media(rough)
         video.append(clip(key,l['name']+'人物',offset,l['duration']))
-        soundtrack,_=master_timeline(d,l,work,progress)
+        soundtrack,_=master_timeline(d,l,work,progress,fps=fps)
     if not layered:
         key=media(soundtrack);audio=[{**clip(key,'课程完整声音',0,total),'gain':1}]
     for s,states in plans:
@@ -503,7 +505,7 @@ def export_nle(service,d,l,work,progress,archive_media=True,production_transitio
             person=media(work/'assets'/chosen['person']['video']);plates.append(clip(person,s['id']+'人物背景切换',offset+start,duration,start=chosen['person']['start']))
         if chosen.get('namebar'):
             bar=chosen['namebar'];key=media(work/'assets'/bar['file'],alpha=True)
-            namebars.append(clip(key,s['id']+'视频人名条',offset+start,min(bar['duration'],files[-1]['durationFrames']/30)))
+            namebars.append(clip(key,s['id']+'视频人名条',offset+start,min(bar['duration'],files[-1]['durationFrames']/fps)))
         for i,state in enumerate(states):
             end=states[i+1]['time'] if i+1<len(states) else duration
             if end<=state['time']:continue
@@ -514,12 +516,12 @@ def export_nle(service,d,l,work,progress,archive_media=True,production_transitio
     if layered:
         timeline.update(strategy=STRATEGY,nestedSequences=sequences,sourceMedia=originals,sourceSpans=cuts,
                         framingSignature=digest(l.get('_premiere_keying') or l.get('keying') or d.get('keying')),
-                        bodyOffset=frame(offset),markers=sequence_markers(l,offset,cuts))
+                        bodyOffset=frame(offset),markers=sequence_markers(l,offset,cuts,fps=fps))
         if music:
             timeline['audio'].append({'name':'背景音乐','role':'music','enabled':True,'clips':music})
         timeline['video']=[{'name':'片头与片尾','enabled':True,'clips':timeline['video'][0]['clips']},
                            *layered_video_tracks(service,d,l,work,progress,offset,media,clip,
-                               nested={'lecturer':lecturer,'register':register,'source':nested},offline_native=offline_native)]
+                               nested={'lecturer':lecturer,'register':register,'source':nested},offline_native=offline_native,fps=fps)]
         matte_index=next((index for index,track in enumerate(timeline['video'],1)
                           if track['name']=='讲师出镜框遮罩'),None)
         if matte_index is not None:
@@ -533,7 +535,7 @@ def export_nle(service,d,l,work,progress,archive_media=True,production_transitio
     if plates:timeline['video'].insert(len(timeline['video'])-1,{'name':'全屏动态底板','enabled':True,'clips':plates})
     if namebars:timeline['video'].append({'name':'视频人名条','enabled':True,'clips':namebars})
     if layered and production_transitions:
-        track=production_transition_track(service,d,l,work,offset,media,clip)
+        track=production_transition_track(service,d,l,work,offset,media,clip,fps=fps)
         if track:
             timeline['video'].append(track)
     task=work/'nle-task.json';write_json(task,{'folder':str(work),'result':str(work/'nle-result.json'),'timeline':timeline,'premiere_only':premiere})

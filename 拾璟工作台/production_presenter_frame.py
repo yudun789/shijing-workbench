@@ -136,7 +136,7 @@ def svg_frame(layer,url,clip_id):
             +f'<image href="{url}" width="1920" height="1080"/></svg></g>')
 
 
-def render_video(source, source_at, frames, layer, settings, work):
+def render_video(source, source_at, frames, layer, settings, work, *, fps=30):
     from pathlib import Path
 
     from PIL import Image, ImageDraw
@@ -151,7 +151,7 @@ def render_video(source, source_at, frames, layer, settings, work):
     border=round(frame['stroke_width'])
     opacity=layer.get('opacity',1)
     inner_w,inner_h=w-2*border,h-2*border
-    key=digest([fingerprint(source),source_at,frames,x,y,w,h,frame,settings,opacity])[:16]
+    key=digest([fingerprint(source),source_at,frames,x,y,w,h,frame,settings,opacity,fps])[:16]
     output=work/f'讲师出镜框-{key}.mov'
     if output.is_file() and output.stat().st_size:
         return output
@@ -176,8 +176,8 @@ def render_video(source, source_at, frames, layer, settings, work):
 
     cx,cy,cw,ch=frame['crop']
     filters=','.join(keying_filters(settings))
-    graph=(f'color=black@0:s=1920x1080:r=30,format=rgba[base];'
-           f'[0:v]fps=30,{filters},format=rgba[subject];'
+    graph=(f'color=black@0:s=1920x1080:r={fps},format=rgba[base];'
+           f'[0:v]fps={fps},{filters},format=rgba[subject];'
            f'[base][subject]overlay=x={int(settings.get("x",0))}:y={int(settings.get("y",0))}:format=auto:shortest=1,'
            f'crop={cw}:{ch}:{cx}:{cy}:exact=1,scale={inner_w}:{inner_h}:force_original_aspect_ratio=increase,'
            f'crop={inner_w}:{inner_h}:exact=1,setsar=1,format=rgba,split[portrait][keyed];'
@@ -188,7 +188,7 @@ def render_video(source, source_at, frames, layer, settings, work):
            f'colorchannelmixer=aa={opacity},pad=1920:1080:{x}:{y}:color=black@0,format=yuva444p10le[out]')
     pending=output.with_suffix('.pending.mov')
     run([MEDIA_BIN/'ffmpeg.exe','-v','error','-y','-ss',source_at,'-i',Path(source),
-         '-loop','1','-framerate','30','-i',frame_mask,'-loop','1','-framerate','30','-i',portrait_mask,
+         '-loop','1','-framerate',str(fps),'-i',frame_mask,'-loop','1','-framerate',str(fps),'-i',portrait_mask,
          '-filter_complex_threads','1','-filter_complex',graph,'-map','[out]','-an','-frames:v',frames,
          '-c:v','prores_ks','-profile:v','4','-pix_fmt','yuva444p10le',pending],max(90,frames/15))
     pending.replace(output)

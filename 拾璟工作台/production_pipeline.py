@@ -597,14 +597,14 @@ def _execute_job(service,j,d):
     elif kind=='premiere_produce':
         from production_premiere_offline import produce_offline
         path_step('本机后台 · 可编辑 Premiere 工程')
-        result=produce_offline(service,d,l,work,progress)
+        result=produce_offline(service,d,l,work,progress,fps=(j.get('options') or {}).get('fps'))
         result['job_id']=j['id']
         update(lambda p,x:(x['artifacts'].append(result),x.update(stage='premiere')),'produce_premiere_project')
         from production_premiere import supersede_jobs
         supersede_jobs(service.jobdir,d['id'],l['id'],j['id'])
     elif kind=='export_nle':
         from production_nle import export_nle
-        result=export_nle(service,d,l,work,progress)
+        result=export_nle(service,d,l,work,progress,fps=(j.get('options') or {}).get('fps'))
         path_step('Premiere 时间线 · 原生设计分层与未抠像正机位' if result.get('layered_timeline') else 'Premiere 时间线 · 分轨交付' if active(d) else 'Premiere 与剪映时间线')
         update(lambda p,x:x['artifacts'].append(result),'export_nle_timeline')
     elif kind in {'compose','sample','full','export','export_pr'}:

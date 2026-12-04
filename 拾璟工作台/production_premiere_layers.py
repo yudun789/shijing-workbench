@@ -13,7 +13,30 @@ from xml.etree import ElementTree as ET
 from PIL import Image, ImageFont
 
 SECOND = 254016000000
+SUPPORTED_FPS = (25, 30)
 FRAME = SECOND // 30
+
+
+def validate_fps(fps):
+    if type(fps) is not int or fps not in SUPPORTED_FPS:
+        raise ValueError('目标帧率仅支持 25 或 30 fps')
+    return fps
+
+
+def frame_ticks(fps=30):
+    return SECOND // validate_fps(fps)
+
+
+def resolve_project_fps(project, *, explicit_fps=None, require_confirmed=False):
+    if explicit_fps is not None:
+        return validate_fps(explicit_fps)
+    output=(project or {}).get('output') or {}
+    fps=output.get('fps')
+    if require_confirmed:
+        if fps is None or output.get('fps_confirmed') is not True:
+            raise ValueError('生成 Premiere 工程前请先确认本次目标帧率（25 或 30 fps）')
+        return validate_fps(fps)
+    return validate_fps(fps) if fps is not None else 30
 CHAIN = 'ClipTrackItem/ComponentOwner/Components'
 CLIP_ITEMS = 'ClipTrack/ClipItems/TrackItems/TrackItem'
 TEMPLATE = Path(__file__).with_name('tools')/'premiere-mcp'/'native-graphics.xml.gz'
@@ -34,7 +57,8 @@ def ref(node):
     return node.get('ObjectRef') or node.get('ObjectURef')
 
 
-def sample_motion(path):
+def sample_motion(path, fps=30):
+    frame_step=frame_ticks(fps)
     """Find editable one-sided video transitions attached to sample clips."""
     try:
         root=read_project(path)
@@ -87,7 +111,7 @@ def sample_motion(path):
             duration=int(ticks[1])-int(ticks[0])
             if duration<=0:
                 continue
-            frames=round(duration/FRAME)
+            frames=round(duration/frame_step)
             key=(group or 'video',edge)
             selected=seq is not None and key not in entries and frames>0
             if selected:
@@ -99,8 +123,8 @@ def sample_motion(path):
     return objects,entries,found
 
 
-def inspect_sample_motion(path):
-    _,_,observations=sample_motion(path)
+def inspect_sample_motion(path, fps=30):
+    _,_,observations=sample_motion(path, fps=fps)
     return observations
 
 
@@ -142,8 +166,9 @@ def write_project(path, root):
     temporary.replace(path)
 
 
-def cue_layers(lesson):
-    """Per-layer 30-fps offsets relative to that scene on the approved rough cut."""
+def cue_layers(lesson, *, fps=30):
+    """Per-layer offsets on the chosen frame grid, relative to the approved rough cut."""
+    validate_fps(fps)
     from rule_execution import anchor_layout_nodes
 
     result={}
@@ -153,12 +178,12 @@ def cue_layers(lesson):
         layers=plan['layers']
         text=[layer for layer in layers if layer['kind']=='text' and layer['role'] in {'body','label'}]
         words=lesson.get('words') or []
-        timing=anchor_layout_nodes(interval,words,text) if text and words else {'items':[]}
-        cues={row['point_id']:(round(row['reveal_at']*30),row['status'])
+        timing=anchor_layout_nodes(interval,words,text,fps=fps) if text and words else {'items':[]}
+        cues={row['point_id']:(round(row['reveal_at']*fps),row['status'])
               for row in timing['items'] if row['reveal_at'] is not None}
         for layer in layers:
             if 'reveal_at' in layer and not layer.get('cue_with'):
-                cues[layer['id']]=(round(layer['reveal_at']*30),'explicit')
+                cues[layer['id']]=(round(layer['reveal_at']*fps),'explicit')
             elif (layer['kind']=='image' and not layer.get('decoration') and
                   (layer['source'].startswith('ppt:') or layer['source']=='figure')):
                 # An attached caption is evidence for the image cue. Background and decorative panels stay put.
@@ -326,8 +351,10 @@ def label_image(clip):
 
 
 class Graphics:
-    def __init__(self,root,*,text_template=None,shape_template=None,mask_template=None):
+    def __init__(self,root,*,fps=30,text_template=None,shape_template=None,mask_template=None):
         self.root=root
+        self.fps=validate_fps(fps)
+        self.frame=frame_ticks(self.fps)
         source=read_project(text_template or TEMPLATE)
         self.source=index(source)
         self.donor=self.source[source.get('clip')]
@@ -505,14 +532,14 @@ class Graphics:
         for stream in cached.values():
             for field in ('FrameRate','MediaFrameRate'):
                 if stream.find(field) is not None:
-                    stream.find(field).text=str(FRAME)
+                    stream.find(field).text=str(self.frame)
         sub.find('Name').text=name
         inner=media[clip_id].find('Clip')
         inner.find('OutPoint').text=str(int(inner.findtext('InPoint'))+end-start)
         clip.find('ClipTrackItem/SubClip').set('ObjectRef',sub.get('ObjectID'))
 
     def transition(self,clip,edge,start,end,template,source,frames):
-        length=min(frames*FRAME,((end-start)//(2*FRAME))*FRAME)
+        length=min(frames*self.frame,((end-start)//(2*self.frame))*self.frame)
         if length<=0:
             return None
         keyed='HeadTransition' if edge=='head' else 'TailTransition'
@@ -548,13 +575,15 @@ def main_video_tracks(root,objects,timeline):
     return [objects[ref(link)] for link in group.findall('.//Track')]
 
 
-def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict_native=False):
+def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict_native=False,fps=None):
     from course_fonts import design_fonts,postscript_font
     from production_layered_design import source_role
 
+    target_fps=validate_fps(fps if fps is not None else (timeline.get("rate") or {}).get("fps",30))
+    FRAME=frame_ticks(target_fps)
     root=read_project(project_path)
     objects=index(root)
-    graphics=Graphics(root)
+    graphics=Graphics(root,fps=target_fps)
     reference=project.get('shared',{}).get('sample_project')
     reference_sources,reference_edges,reference_report=({},{},[])
     if reference and not animation:
@@ -563,10 +592,10 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
         path=Path(reference['path'])
         if not path.is_file() or fingerprint(path)!=reference.get('fingerprint'):
             raise ValueError('样片 Premiere 工程已发生变化，请重新导入')
-        reference_sources,reference_edges,reference_report=sample_motion(path)
+        reference_sources,reference_edges,reference_report=sample_motion(path,fps=target_fps)
     asset={row['id']:row['path'] for row in timeline['files']}
     scenes={scene['id']:scene for scene in sorted(lesson['scenes'],key=lambda s:s['plan']['scene']['start'])}
-    cues=cue_layers(lesson)
+    cues=cue_layers(lesson,fps=target_fps)
     tracks=main_video_tracks(root,objects,timeline)
     layers={sid:{l['id']:l for l in s['plan']['layers']} for sid,s in scenes.items()}
     from course_fonts import body_font
@@ -677,7 +706,7 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
                     if action['phase']=='mid':
                         spec['target_tick']=(row['animation_scene_start']+action['at_frame'])*FRAME
                     case=cases[action['case_id']]
-                    written=apply_case(graphics,item,spec,case,start,end,donors,previous=previous)
+                    written=apply_case(graphics,item,spec,case,start,end,donors,previous=previous,fps=target_fps)
                     action.update(output=written,output_clip=item.get('ObjectID'),
                                   case_source=case['source'],case_frames=case['source_frames'])
                     if written.get('transition'):
@@ -710,7 +739,7 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
             parent.insert(0,items)
     if counts['text_layers']!=sum(l['kind']=='text' for group in layers.values() for l in group.values()):
         raise ValueError('原生文字层数与已确认画面不一致')
-    counts.update(complete_timeline(root,lesson,timeline))
+    counts.update(complete_timeline(root,lesson,timeline,fps=target_fps))
     if reference:
         counts['sample_project']=Path(reference['path']).name
         counts['sample_motion_detected']=reference_report
@@ -722,7 +751,7 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
     if strict_native:
         counts['native_readback']=verify_native_graphics(project_path,lesson,timeline,counts['layers'],frame_graphics)
         if frame_graphics:
-            counts['presenter_frames']=verify_presenter_frames(project_path,lesson,timeline,frame_graphics)
+            counts['presenter_frames']=verify_presenter_frames(project_path,lesson,timeline,frame_graphics,fps=target_fps)
     if animation:
         counts['animation_readback']=verify_application(project_path,writes)
     from production_usage_report import write_records
@@ -844,7 +873,8 @@ def verify_presenter_source(root,objects,clip,row,timeline):
             'sequence':expected['name'],'clip':take_clip.get('ObjectID'),'motion':target}
 
 
-def verify_presenter_frames(path,lesson,timeline,frame_graphics):
+def verify_presenter_frames(path,lesson,timeline,frame_graphics,*,fps=None):
+    FRAME=frame_ticks(fps if fps is not None else (timeline.get("rate") or {}).get("fps",30))
     from production_premiere_masks import components,frame_geometry,parameters,value,verify_mask
     from sample_pr_graphics import shape_appearance,shape_path
 
@@ -993,7 +1023,7 @@ def motion_edges(before, row, after, layer, packaging):
     return {'head':'overlay','tail':'overlay'}
 
 
-def keep_background_during_transitions(graphics, objects, track, donor, start, end):
+def keep_background_during_transitions(graphics, objects, track, donor, start, end, frame_step=FRAME):
     """Use the course background as the visual floor between the two video bumpers."""
     part=objects[ref(donor.find('ClipTrackItem/SubClip'))]
     media_key=ref(part.find('Clip'))
@@ -1007,11 +1037,11 @@ def keep_background_during_transitions(graphics, objects, track, donor, start, e
     memo={k:v for k,v in objects.items() if k not in {part_key,media_key,item.get('ObjectID')}}
     new=graphics.clone(item,memo,objects)
     timing=new.find('ClipTrackItem/TrackItem')
-    timing.find('Start').text=str(start*FRAME)
-    timing.find('End').text=str(end*FRAME)
+    timing.find('Start').text=str(start*frame_step)
+    timing.find('End').text=str(end*frame_step)
     media=memo[media_key].find('Clip')
     in_point=int(media.findtext('InPoint','0'))
-    media.find('OutPoint').text=str(in_point+(end-start)*FRAME)
+    media.find('OutPoint').text=str(in_point+(end-start)*frame_step)
     memo[part_key].find('Name').text='转场底景'
     label_image(media)
     entries=track.find('ClipTrack/ClipItems/TrackItems')
@@ -1020,12 +1050,13 @@ def keep_background_during_transitions(graphics, objects, track, donor, start, e
         entry.set('Index',str(number))
 
 
-def complete_timeline(root,lesson,timeline):
+def complete_timeline(root,lesson,timeline,*,fps=None):
+    FRAME=frame_ticks(fps if fps is not None else (timeline.get("rate") or {}).get("fps",30))
     """Add motion to other authored layers and remove the imported text placeholders."""
     from production_layered_design import source_role
 
     objects=index(root)
-    graphics=Graphics(root)
+    graphics=Graphics(root,fps=fps if fps is not None else (timeline.get("rate") or {}).get("fps",30))
     layers={s['id']:{l['id']:l for l in s['plan']['layers']} for s in lesson['scenes']}
     assets={x['id']:str(Path(x['path'])).casefold() for x in timeline['files']}
     replaced_files=set()
@@ -1067,7 +1098,7 @@ def complete_timeline(root,lesson,timeline):
     if not timeline.get('nestedSequences') and len(bumpers)==2 and [row['name'] for row in bumpers]==['intro','outro']:
         base=background if background is not None else full_board
         if base is not None and bumpers[0]['end']<bumpers[1]['start']:
-            keep_background_during_transitions(graphics,objects,tracks[0],base,bumpers[0]['end'],bumpers[1]['start'])
+            keep_background_during_transitions(graphics,objects,tracks[0],base,bumpers[0]['end'],bumpers[1]['start'],frame_step=FRAME)
             image_labels+=1
     removed=remove_unused_text_stills(root,objects,replaced_files-retained)
     return {'uncovered_transition_policy':'保留剪切，未覆盖的边缘不添加转场','motion_transitions':dict(motion_counts),'removed_graphic_stills':removed,

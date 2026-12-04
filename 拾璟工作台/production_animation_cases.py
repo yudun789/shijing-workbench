@@ -22,7 +22,9 @@ def ticks(seconds):
 
 
 def output_duration_frames(duration_ticks, fps=OUTPUT_RATE):
-    if type(duration_ticks) is not int or duration_ticks <= 0 or type(fps) is not int or fps <= 0:
+    from production_premiere_layers import validate_fps
+    validate_fps(fps)
+    if type(duration_ticks) is not int or duration_ticks <= 0:
         raise ValueError('动画时长或时基无效')
     return max(1, round(Fraction(duration_ticks*fps, SECOND)))
 
@@ -259,7 +261,9 @@ def _design_layers(lesson):
     return {(scene['id'],layer['id']) for scene in lesson['scenes'] for layer in scene['plan']['layers']}
 
 
-def prepare_plan(lesson,intents,cases):
+def prepare_plan(lesson,intents,cases,*,fps=OUTPUT_RATE):
+    from production_premiere_layers import validate_fps
+    validate_fps(fps)
     if not isinstance(intents,list):
         raise ValueError('动画意图须按分镜图层提供')
     designed=_design_layers(lesson)
@@ -301,13 +305,13 @@ def prepare_plan(lesson,intents,cases):
         case=compatible[0]
         length=case['payload'].get('duration_ticks') or case['payload']['timing']['duration_ticks']
         selections.append({**base,'source':'sample_case','case_id':case['id'],'case_token':digest(case),
-                           'reason':'图层角色、版式、阶段与触发条件一致','frames':output_duration_frames(length),
+                           'reason':'图层角色、版式、阶段与触发条件一致','frames':output_duration_frames(length,fps=fps),
                            'at_frame':row.get('at_frame'),'case_kind':case['kind']})
     for scene,layer in sorted(designed):
         for phase in ('entry','exit'):
             if (scene,layer,phase) not in edges:
                 issues.append({'scene_id':scene,'layer_id':layer,'phase':phase,'reason':'入／出场意图未确认'})
-    return {'signature':current_design_signature(lesson),'entries':selections,'issues':issues}
+    return {'signature':current_design_signature(lesson),'entries':selections,'issues':issues,'fps':fps}
 
 
 def current_plan(lesson):
@@ -317,7 +321,7 @@ def current_plan(lesson):
     return plan
 
 
-def resolve_plan(store,project,lesson):
+def resolve_plan(store,project,lesson,*,fps=None):
     plan=current_plan(lesson)
     if not plan:
         if catalogue(store,project['id'])['cases'] and lesson.get('layered_design'):
@@ -338,6 +342,15 @@ def resolve_plan(store,project,lesson):
         path=store.owned_path(project['id'],source['project_file'])
         verified_file(path,source['project_sha256'])
         cases[case_id]=case
+    if fps is not None:
+        from production_premiere_layers import validate_fps
+        validate_fps(fps)
+        plan={**plan,'fps':fps,'entries':[dict(row) for row in plan['entries']]}
+        for row in plan['entries']:
+            if row.get('source')=='sample_case':
+                case=cases[row['case_id']]
+                length=case['payload'].get('duration_ticks') or case['payload']['timing']['duration_ticks']
+                row['frames']=output_duration_frames(length,fps=fps)
     return plan,cases
 
 
@@ -389,9 +402,10 @@ def _attach(graphics,clip,component,source):
     return new
 
 
-def _curves(graphics,component,data,first,duration,move=False):
+def _curves(graphics,component,data,first,duration,move=False,frame_step=None):
     from xml.etree import ElementTree as ET
     from production_premiere_layers import FRAME,index,ref
+    frame_step=FRAME if frame_step is None else frame_step
     objects=index(graphics.root)
     curves=data['keyed']['parameters']
     refs=component.findall('Component/Params/Param')
@@ -422,8 +436,8 @@ def _curves(graphics,component,data,first,duration,move=False):
                 raise ValueError('位置关键帧不是二维坐标')
         records=[]
         for frame in frames:
-            scale=Fraction((frame['ticks']-first_raw)*(duration//FRAME),source_duration)
-            scaled=round(scale)*FRAME
+            scale=Fraction((frame['ticks']-first_raw)*(duration//frame_step),source_duration)
+            scaled=round(scale)*frame_step
             position=first+scaled
             value=frame['value']
             if move:
@@ -452,10 +466,11 @@ def _media_in(graphics,clip):
     return int(objects[ref(sub.find('Clip'))].findtext('Clip/InPoint','0'))
 
 
-def apply_case(graphics,clip,action,case,start,end,donors,previous=None):
+def apply_case(graphics,clip,action,case,start,end,donors,previous=None,*,fps=OUTPUT_RATE):
     """Write one approved instance. Returns actual object IDs for readback."""
     from xml.etree import ElementTree as ET
-    from production_premiere_layers import FRAME,index,read_project,ref
+    from production_premiere_layers import frame_ticks,index,read_project,ref
+    FRAME=frame_ticks(fps)
     source_path=case['source']['project_file']
     if source_path not in donors:
         donors[source_path]=index(read_project(source_path))
@@ -527,7 +542,7 @@ def apply_case(graphics,clip,action,case,start,end,donors,previous=None):
             effect=payload['attached_effect']
             cloned=_attach(graphics,clip,source[effect['object_id']],source)
             effects.append({'id':cloned.get('ObjectID'),'match_name':effect['match_name']})
-    actual=_curves(graphics,new,payload,_media_in(graphics,clip)+first-start,duration,move=move)
+    actual=_curves(graphics,new,payload,_media_in(graphics,clip)+first-start,duration,move=move,frame_step=FRAME)
     return {'effect_objects':effects,'curves':actual,'start_ticks':first,'end_ticks':first+duration}
 
 

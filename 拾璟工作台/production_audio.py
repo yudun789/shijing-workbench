@@ -3,13 +3,15 @@ from pathlib import Path
 from core import MEDIA_BIN
 from production_media import probe,run
 
-def master_timeline(d,l,work,progress,rough_audio=None,durations=None):
+def master_timeline(d,l,work,progress,rough_audio=None,durations=None,*,fps=30):
+    from production_premiere_layers import validate_fps
+    fps=validate_fps(fps)
     progress('master_audio','准备工程声音：降噪、统一音量与可选背景音乐')
     paths=[d['shared']['intro']['path'],rough_audio or l['composition']['path'],d['shared']['outro']['path']]
     def video_length(path):
-        info=probe(path);video=next(s for s in info['streams'] if s['codec_type']=='video');return round(float(video.get('duration') or info['duration'])*30)/30
+        info=probe(path);video=next(s for s in info['streams'] if s['codec_type']=='video');return round(float(video.get('duration') or info['duration'])*fps)/fps
     if durations is None:
-        durations=[video_length(paths[0]),round(l['duration']*30)/30,video_length(paths[2])]
+        durations=[video_length(paths[0]),round(l['duration']*fps)/fps,video_length(paths[2])]
     args=[MEDIA_BIN/'ffmpeg.exe','-v','error','-y'];filters=[]
     for i,(path,duration) in enumerate(zip(paths,durations)):
         info=probe(path)
@@ -23,10 +25,10 @@ def master_timeline(d,l,work,progress,rough_audio=None,durations=None):
         args+=['-stream_loop','-1','-i',d['shared']['music']['path']];filters.append('[3:a]volume='+str(float(d['output']['music_gain']))+'[music]');filters.append('[program][music]amix=inputs=2:duration=first,'+','.join(af)+'[final]')
     else:filters.append('[program]'+','.join(af)+'[final]')
     # Loudness normalization and resampling must not extend the confirmed timeline.
-    frames=sum(round(duration*30) for duration in durations)
+    frames=sum(round(duration*fps) for duration in durations)
     if frames<=0:
         raise ValueError('课程音轨没有有效时长')
-    filters.append(f'[final]aresample=48000,apad,atrim=end_sample={frames*1600}[timed]')
+    filters.append(f'[final]aresample=48000,apad,atrim=end_sample={frames*(48000//fps)}[timed]')
     out=work/'program-audio.wav'
     run(args+['-filter_complex',';'.join(filters),'-map','[timed]','-ar','48000','-ac','2','-c:a','pcm_s16le',out])
     return out,durations

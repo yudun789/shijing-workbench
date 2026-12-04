@@ -299,7 +299,7 @@ class ProductionService:
                 if len(text)>2000 or (not text and not (kind=='local_instruction' and options.get('redesign') is True)):
                     raise ValueError('请填写两千字以内的修改描述')
                 if 'expected_signature' in options and options['expected_signature']!=scene_signature(target):raise ValueError('画面已更新，请刷新后再预览')
-            if kind in {'sample','full','export','export_pr','export_nle','premiere_produce'}:self.check_gate(d,lesson,'export' if kind=='export_pr' else kind)
+            if kind in {'sample','full','export','export_pr','export_nle','premiere_produce'}:self.check_gate(d,lesson,'export' if kind=='export_pr' else kind,options)
             if kind=='export_pr':raise ValueError('本机Adobe原生文字模板导出尚未跑通，已后移；请使用本地可编辑工程或PR/剪映时间线包')
             editing={'prepare_editing','audio_preview','transcribe','documents','cuts'}
             same=lambda existing: existing==kind or (existing in editing and kind in editing and 'prepare_editing' in (existing,kind))
@@ -311,10 +311,14 @@ class ProductionService:
                 if not lesson:raise ValueError('请选择课节')
                 from production_voice import prepare
                 options=prepare(self.store.folder(pid)/'voice-input'/job_id,options or {},lesson)
+            if kind=='premiere_produce':
+                from production_premiere_layers import resolve_project_fps
+                target_fps=resolve_project_fps(d,explicit_fps=(options or {}).get('fps'),require_confirmed=True)
             j={'id':job_id,'project_id':pid,'lesson_id':lid,'kind':kind,'options':options or {},'input_version':lesson['input_version'] if lesson else None,
                'design_signature':current_design_signature(lesson) if lesson else None,'style_signature':style_signature(d),
                'output_signature':digest(d['output']),'project_rules_signature':generation_signature(d),
                'status':'queued','phase':'waiting','message':'等待执行','created':now(),'checkpoints':{},'error':None}
+            if kind=='premiere_produce':j['target_fps']=target_fps
             from queue_context import project_context
             j.update(project_context(d,lid))
             if kind=='design' and (options or {}).get('review_only') is True:
@@ -379,7 +383,10 @@ class ProductionService:
         measured=task_progress(message)
         if measured or phase!=j.get('phase'):j['stage_progress']=measured
         j.update(phase=phase,message=message,**current);write_json(self.jobdir/(j['id']+'.json'),j)
-    def check_gate(self,d,l,kind):
+    def check_gate(self,d,l,kind,options=None):
+        if kind=='premiere_produce':
+            from production_premiere_layers import resolve_project_fps
+            resolve_project_fps(d,explicit_fps=(options or {}).get('fps'),require_confirmed=True)
         if not l:raise ValueError('请选择课节')
         from production_storyboard_job import require_current
         require_current(self.store,d,l)
@@ -501,7 +508,9 @@ class ProductionService:
             with self.store.lock:
                 project=self.store.load(pid)
                 lesson=self.store.lesson(project,lid)
-                plan=prepare_plan(lesson,p.get('intents'),catalogue(self.store,pid)['cases'])
+                from production_premiere_layers import resolve_project_fps
+                plan=prepare_plan(lesson,p.get('intents'),catalogue(self.store,pid)['cases'],
+                                  fps=resolve_project_fps(project))
                 if action=='animation_plan_preview':return plan
                 if (p.get('expected_plan')!=digest(plan) or type(p.get('expected_revision')) is not int
                         or plan['signature']!=(lesson.get('design_approval') or {}).get('signature')):
@@ -1269,6 +1278,16 @@ class ProductionService:
                 if 'budget' in p:d['budget']=validate_budget(p['budget'])
                 if l and 'lesson_budget' in p:l['budget']=validate_budget(p['lesson_budget'])
                 prior=d['output'].copy()
+                if 'fps' in p:
+                    from production_premiere_layers import validate_fps
+                    d['output']['fps']=validate_fps(p['fps'])
+                    if 'fps_confirmed' in p and type(p['fps_confirmed']) is not bool:raise ValueError('fps_confirmed 必须为布尔值')
+                    d['output']['fps_confirmed']=p.get('fps_confirmed') is not False
+                elif 'fps_confirmed' in p:
+                    from production_premiere_layers import validate_fps
+                    validate_fps(d['output'].get('fps'))
+                    if type(p['fps_confirmed']) is not bool:raise ValueError('fps_confirmed 必须为布尔值')
+                    d['output']['fps_confirmed']=p['fps_confirmed']
                 for k in ('burn_subtitles','subtitle_y','denoise','loudness','music_gain'):
                     if k in p:d['output'][k]=p[k]
                 if not 0<=int(d['output']['subtitle_y'])<=1030:raise ValueError('字幕位置须在画面内')
