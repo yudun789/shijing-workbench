@@ -58,9 +58,9 @@ def collect(project):
     for lesson in project['lessons']:
         design=lesson.get('layered_session')
         published=(lesson.get('layered_design') or {}).get('id')
-        if design:
+        if design and not design.get('storyboard_job'):
             rows.append(item(lesson,design,'design_session','done' if design['id']==published else None))
-        elif published and lesson['layered_design'].get('folder'):
+        elif not design and published and lesson['layered_design'].get('folder'):
             saved=lesson['layered_design']
             rows.append(item(lesson,{**saved,'created':saved.get('at',0)},'design_session','done'))
         for revision in lesson.get('premiere_revisions',[])[-20:]:

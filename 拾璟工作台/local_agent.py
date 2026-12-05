@@ -13,10 +13,10 @@ import subprocess
 import time
 from pathlib import Path
 
-from decision_service import write_json
+from atomic_json import write as write_json
 
 from agent_routing import (AgentRouteError, DEFAULT_ADAPTER_TIMEOUT, TASK_ROUTES, adapter_command,
-                           provenance, required_route, settings, validate_selection)
+                           provenance, required_route, settings, validate_selection, validate_timeout)
 
 TASKS = frozenset(TASK_ROUTES)
 LOCAL_AGENT_TIMEOUT=480
@@ -41,6 +41,30 @@ COMMAND_LINE_TOO_LONG_MARKERS=(
 )
 
 
+class AgentAdapterError(RuntimeError):
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
+def adapter_exit(main, args):
+    try:
+        main(*args)
+    except AgentRouteError as exc:
+        raise SystemExit(f'AGENT_ROUTE[{exc.reason}]: {str(exc).splitlines()[0]}') from None
+    except Exception as exc:
+        reason = classify_failure(exc)
+        message = str(exc) if isinstance(exc, AgentAdapterError) else REASON_LABELS[reason]
+        if reason not in ('invalid_response', 'timeout_without_salvage', 'usage_limit', 'agent_failed'):
+            reason = 'agent_failed'
+        if args:
+            try:
+                Path(args[0]).with_name('agent-error.txt').write_text(str(exc), encoding='utf-8')
+            except OSError:
+                pass
+        raise SystemExit(f'AGENT_ERROR[{reason}]: {message}') from None
+
+
 class FallbackConfirmRequired(Exception):
     def __init__(self,message,reason='agent_failed'):
         super().__init__(message)
@@ -60,10 +84,11 @@ def is_command_line_too_long(exc):
 
 
 def classify_failure(exc):
-    if isinstance(exc, AgentRouteError):
+    if isinstance(exc, (AgentRouteError, AgentAdapterError)):
         return exc.reason
     text=(str(exc) or '').lower()
-    if 'usage limit' in text or 'quota' in text or '用量上限' in text:
+    if any(marker in text for marker in ('usage limit', 'quota', '用量上限', 'resource_exhausted',
+                                           'rate limit', 'rate_limit', 'too many requests', 'http 429')):
         return 'usage_limit'
     name=type(exc).__name__
     if is_command_line_too_long(exc):
@@ -148,7 +173,7 @@ def try_salvage_response(job_folder, task, stdout=b'', stderr=b'', started_at=No
 
 
 def invoke(project_folder, job_folder, task, payload, progress=None, timeout=None, *,
-           selection=None, settings_directory=None):
+           selection=None, settings_directory=None, adapter_timeout=None):
     if task not in TASKS:
         raise ValueError('Unknown local agent task')
     project_folder, job_folder = Path(project_folder).resolve(), Path(job_folder).resolve()
@@ -158,6 +183,8 @@ def invoke(project_folder, job_folder, task, payload, progress=None, timeout=Non
     request, response = (job_folder / name for name in ('agent-request.json', 'agent-response.json'))
     log = log_folder / (job_folder.name + '.jsonl')
     route = {}
+    diagnostic = job_folder / 'agent-error.txt'
+    failure_detail = b''
 
     def emit(status, message, result=None, reason=None):
         row = {'at': time.time(), 'task': task, 'task_type': TASK_ROUTES[task], 'status': status,
@@ -174,9 +201,10 @@ def invoke(project_folder, job_folder, task, payload, progress=None, timeout=Non
 
     try:
         route = validate_selection(selection) if selection is not None else required_route(task, settings_directory)
-        adapter_timeout = DEFAULT_ADAPTER_TIMEOUT
-        if TASK_ROUTES[task] == 'analysis':
-            adapter_timeout = settings(settings_directory).get('analysis_timeout_seconds', adapter_timeout)
+        default_timeout = adapter_timeout if adapter_timeout is not None else (
+            900 if task in ('storyboard_plan', 'storyboard_review') else DEFAULT_ADAPTER_TIMEOUT)
+        timeout_key = TASK_ROUTES[task] + '_timeout_seconds'
+        adapter_timeout = validate_timeout(settings(settings_directory).get(timeout_key, default_timeout))
         if timeout is None:
             timeout = adapter_timeout + LOCAL_AGENT_TIMEOUT - DEFAULT_ADAPTER_TIMEOUT
         template = os.environ.get('SHIJING_AGENT_COMMAND', '').strip() if route['backend'] == 'codex' else ''
@@ -194,23 +222,36 @@ def invoke(project_folder, job_folder, task, payload, progress=None, timeout=Non
                                        timeout=timeout, check=False,
                                        env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
         except subprocess.TimeoutExpired as exc:
+            native_stderr = job_folder / 'agent-cli-stderr.txt'
+            with native_stderr.open('ab') as stream:
+                stream.write(exc.stderr or b'')
+            failure_detail = native_stderr.read_bytes()
             salvaged = try_salvage_response(job_folder, task, exc.stdout if template or route['backend'] == 'codex' else b'')
             if salvaged is None:
-                raise RuntimeError(f'Agent timed out after {timeout} seconds, no salvageable answer') from exc
+                raise AgentAdapterError('timeout_without_salvage', f'本机 Agent 等待 {timeout} 秒超时，未获得完整回复') from exc
             return finish(salvaged, route, task, response, emit)
         for name, raw in (('stdout', completed.stdout), ('stderr', completed.stderr)):
             target = job_folder / f'agent-cli-{name}.txt'
-            if not target.is_file():
-                target.write_bytes(raw or b'')
+            if not target.is_file() or raw:
+                with target.open('ab') as stream:
+                    stream.write(raw or b'')
         if completed.returncode or not response.is_file():
-            detail = (completed.stderr or completed.stdout or b'')[-3000:].decode('utf-8', 'replace').strip()
-            routed = re.search(r'^AGENT_ROUTE\[([a-z_]+)\]: (.+)$', detail, re.M)
-            if routed:
-                raise AgentRouteError(*routed.groups())
-            raise RuntimeError('Agent did not produce a valid response file' + (': ' + detail if detail else ''))
+            failure_detail = (job_folder / 'agent-cli-stderr.txt').read_bytes() or completed.stdout or b''
+            detail = (completed.stderr or failure_detail).decode('utf-8', 'replace').strip()
+            for line in reversed(detail.splitlines()):
+                match = re.fullmatch(r'AGENT_(ROUTE|ERROR)\[([a-z_]+)\]: (.+)', line)
+                if match:
+                    kind, reason, message = match.groups()
+                    error_type = AgentRouteError if kind == 'ROUTE' else AgentAdapterError
+                    raise error_type(reason, message)
+            reason = classify_failure(RuntimeError(detail)) if detail else 'invalid_response'
+            summary = detail.partition('Traceback (most recent call last):')[0].strip().splitlines()
+            note = '；' + summary[-1][:240] if summary else ''
+            raise AgentAdapterError(reason, REASON_LABELS[reason] + note + '，详见 agent-error.txt')
         return finish(load_response(response, task), route, task, response, emit)
     except (OSError, ValueError, RuntimeError) as exc:
-        (job_folder / 'agent-error.txt').write_text(str(exc), encoding='utf-8')
+        with diagnostic.open('ab') as stream:
+            stream.write(b'\n' + failure_detail + b'\n' + str(exc).encode('utf-8'))
         try:
             checkpoint = json.loads((job_folder / 'agent-session.json').read_text('utf-8')) if route else None
         except (OSError, ValueError):

@@ -3,6 +3,7 @@ import json
 from agent_routing import (AgentRouteError, DEFAULT_ADAPTER_TIMEOUT, TASK_ROUTES,
                            reject_unavailable, validate_selection, validate_timeout)
 from agent_stdio import RpcError, StdioRpc
+from local_agent import AgentAdapterError, REASON_LABELS, adapter_exit, classify_failure
 import os
 import re
 import shutil
@@ -188,22 +189,29 @@ def write_bytes(path,data):
 def strip_fence(raw):
     raw=(raw or '').strip()
     if raw.startswith('```'):
-        raw=raw.split('\n',1)[1].rsplit('```',1)[0].strip()
+        raw=raw.partition('\n')[2].rsplit('```',1)[0].strip()
     return raw
 
 
-def parse_answer(raw,task):
+class NonObjectResponse(ValueError):
+    pass
+
+
+def parse_answer(raw,task, *, strict_numbers=False):
     text=strip_fence(raw)
+    def reject_constant(value):
+        raise json.JSONDecodeError('Invalid JSON constant', text, text.index(value))
+    decoder = json.JSONDecoder(parse_constant=reject_constant) if strict_numbers else json.JSONDecoder()
     try:
-        answer=json.loads(text)
+        answer=decoder.decode(text)
     except json.JSONDecodeError:
         start=text.find('{')
         end=text.rfind('}')
         if start<0 or end<=start:
             raise
-        answer=json.loads(text[start:end+1])
+        answer=decoder.decode(text[start:end+1])
     if not isinstance(answer,dict):
-        raise ValueError('Agent response is not a JSON object')
+        raise NonObjectResponse('Agent response is not a JSON object')
     if answer.get('version', 1) != 1:
         raise ValueError('Agent response version mismatch')
     if answer.get('task') not in (None,task):
@@ -486,7 +494,7 @@ def main(request_path, response_path):
     write_bytes(work/'agent-cli-stdout.txt', stdout)
     write_bytes(work/'agent-cli-stderr.txt', stderr)
     if failure is None and result.returncode:
-        detail = (stderr or stdout)[-2000:].decode('utf-8', 'replace').strip()
+        detail = (stderr or stdout).decode('utf-8', 'replace').strip()
         reject_unavailable('Codex CLI', detail)
         raise RuntimeError('Codex CLI failed: ' + detail)
     banner = stderr.decode('utf-8', 'replace')
@@ -507,15 +515,15 @@ def main(request_path, response_path):
         if model:
             answer = salvage_from_text(stdout.decode('utf-8', 'replace'), task)
         if not answer:
-            raise RuntimeError(f'Codex CLI timed out after {timeout} seconds, no salvageable answer') from failure
+            raise AgentAdapterError('timeout_without_salvage', f'Codex CLI 等待 {timeout} 秒超时，未获得完整回复') from failure
     if not answer:
-        raise ValueError('Codex CLI 没有返回有效 JSON 对象')
+        reject_unavailable('Codex CLI', banner)
+        if classify_failure(RuntimeError(banner)) == 'usage_limit':
+            raise AgentAdapterError('usage_limit', REASON_LABELS['usage_limit'])
+        raise AgentAdapterError('invalid_response', 'Codex CLI 没有返回有效 JSON 对象')
     save_answer(response_path, answer, task, selection, version, model, effort,
                 'codex_exec_banner' if model else None, banner_value('session id'))
 
 
 if __name__=='__main__':
-    try:
-        main(sys.argv[1],sys.argv[2])
-    except AgentRouteError as exc:
-        sys.exit(f'AGENT_ROUTE[{exc.reason}]: {exc}')
+    adapter_exit(main, sys.argv[1:])

@@ -49,7 +49,9 @@ def settings(directory=None):
         data = read(path)
         if not isinstance(data, dict) or type(data.get('revision')) is not int or not isinstance(data.get('routes'), dict):
             raise ValueError('Invalid route settings')
-        validate_timeout(data.get('analysis_timeout_seconds', DEFAULT_ADAPTER_TIMEOUT))
+        for key in ('analysis_timeout_seconds', 'design_timeout_seconds'):
+            if key in data:
+                validate_timeout(data[key])
         return data
     except (OSError, ValueError) as exc:
         raise AgentRouteError('route_missing', 'Agent 设置无法读取，请在设置页核对配置') from exc
@@ -69,9 +71,9 @@ def save_settings(directory, payload):
         image_route = payload.get('image_generation', current.get('image_generation'))
         if image_route is not None:
             updated['image_generation'] = validate_image_route(image_route)
-        if 'analysis_timeout_seconds' in payload or 'analysis_timeout_seconds' in current:
-            updated['analysis_timeout_seconds'] = validate_timeout(payload.get(
-                'analysis_timeout_seconds', current.get('analysis_timeout_seconds', DEFAULT_ADAPTER_TIMEOUT)))
+        for key in ('analysis_timeout_seconds', 'design_timeout_seconds'):
+            if key in payload or key in current:
+                updated[key] = validate_timeout(payload.get(key, current.get(key)))
         write(Path(directory) / SETTINGS_FILE, updated)
         return updated
 
@@ -92,7 +94,7 @@ def image_route(directory):
 
 def validate_timeout(seconds):
     if type(seconds) is not int or seconds <= 0:
-        raise ValueError('分析等待上限须为正整数秒')
+        raise ValueError('Agent 等待上限须为正整数秒')
     return seconds
 
 
@@ -114,7 +116,8 @@ def adapter_command(backend, request, response):
 def reject_unavailable(backend, detail):
     lowered = detail.casefold()
     if any(marker in lowered for marker in ('authentication required', 'not authenticated', 'please log in',
-                                            'unable to authenticate', 'unauthorized', 'http 401')):
+                                            'unable to authenticate', 'unauthorized', 'http 401', 'unauthenticated',
+                                            'authentication failed', 'sign in required', 'invalid api key', '鉴权失败')):
         raise AgentRouteError('backend_unavailable', backend + ' 无法使用当前登录')
     if any(marker in lowered for marker in ('invalid model', 'unsupported model', 'model_not_found',
                                             'model is not available', 'model is not supported')):

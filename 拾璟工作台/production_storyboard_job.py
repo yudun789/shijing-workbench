@@ -15,7 +15,7 @@ from production_storyboard_p1 import (
 from production_store import current_design_signature
 
 
-PLAN = """为这节课制作可编辑分镜。只回 JSON，version:1,task:storyboard_plan,plan,draft。
+PLAN = """为这节课制作可编辑分镜。仅用文本消息直接返回单个完整合法 JSON，不要调用任何工具或读写文件。返回 version:1,task:storyboard_plan,plan,draft。
 配图数量与版式必须用项目带图统计、批准模板和规则决定。缺同类样片容量时用已有证据的版式或有教学理由的纯文字；不要编造阈值、色值证据、讲师姓名或批准。
 plan.scenes 与 draft.scenes 一一对应，从剪后 0 秒开始。每幕 plan 写 start_frame（30 帧时基）、visual_mode（full/side/presenter/full_presenter）、reason（是否配图的教学理由）、images，另填批准的 skeleton_id+skeleton_version 或 is_new_pattern:true+new_pattern_reason+new_pattern_evidence。人名条按 namebar_config 区分：teacher_asset 用本课专属单层，blank_shared_with_text 用公共无字条加上方原生姓名文字双层，并依据 namebar_reference 对齐位置与出入场。
 每幅教学图写 layer_id（draft 当前幕中从 1 开始的图层位置）、slot:[x,y,w,h]（整数）、origin（generated/courseware/photograph）、content、anchor（口播原句）、anchor_frame（剪后整数帧，图片此时可见）。只要有教学配图，只有 slots.images 存在的骨架才可引用。其余必须标注新创版式，使用项目同类容量证据。generated 再写 composition，source 在 draft 里填 illustration:planned。已有课件／实拍写 source_asset 与 source_reference。讲师同屏的图写 role:main。
@@ -25,7 +25,7 @@ draft 另含 fonts（若有候选字体，title、body 必须选择输入中的�
 如需幕内变化，加 draft.scenes[].mid_changes:[{frame,trigger,description,layers:[{layer_id,after:{x,y,w,h,opacity 中参与变化的字段}}]}]。正文与口播先后须一致。不要做成整页截图或在设计稿内加转场。
 对照实际 packaging 的分图（P 编号）选用已登记底板。按同类样片的实际用色与色块覆盖量组织标题、要点与编号。浅底包装用实样的轻描边、胶囊和小标记，勿用大面积深色替代。讲师头顶须完整，按画布或出镜框内沿保留上方空间，前景取景已裁掉的部分先修正再排。实际暗色占比、配色覆盖和讲师前景会在渲染后校验。有 prior 时，修改意见未涉及的图像内容、构图及槽位按原字段照录，这样可以重用原图。单幕退改有从 0 开始的 target_index。保持幕数、起帧和其他幕 JSON 原样，只改目标幕。若调整会波及其他幕或时间，请在 note 提示整课退改。"""
 
-REVIEW = """逐幕对照提供的项目样片和实际渲染画面，独立核验整课配图。只回 JSON，version:1,task:storyboard_review。
+REVIEW = """逐幕对照提供的项目样片和实际渲染画面，独立核验整课配图。仅用文本消息直接返回单个完整合法 JSON，不要调用任何工具或读写文件。返回 version:1,task:storyboard_review。
 返回 approved（布尔值）、note、design_issues（待改问题的文字数组）、sample_review（按 scenes 顺序逐幕填 {scene_id,sample_ref,approved,note}；每条 note 描述实见关系）、common_rule_review（逐条输入规则填 {rule_id,status:adopted/exception/not_applicable,note,scene_ids}）、project_rule_exceptions（只针对本轮测量违例，逐项 {rule_id,scene_id,reason}）。
 返回 image_review:{consistent:boolean,note:string,items:[{image_id,scene_ids,accepted:boolean,note:string}]}。用带编号的实际配图联系图逐幅检查媒介、光照、色调、细节和构图，并跨图核对同课风格约束。逐幅 note 应描述可见证据，风格统一不等于教学内容正确；不合格就拒绝并指出具体不一致。无配图时 items=[] 并说明，不冒充已核对多图。
 有 prior_feedback 时提供 learning，逐项 {issue,cause,change,next_check,rule,applies_when}，将修改整理成下一课可复用规则。只能声明从所附画面看得出的结论。程序门禁与人工审核继续独立执行。"""
@@ -83,9 +83,59 @@ def contact_frames(rows, folder, prefix, columns=3, limit=6):
     return result
 
 
+def phrase_windows(words):
+    windows = []
+    for start, end, text in words:
+        if (windows and text and windows[-1][2] and start - windows[-1][1] <= 11
+                and len(windows[-1][2]) + len(text) <= 12):
+            windows[-1][1] = max(windows[-1][1], end)
+            windows[-1][2] += text
+        else:
+            windows.append([start, end, text])
+    return windows
+
+
+def namebar_reference_for_prompt(value):
+    if isinstance(value, dict):
+        return {key: namebar_reference_for_prompt(item) for key, item in value.items()
+                if key not in ('path', 'fingerprint')}
+    if isinstance(value, list):
+        return [namebar_reference_for_prompt(item) for item in value]
+    if isinstance(value, str) and Path(value).is_absolute():
+        return None
+    return value
+
+
 def curated_payload(payload):
-    # Transport still receives attachment paths. Only inventory IDs and roles go in the text prompt.
-    return {**payload, 'frames': [{k: item[k] for k in ('frame_id', 'order')} for item in payload['frames']]}
+    safe = {**payload, 'frames': [{k: item[k] for k in ('frame_id', 'order')} for item in payload['frames']]}
+    if 'words' in payload:
+        safe['words'] = phrase_windows(payload['words'])
+    rules = payload.get('rules') or {}
+    if 'common' in rules:
+        fields = ('id', 'title', 'category', 'instruction', 'condition', 'check', 'exception',
+                  'confidence', 'source_version')
+        safe['rules'] = {**rules, 'common': [{k: row[k] for k in fields if k in row} for row in rules['common']]}
+    if payload.get('namebar_reference'):
+        safe['namebar_reference'] = namebar_reference_for_prompt(payload['namebar_reference'])
+    config = payload.get('namebar_config')
+    if config:
+        fields = ('mode', 'status', 'scope', 'source', 'requires_text_layer', 'lecturer', 'reference')
+        bar = {k: config[k] for k in fields if k in config}
+        if bar.get('reference'):
+            bar['reference'] = namebar_reference_for_prompt(bar['reference'])
+        motion = config.get('motion') or (config.get('asset') or {}).get('motion')
+        if motion:
+            bar['motion'] = {k: motion[k] for k in ('duration', 'full_canvas') if k in motion}
+        safe['namebar_config'] = bar
+    if 'fonts' in payload:
+        resolved = payload.get('resolved_design_fonts', {})
+        fields = ('family', 'name', 'role', 'postscript_name', 'role_hint')
+        fonts = {}
+        for key, row in payload['fonts'].items():
+            font = {k: row.get(k) or resolved.get(key, {}).get(k) for k in fields}
+            fonts[key] = {k: value for k, value in font.items() if value}
+        safe['fonts'] = fonts
+    return safe
 
 
 def known_jump_reviews(lesson, joins):
@@ -147,7 +197,7 @@ def plan_proposal(store, project, lesson, folder, context, job, previous, target
                                                                  if key in ('scenes', 'fonts')}},
                        target_index=target)
     return invoke(store.folder(project['id']), work / '反重力规划', 'storyboard_plan',
-                  payload, progress, selection=route)
+                  payload, progress, selection=route, settings_directory=store.directory, adapter_timeout=900)
 
 
 def scope_revision(plan, draft, previous, index):
@@ -302,7 +352,7 @@ def review_render(store, project, folder, context, manifest, route, feedback, pr
                'checks': read(folder / 'rule-checks.json')['project'],
                'style': read(folder / 'storyboard-plan.lock.json')['style']}
     answer = invoke(store.folder(project['id']), work / '反重力审核', 'storyboard_review',
-                    payload, progress, selection=route)
+                    payload, progress, selection=route, settings_directory=store.directory, adapter_timeout=900)
     visual = image_review(answer, expected)
     write(work / '视觉审核核验.json', visual)
     return answer, visual
@@ -314,6 +364,7 @@ def execute(service, job, project, lesson, work, progress):
     options = job['options']
     check_request(project, lesson, options)
     route = required_route('storyboard_plan', store.directory)
+    job['execution_path'] = [' · '.join(route[k] for k in ('backend', 'model', 'reasoning_effort'))]
     prior = prior_version(lesson)
     target = next((i for i, s in enumerate(lesson['scenes']) if s['id'] == options.get('scene_id')), None)
     prep = prepare(store, project, lesson, according_to_ppt=options['according_to_ppt'],

@@ -12,7 +12,7 @@ class RpcError(RuntimeError):
 
 
 class StdioRpc:
-    def __init__(self, command, cwd, stderr=None, on_update=None):
+    def __init__(self, command, cwd, stderr=None, on_update=None, on_deny=None):
         self.process = subprocess.Popen(
             command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=stderr or subprocess.DEVNULL, encoding='utf-8', errors='replace',
@@ -20,6 +20,8 @@ class StdioRpc:
         self.updates = queue.Queue()
         self.ids = itertools.count(1)
         self.on_update = on_update
+        self.on_deny = on_deny
+        self.deadline = None
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
 
@@ -53,9 +55,13 @@ class StdioRpc:
         self.process.stdin.flush()
 
     def call(self, method, params, timeout=25):
+        deadline = time.monotonic() + timeout
+        if self.deadline is not None:
+            deadline = min(deadline, self.deadline)
+            if time.monotonic() >= deadline:
+                raise RpcError(f'{method} timed out before send')
         request_id = next(self.ids)
         self.send(id=request_id, method=method, params=params)
-        deadline = time.monotonic() + timeout
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
@@ -84,3 +90,9 @@ class StdioRpc:
             self.send(id=message['id'], result={'outcome': {'outcome': 'cancelled'}})
         else:
             self.send(id=message['id'], error={'code': -32601, 'message': 'This client provides no editing or shell access'})
+        if self.on_deny:
+            params = message.get('params')
+            tool = params.get('toolCall') if isinstance(params, dict) else None
+            tool = tool if isinstance(tool, dict) else {}
+            self.on_deny({'id': message['id'], 'method': message['method'],
+                          **{k: str(tool[k])[:160] for k in ('toolCallId', 'kind', 'title') if k in tool}})
