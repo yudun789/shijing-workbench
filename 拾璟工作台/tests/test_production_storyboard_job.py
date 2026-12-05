@@ -70,3 +70,9 @@ class StoryboardJobTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Codex CLI'):
                 save_settings(root, {'routes': routes, 'expected_revision': 1,
                                      'image_generation': {**selected, 'backend': 'antigravity'}})
+
+    def test_plan_instruction_requires_opening_and_ending_namebar(self):
+        from production_storyboard_job import agent_instruction
+        plan_prompt = agent_instruction('storyboard_plan')
+        self.assertIn('首次讲师开场与整课结尾（最后一幕）讲师收束', plan_prompt)
+        self.assertIn('讲师图层上方放置对应人名条', plan_prompt)
