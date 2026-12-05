@@ -6,11 +6,11 @@ from planning_fixtures import write_approved_fixture
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from decision_engine import render_plan_svg
 from decision_service import write_json
-from production_layered_design import basis, session_root, prepare, render_session, sample_style_rows, validate_layers, validate_spoken_order, validate_effective_reveal_order, checked_layer, checked_weight
+from production_layered_design import basis, session_root, prepare, render_session, sample_style_rows, validate_layers, validate_spoken_order, validate_effective_reveal_order, checked_layer, checked_weight, presenter_png, preview_keying_fallback, sample_green_screen_color
 from production_media import fingerprint
 from production_service import ProductionService
 from production_store import current_design_signature, scene_signature
@@ -19,6 +19,65 @@ from test_project_layout_rules import fixture
 
 
 class LayeredDesignTests(unittest.TestCase):
+    def test_sample_green_screen_color_ignores_dark_presenter_and_outer_black_border(self):
+        image=Image.new('RGB',(320,180),(36,180,50))
+        draw=ImageDraw.Draw(image)
+        draw.rectangle((0,0,319,4),fill='black')
+        draw.rectangle((0,175,319,179),fill='black')
+        draw.rectangle((0,0,4,179),fill='black')
+        draw.rectangle((315,0,319,179),fill='black')
+        draw.rectangle((110,15,210,170),fill=(35,30,35))
+        self.assertEqual(sample_green_screen_color(image),'0x24B432')
+
+    def test_v2_presenter_preview_samples_current_video_without_saving_keying(self):
+        from core import MEDIA_BIN
+        from production_media import run
+
+        frame=self.folder/'green-screen.png'
+        video=self.folder/'green-screen.mkv'
+        image=Image.new('RGB',(320,180),(36,180,50))
+        draw=ImageDraw.Draw(image)
+        draw.rectangle((0,0,319,4),fill='black')
+        draw.rectangle((0,175,319,179),fill='black')
+        draw.rectangle((0,0,4,179),fill='black')
+        draw.rectangle((315,0,319,179),fill='black')
+        draw.rectangle((110,15,210,170),fill=(35,30,35))
+        image.save(frame)
+        run([MEDIA_BIN/'ffmpeg.exe','-v','error','-y','-loop','1','-i',frame,
+             '-frames:v','3','-c:v','ffv1','-pix_fmt','yuv444p',video],30)
+        self.project.pop('keying',None)
+        self.lesson.pop('keying',None)
+        self.lesson['assets']['main_video']['path']=str(video)
+        settings=preview_keying_fallback(video,0,self.folder)
+        self.assertEqual(settings['source'],'fallback')
+        self.assertEqual(settings['field'],'keying.color')
+        self.assertEqual(settings['value'],settings['color'])
+        self.assertEqual(settings['usage'],'design_preview')
+        self.assertTrue(settings['reason'])
+        self.assertEqual({key:settings[key] for key in ('method','similarity','blend','despill','scale','x','y')},
+                         {'method':'colorkey','similarity':.12,'blend':.05,'despill':.5,'scale':1,'x':0,'y':0})
+        self.assertFalse(list(self.folder.glob('preview-keying-*.png')))
+        output=self.folder/'presenter.png'
+        alpha=self.folder/'audit-alpha.png'
+        presenter_png(self.project,self.lesson,0,output,audit_alpha=alpha)
+        with Image.open(output) as result, Image.open(alpha) as audit:
+            self.assertEqual(result.mode,'RGBA')
+            self.assertEqual(audit.mode,'L')
+            self.assertLess(result.getpixel((200,500))[3],10)
+            self.assertGreater(result.getpixel((960,540))[3],245)
+            self.assertLess(audit.getpixel((200,500)),10)
+            self.assertGreater(audit.getpixel((960,540)),245)
+        self.assertNotIn('keying',self.project)
+        self.assertNotIn('keying',self.lesson)
+        self.assertFalse(list(self.folder.glob('preview-keying-*.png')))
+
+    def test_v1_presenter_preview_without_keying_still_requires_confirmation(self):
+        self.project['workflow_version']=1
+        self.project.pop('keying',None)
+        self.lesson.pop('keying',None)
+        with self.assertRaisesRegex(ValueError,'^请先从当前讲师原片取色并确认抠像参数$'):
+            presenter_png(self.project,self.lesson,0,self.folder/'presenter.png')
+
     def test_checked_weight_normalizes_css_names_and_numeric_strings(self):
         for value, expected in [('bold',700),('normal',400),('medium',500),('semibold',600),
                                 ('regular',400),('demibold',600),('700',700)]:

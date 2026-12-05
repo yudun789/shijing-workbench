@@ -8,8 +8,9 @@ from math import isfinite
 import os
 import re
 from shutil import copy2
+from statistics import median
 import sys
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from PIL import Image
 
@@ -760,10 +761,48 @@ def render_svg(plan,source_url=None):
     return ''.join(out)+'</svg>'
 
 
+def sample_green_screen_color(image):
+    """Sample the screen around a presenter, excluding the outer frame edge."""
+    rgb=image.convert('RGB')
+    width,height=rgb.size
+    def region(left,top,right,bottom):
+        x0,y0=int(width*left),int(height*top)
+        x1,y1=max(x0+1,int(width*right)),max(y0+1,int(height*bottom))
+        data=rgb.crop((x0,y0,x1,y1)).tobytes()
+        return list(zip(data[::3],data[1::3],data[2::3]))
+    pixels=(region(.02,.02,.14,.98)+region(.86,.02,.98,.98)
+            +region(.02,.02,.98,.12))
+    green=[(r,g,b) for r,g,b in pixels if g>r+15 and g>b+15 and g>=60]
+    chosen=green if len(green)>=50 else pixels
+    channels=(int(median(channel)) for channel in zip(*chosen))
+    return '0x'+''.join(f'{value:02X}' for value in channels)
+
+
+def preview_keying_fallback(main_video,source_second,work_dir):
+    """Read one source frame for design preview without saving keying state."""
+    from production_media import run
+    work_dir=Path(work_dir)
+    work_dir.mkdir(parents=True,exist_ok=True)
+    frame=work_dir/f'preview-keying-{uuid4().hex}.png'
+    try:
+        run([MEDIA_BIN/'ffmpeg.exe','-v','error','-y','-ss',source_second,'-i',main_video,
+             '-frames:v','1',frame],75)
+        with Image.open(frame) as image:
+            color=sample_green_screen_color(image)
+    finally:
+        frame.unlink(missing_ok=True)
+    return {'method':'colorkey','color':color,'similarity':.12,'blend':.05,
+            'despill':.5,'scale':1,'x':0,'y':0,'source':'fallback',
+            'field':'keying.color','value':color,'usage':'design_preview',
+            'reason':'当前讲师原片缺少已确认的抠像颜色，仅用于设计稿预览'}
+
+
 def presenter_png(project,lesson,source_second,path,settings=None,*,audit_alpha=None):
     from production_background_variants import keying_filters,keying_settings
     from production_media import run
     settings=settings or keying_settings(project,lesson)
+    if project.get('workflow_version')==2 and not settings.get('color'):
+        settings=preview_keying_fallback(lesson['assets']['main_video']['path'],source_second,path.parent)
     cutout=path.with_suffix('.cutout.png')
     filters=','.join(keying_filters(settings))+',format=rgba'
     run([MEDIA_BIN/'ffmpeg.exe','-v','error','-y','-ss',source_second,'-i',lesson['assets']['main_video']['path'],
