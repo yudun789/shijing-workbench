@@ -1,4 +1,5 @@
 """Production P1 job: plan with the configured Agent, generate images, then review evidence."""
+import re
 from copy import deepcopy
 from pathlib import Path
 from shutil import copy2
@@ -21,7 +22,7 @@ plan.scenes 与 draft.scenes 一一对应，从剪后 0 秒开始。每幕 plan 
 每幅教学图写 layer_id（draft 当前幕中从 1 开始的图层位置）、slot:[x,y,w,h]（整数）、origin（generated/courseware/photograph）、content、anchor（口播原句）、anchor_frame（剪后整数帧，图片此时可见）。anchor_frame 优先选 words 中该词播报的起帧；仅为覆盖跳帧时可选紧邻词元 15 帧内的换气点，且必须落在当前幕内。只要有教学配图，只有 slots.images 存在的骨架才可引用。其余必须标注新创版式，使用项目同类容量证据。generated 再写 composition，source 在 draft 里填 illustration:planned。已有课件／实拍写 source_asset 与 source_reference。讲师同屏的图写 role:main。
 plan.multi_image_decisions 是数组，每段多图填 scene_starts（连续幕起帧）、mode（full_screen/lecturer_sequential/split_scenes）、relationship（comparison/listing）、detail（normal/high）、reason。全屏同屏多图用互不重叠的等大槽位，每图 caption_layer_id 对应可见文字。比例须在该项目版式计数的实测区间内，教学图可见宽至少 288px。原生出图优先用 CLI 可产的 3:2、2:3 或 1:1 槽位。
 plan.jump_reviews 按输入 joins 的 ID 填 {status:confirmed/continuous/pending,observation,exception?}。用附带的相邻原片核对，比较人物在完整画面中的横纵位置。输入 known_jump_reviews 是与本轮粗剪指纹绑定的人工确认点。实际跳帧优先对齐全屏切换或可见的幕内变化，无覆盖时须有具体例外。pending 会阻断。不存在的接点不填。
-draft 另含 fonts（若有候选字体，title、body 必须选择输入中的有效 ID）。每幕 draft 填 start（start_frame/30）、title、sample_ref（使用实际输入参考编号）、visual_mode、layers。每层须有 kind（text/image/rect/person）、x,y,w,h,opacity。文字再含 role（title/body/label/package）、text,size,weight,color,align,line_height。图片给 source，包装只用输入 assets 中登记的标识。人物是 kind:person；用人物背景串讲，知识点用侧板或全屏。有背景板时用人物收束；若背景对应样片是讲师开场，则保留讲师开场；若配置了人名条（namebar_config 或 opening_namebar），首次讲师开场与整课结尾（最后一幕）讲师收束均须在讲师图层上方放置对应人名条。
+draft 另含 fonts（若有候选字体，title、body 必须选择输入中的有效 ID）。每幕 draft 填 start（start_frame/30）、title、sample_ref（使用实际输入参考编号）、visual_mode、layers。每层须有 kind（text/image/rect/person）、x,y,w,h,opacity。文字再含 role（title/body/label/package）、text,size,weight（100–900 数字，如 400/500/700）,color,align,line_height。图片给 source，包装只用输入 assets 中登记的标识。人物是 kind:person；用人物背景串讲，知识点用侧板或全屏。有背景板时用人物收束；若背景对应样片是讲师开场，则保留讲师开场；若配置了人名条（namebar_config 或 opening_namebar），首次讲师开场与整课结尾（最后一幕）讲师收束均须在讲师图层上方放置对应人名条。
 如需幕内变化，加 draft.scenes[].mid_changes:[{frame,trigger,description,layers:[{layer_id,after:{x,y,w,h,opacity 中参与变化的字段}}]}]。正文与口播先后须一致。不要做成整页截图或在设计稿内加转场。
 对照实际 packaging 的分图（P 编号）选用已登记底板。按同类样片的实际用色与色块覆盖量组织标题、要点与编号。浅底包装用实样的轻描边、胶囊和小标记，勿用大面积深色替代。讲师头顶须完整，按画布或出镜框内沿保留上方空间，前景取景已裁掉的部分先修正再排。实际暗色占比、配色覆盖和讲师前景会在渲染后校验。有 prior 时，修改意见未涉及的图像内容、构图及槽位按原字段照录，这样可以重用原图。单幕退改有从 0 开始的 target_index。保持幕数、起帧和其他幕 JSON 原样，只改目标幕。若调整会波及其他幕或时间，请在 note 提示整课退改。"""
 
@@ -77,6 +78,12 @@ def storyboard_failure_guidance(error, has_existing_design=False):
         code, summary, label, target = ('unknown', '设计稿生成未完成，请检查本课设计稿和任务设置后重试。',
                                         '查看设计稿' if has_existing_design else '前往剪辑与文稿',
                                         'design' if has_existing_design else 'cuts')
+        detail = message.strip()
+        if (isinstance(error, ValueError) and 0 < len(detail) <= 120
+                and detail == message and re.search(r'[\u4e00-\u9fff]', detail)
+                and not re.search(r'(?i)traceback|\b(?:[A-Za-z_][\w.]*(?:Error|Exception))\s*:', detail)
+                and not re.search(r'[/\\:\r\n\x00-\x1f]', detail)):
+            summary = f'设计稿校验未通过：{detail}。请检查本课设计稿和任务设置后重试。'
     return {'code': code, 'summary': summary, 'action_label': label, 'action_target': target}
 
 

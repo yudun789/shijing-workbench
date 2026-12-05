@@ -643,6 +643,23 @@ def checked_number(value,label,low,high):
     return round(value,3)
 
 
+FONT_WEIGHT_NAMES = {'thin': 100, 'extralight': 200, 'ultralight': 200,
+                     'light': 300, 'normal': 400, 'regular': 400,
+                     'medium': 500, 'semibold': 600, 'demibold': 600,
+                     'bold': 700, 'extrabold': 800, 'ultrabold': 800,
+                     'black': 900, 'heavy': 900}
+
+
+def checked_weight(value):
+    if isinstance(value,str):
+        name=value.strip().lower()
+        if name in FONT_WEIGHT_NAMES:
+            value=FONT_WEIGHT_NAMES[name]
+        elif re.fullmatch(r'[0-9]+',name):
+            value=int(name)
+    return checked_number(value,'字重',100,900)
+
+
 def checked_layer(raw,layer_id,sources):
     if not isinstance(raw,dict) or raw.get('kind') not in {'text','image','rect','person'}:
         raise ValueError('图层类型无效')
@@ -680,7 +697,7 @@ def checked_layer(raw,layer_id,sources):
         if not isinstance(text,str) or not text.strip() or len(text)>420 or role not in {'title','body','label','package'} or align not in {'left','center','right'}:
             raise ValueError('文字图层内容或对齐方式无效')
         layer.update(text=text.strip(),role=role,align=align,size=checked_number(raw.get('size'),'字号',12,150),
-                     weight=checked_number(raw.get('weight',500),'字重',100,900),
+                     weight=checked_weight(raw.get('weight',500)),
                      line_height=checked_number(raw.get('line_height',1.2),'行高',1.05,2.2))
     elif kind=='rect':
         layer['radius']=checked_number(raw.get('radius',0),'圆角',0,120)

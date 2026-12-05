@@ -14,6 +14,23 @@ from production_store import ProjectStore
 
 
 class StoryboardJobTests(unittest.TestCase):
+    def test_plan_instruction_requires_numeric_weight(self):
+        self.assertIn('weight（100–900 数字，如 400/500/700）',agent_instruction('storyboard_plan'))
+
+    def test_failure_guidance_exposes_only_clean_value_error_detail(self):
+        summary=storyboard_failure_guidance(ValueError('字重超出允许范围'))['summary']
+        self.assertIn('字重超出允许范围',summary)
+        self.assertIn('设计稿校验未通过',summary)
+        for error in (ValueError('C:\\secret\\a.py 失败'),
+                      RuntimeError('字重超出允许范围'),
+                      ValueError('Traceback (most recent call last):\n  File "secret.py"'),
+                      ValueError('ValueError: 字重超出允许范围')):
+            with self.subTest(error=repr(error)):
+                guidance=storyboard_failure_guidance(error)
+                self.assertNotIn('字重超出允许范围',guidance['summary'])
+                self.assertNotIn('secret',guidance['summary'])
+                self.assertNotIn('Traceback',guidance['summary'])
+
     def test_plan_instruction_prefers_word_start_frame(self):
         prompt = agent_instruction('storyboard_plan')
         self.assertIn('anchor_frame 优先选 words 中该词播报的起帧', prompt)

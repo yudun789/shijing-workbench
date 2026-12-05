@@ -28,8 +28,10 @@ function storyboardFailureGuidance(job){
  const source=String(job?.raw_error||job?.error||job?.message||'');
  const saved=job?.failure_guidance;
  const targets=['project_skin','template_library','agent_settings','cuts','materials','design'];
- if(source.includes('Traceback (most recent call last):'))return {code:'unknown',summary:'设计稿生成未完成，请检查本课设计稿和任务设置后重试。',action_label:'前往剪辑与文稿',action_target:'cuts'};
- if(saved&&targets.includes(saved.action_target)&&!/(Traceback|File \"|\n\s+at )/.test(saved.summary||''))return saved;
+ const cleanDetail=value=>typeof value==='string'&&value.length>0&&value.length<=120&&value===value.trim()&&/[\u4e00-\u9fff]/.test(value)&&!/(?:traceback|\b[A-Za-z_][\w.]*(?:Error|Exception)\s*:|[/\\:\r\n\x00-\x1f])/i.test(value);
+ if(/Traceback/i.test(source))return {code:'unknown',summary:'设计稿生成未完成，请检查本课设计稿和任务设置后重试。',action_label:'前往剪辑与文稿',action_target:'cuts'};
+ if(saved?.code==='unknown'&&cleanDetail(source)&&targets.includes(saved.action_target))return {...saved,summary:`设计稿校验未通过：${source}。请检查本课设计稿和任务设置后重试。`};
+ if(saved&&targets.includes(saved.action_target)&&typeof saved.summary==='string'&&!/(?:Traceback|File "|[/\\]|\r|\n)/i.test(saved.summary))return saved;
  if(/项目皮肤|配图风格/.test(source))return {code:'skin_unapproved',summary:'项目皮肤或配图风格尚未批准，请先到项目皮肤确认。',action_label:'前往项目皮肤',action_target:'project_skin'};
  if(/样片|骨架/.test(source))return {code:'sample_missing',summary:'项目样片或模板依据需要补齐，请检查两层模板库。',action_label:'前往两层模板库',action_target:'template_library'};
  if(/usage_limit|用量|额度|429/i.test(source))return {code:'agent_quota',summary:'设计 Agent 用量已达上限，请在额度恢复后重试。',action_label:'前往 Agent 设置',action_target:'agent_settings'};
@@ -37,6 +39,7 @@ function storyboardFailureGuidance(job){
  if(/timeout_without_salvage|invalid_response|超时|无法使用的结果|缺少 plan 或 draft/i.test(source))return {code:'agent_timeout_or_format',summary:'设计 Agent 超时或返回结果无法使用，请检查 Agent 设置后重试。',action_label:'前往 Agent 设置',action_target:'agent_settings'};
  if(/粗剪|删剪|口播|跳帧/.test(source))return {code:'cuts',summary:'剪辑或口播时间依据需要核对，请返回剪辑与文稿。',action_label:'前往剪辑与文稿',action_target:'cuts'};
  if(/素材|文件/.test(source))return {code:'materials',summary:'生成所需素材无法使用，请检查素材准备。',action_label:'前往素材准备',action_target:'materials'};
+ if(cleanDetail(source))return {code:'unknown',summary:`设计稿校验未通过：${source}。请检查本课设计稿和任务设置后重试。`,action_label:'前往剪辑与文稿',action_target:'cuts'};
  return {code:'unknown',summary:'设计稿生成未完成，请检查本课设计稿和任务设置后重试。',action_label:'前往剪辑与文稿',action_target:'cuts'};
 }
 function goToGuidanceTarget(target){

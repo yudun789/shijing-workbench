@@ -10,7 +10,7 @@ from PIL import Image
 
 from decision_engine import render_plan_svg
 from decision_service import write_json
-from production_layered_design import basis, session_root, prepare, render_session, sample_style_rows, validate_layers, validate_spoken_order, validate_effective_reveal_order
+from production_layered_design import basis, session_root, prepare, render_session, sample_style_rows, validate_layers, validate_spoken_order, validate_effective_reveal_order, checked_layer, checked_weight
 from production_media import fingerprint
 from production_service import ProductionService
 from production_store import current_design_signature, scene_signature
@@ -19,6 +19,21 @@ from test_project_layout_rules import fixture
 
 
 class LayeredDesignTests(unittest.TestCase):
+    def test_checked_weight_normalizes_css_names_and_numeric_strings(self):
+        for value, expected in [('bold',700),('normal',400),('medium',500),('semibold',600),
+                                ('regular',400),('demibold',600),('700',700)]:
+            with self.subTest(value=value):
+                self.assertEqual(checked_weight(value),expected)
+                layer={'kind':'text','text':'试验','size':40,'color':'#224466',
+                       'x':200,'y':230,'w':900,'h':60,'weight':value}
+                self.assertEqual(checked_layer(layer,1,set())['weight'],expected)
+
+    def test_checked_weight_rejects_invalid_names_bounds_and_bool(self):
+        for value in ('superbold','',50,1000,True,'50','1000'):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError,'^字重超出允许范围$'):
+                    checked_weight(value)
+
     def test_storyboard_rejects_a_term_already_spoken_in_previous_scene(self):
         row={'title':'预热行驶','layers':[{'kind':'text','role':'body','text':'发动机出水温度',
                                       'x':200,'y':300,'reveal_at':3}]}
