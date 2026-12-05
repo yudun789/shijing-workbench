@@ -17,7 +17,7 @@ function codexSessionQueue(){
   <button type="button" data-session-lesson="${esc(row.lesson_id)}" data-session-route="${esc(row.route)}">查看课节</button></li>`;
  const active=rows.filter(row=>!['done','cancelled'].includes(row.stage));
  const history=rows.filter(row=>['done','cancelled'].includes(row.stage));
- return `<section class="panel" id="codex-sessions"><h2>Codex 课节会话</h2>
+ return `<section class="panel" id="codex-sessions"><h2>课节 Agent 会话</h2>
    ${active.length?`<ul class="workflow-session-list">${active.map(entry).join('')}</ul>`:'<p class="muted">暂无等待处理的课节会话。</p>'}
    ${history.length?`<details><summary>已回传与已结束（${history.length}）</summary><ul class="workflow-session-list">${history.map(entry).join('')}</ul></details>`:''}</section>`;
 }
@@ -42,5 +42,8 @@ function supersededQueueHistory(){
  const rows=historicalQueueJobs();
  return rows.length?'<details class="panel"><summary>已被替代的任务（'+rows.length+'）</summary>'+
   rows.map(j=>'<div class="queue-row"><div><strong>'+esc(kinds[j.kind]||j.kind)+'</strong><p>已被新版替代</p></div><div>'+
-  queueTaskContext(j)+'<p>'+esc(j.error||j.message||'已保留历史记录')+'</p></div></div>').join('')+'</details>':'';
+  queueTaskContext(j)+(j.kind==='storyboard'&&['failed','blocked','interrupted','budget_paused','needs_fallback_confirm'].includes(j.status)?'<p>'+esc(storyboardFailureGuidance(j).summary)+'</p>':
+   '<p>'+esc(j.error||j.message||'已保留历史记录')+'</p>')+
+   (j.kind==='storyboard'&&['failed','blocked','interrupted','budget_paused','needs_fallback_confirm'].includes(j.status)?'<button type="button" data-guidance-target="'+storyboardFailureGuidance(j).action_target+'">'+esc(storyboardFailureGuidance(j).action_label)+'</button>':'')+
+   '</div></div>').join('')+'</details>':'';
 }

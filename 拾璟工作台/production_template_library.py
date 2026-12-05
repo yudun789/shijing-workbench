@@ -1,5 +1,6 @@
 """Project skins, reviewed public skeletons and their compact provenance."""
 from collections import Counter, defaultdict
+from pathlib import Path
 from statistics import median
 import re
 
@@ -253,6 +254,33 @@ def _skin(samples):
     return result
 
 
+def imported_sample_pair(store, pid, project=None):
+    project = project if project is not None else store.load(pid)
+    shared = project.get('shared') or {}
+    paths = {}
+    for role, suffixes in (('sample', {'.mp4', '.mov', '.mxf', '.mkv'}),
+                           ('sample_project', {'.prproj'})):
+        asset = shared.get(role) or {}
+        value = asset.get('path')
+        if not value:
+            continue
+        try:
+            path = store.owned_path(pid, value)
+        except (ValueError, OSError):
+            continue
+        if path.is_file() and path.suffix.lower() in suffixes:
+            paths[role] = path
+    result = {'ready': len(paths) == 2, 'has_video': 'sample' in paths,
+              'has_project_file': 'sample_project' in paths}
+    if result['ready']:
+        video, project_file = paths['sample'], paths['sample_project']
+        label = Path((shared.get('sample') or {}).get('display_name') or video.name).stem.strip()[:120]
+        label = label or str(project.get('name') or '').strip()[:120] or video.stem[:120]
+        result.update(label=label, video=str(video), video_name=video.name,
+                      project_file=str(project_file), project_name=project_file.name)
+    return result
+
+
 def overview(store, pid):
     with store.lock:
         project = project_library(store,pid)
@@ -272,6 +300,7 @@ def overview(store, pid):
             'public_candidates': list(_reviewed(shared,public['corrections'],public['reviews']).values()),
             'approved':list(approved.values()), 'patterns_used':project['patterns_used'],
             'skin_candidate':skin, 'approved_skin':project.get('approved_skin'),
+            'imported_sample_pair':imported_sample_pair(store, pid),
             'closure':closure.get('delivery_refs') if closure else None,
         }
         return output

@@ -1,6 +1,6 @@
 'use strict';
 function agentWorkflow(){return project()?.workflow_version===2}
-kinds.common_rules='Codex 分析公共视频';
+kinds.common_rules='分析 Agent 分析公共视频';
 const agentOriginalAct=act;
 act=async function(action,...args){if(agentWorkflow()&&state.version!=='2.2-agent-layers'){toast('新版代码尚未由服务加载，请先完成服务重启');return null}return agentOriginalAct(action,...args)};
 function cutTimelineData(l){
@@ -257,7 +257,7 @@ function showRoughCutMarks(start,end,duration){
  }
 }
 function commonRulesMarkup(){
- const r=state.common_rules;return `<section class="panel"><h2>通用制作规则</h2><p>${r?.status==='ready'?`Codex 已分析 ${r.sources.length} 条公共视频，${r.active_rules.length} 条可用规则，${r.pending_rules.length} 条待连续音画核对。`:r?.status==='partial'?`已保存 ${r.sources.length} 条视频的分析，尚未完成整合。继续时复用已完成结果。`:'先由 Codex 分析公共参考视频，再分析各项目样片。'}</p><p class="muted">通用规则负责制作方法。字体、颜色、标题与底板始终使用本项目样片。</p><button data-agent-common-rules>${r?.status==='partial'?'继续公共视频分析':'由 Codex 重新分析公共视频'}</button>${r?`<details><summary>查看规则与视频证据</summary>${r.active_rules.map(v=>`<article class="common-rule"><p><strong>${esc(v.instruction)}</strong></p><p>${esc(v.condition||'按具体教学内容适用')}${v.exception?' · 例外：'+esc(v.exception):''}</p><p class="muted">${v.evidence.map(e=>esc(e.video)+' '+cutTime(e.second)).join('；')}</p></article>`).join('')}<p class="muted">${esc(r.method)}</p></details>`:''}</section>`;
+ const r=state.common_rules;return `<section class="panel"><h2>通用制作规则</h2><p>${r?.status==='ready'?`${esc(agentRouteLabel('analysis'))} 已分析 ${r.sources.length} 条公共视频，${r.active_rules.length} 条可用规则，${r.pending_rules.length} 条待连续音画核对。`:r?.status==='partial'?`已保存 ${r.sources.length} 条视频的分析，尚未完成整合。继续时复用已完成结果。`:`先由 ${esc(agentRouteLabel('analysis'))} 分析公共参考视频，再分析各项目样片。`}</p><p class="muted">通用规则负责制作方法。字体、颜色、标题与底板始终使用本项目样片。</p><button data-agent-common-rules>${r?.status==='partial'?'继续公共视频分析':`由 ${esc(agentRouteLabel('analysis'))} 重新分析公共视频`}</button>${r?`<details><summary>查看规则与视频证据</summary>${r.active_rules.map(v=>`<article class="common-rule"><p><strong>${esc(v.instruction)}</strong></p><p>${esc(v.condition||'按具体教学内容适用')}${v.exception?' · 例外：'+esc(v.exception):''}</p><p class="muted">${v.evidence.map(e=>esc(e.video)+' '+cutTime(e.second)).join('；')}</p></article>`).join('')}<p class="muted">${esc(r.method)}</p></details>`:''}</section>`;
 }
 const agentOriginalRules=projectRules;
 projectRules=function(){return (agentWorkflow()?commonRulesMarkup():'')+agentOriginalRules()};
@@ -268,10 +268,10 @@ queue=function(){
  holder.innerHTML=agentOriginalQueue();
  const jobs=holder.querySelector('#queue-jobs-panel');
  const sessions=holder.querySelector('#codex-sessions');
- return `<section class="panel"><h2>制作分工</h2><p>声音与粗剪由本地模型处理。项目样片、设计与画面检查由 Codex Agent 完成。</p><p class="muted">Agent 失败会停止并保留进度。绿幕抠像、人物构图与成片在 Premiere 完成。</p></section>${sessions?.outerHTML??''}${jobs?.outerHTML||'<p>暂无制作任务</p>'}`;
+ return `<section class="panel"><h2>制作分工</h2><p>声音与粗剪由本地模型处理。项目样片由 ${esc(agentRouteLabel('analysis'))} 分析，设计与画面检查由 ${esc(agentRouteLabel('design'))} 完成。</p><p class="muted">Agent 失败会停止并保留进度。绿幕抠像、人物构图与成片在 Premiere 完成。</p></section>${sessions?.outerHTML??''}${jobs?.outerHTML||'<p>暂无制作任务</p>'}`;
 };
 const agentOriginalNotice=productionAINotice;
-productionAINotice=function(){return agentWorkflow()?'<p class="notice">本项目使用 Codex Agent 规划分镜与排版，并对实际渲染图复核。设计完成后仍需查看画面质量。</p>':agentOriginalNotice()};
+productionAINotice=function(){return agentWorkflow()?`<p class="notice">本项目使用 ${esc(agentRouteLabel('design'))} 规划分镜与排版，并对实际渲染图复核。设计完成后仍需查看画面质量。</p>`:agentOriginalNotice()};
 const agentOriginalSkillsNotice=designSkillsNotice;
 designSkillsNotice=function(){return agentWorkflow()?'':agentOriginalSkillsNotice()};
 const agentOriginalAIReview=productionAIReviewPanel;

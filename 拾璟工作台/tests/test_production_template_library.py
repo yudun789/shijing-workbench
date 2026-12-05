@@ -1,16 +1,51 @@
 import json
 import tempfile
 import unittest
+import threading
 from pathlib import Path
 
 from core import ROOT
 from production_store import ProjectStore, current_design_signature
+from production_service import ProductionService
 from production_template_learning import map_box, register, verified_file
-from production_template_library import (approve_skin, install, overview, prepare_closure, project_file,
+from production_template_library import (approve_skin, imported_sample_pair, install, overview, prepare_closure, project_file,
                                          public_file, review, use)
 
 
 class TemplateLibraryTest(unittest.TestCase):
+    def test_imported_sample_pair_requires_both_owned_files(self):
+        video = self.store.folder(self.a) / '已导入.mp4'
+        project_file_path = video.with_suffix('.prproj')
+        video.write_bytes(b'video')
+        project_file_path.write_bytes(b'project')
+        project = self.store.load(self.a)
+        project['shared']['sample'] = {'path': str(video)}
+        self.assertFalse(imported_sample_pair(self.store, self.a, project)['ready'])
+        project['shared']['sample_project'] = {'path': str(project_file_path)}
+        pair = imported_sample_pair(self.store, self.a, project)
+        self.assertTrue(pair['ready'])
+        self.assertEqual(pair['label'], '已导入')
+        self.assertEqual((pair['video_name'], pair['project_name']), ('已导入.mp4', '已导入.prproj'))
+        project['shared']['sample']['display_name'] = '汽车实验学8-3.mp4'
+        self.assertEqual(imported_sample_pair(self.store, self.a, project)['label'], '汽车实验学8-3')
+        project['shared']['sample']['display_name'] = ' '
+        self.assertEqual(imported_sample_pair(self.store, self.a, project)['label'], project['name'])
+        self.store.save(project, 'fixture-pair', expected=project['revision'])
+        self.assertTrue(overview(self.store, self.a)['imported_sample_pair']['ready'])
+
+    def test_template_study_queue_and_register_reject_other_project_path(self):
+        video = self.store.folder(self.a) / '课节.mp4'
+        project_file_path = video.with_suffix('.prproj')
+        video.write_bytes(b'video')
+        project_file_path.write_bytes(b'project')
+        entry = {'label': '越界', 'video': str(video), 'project_file': str(project_file_path)}
+        service = ProductionService.__new__(ProductionService)
+        service.store, service.lock = self.store, threading.RLock()
+        with self.assertRaisesRegex(ValueError, '不能引用其他项目'):
+            service.queue(self.b, None, 'template_study', {'samples': [entry]})
+        with self.assertRaisesRegex(ValueError, '不能引用其他项目'):
+            register(self.store, self.b, [entry])
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory(dir=ROOT)
         self.addCleanup(temp.cleanup)

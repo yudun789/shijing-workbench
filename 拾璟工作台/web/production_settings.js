@@ -34,6 +34,7 @@ function refreshQueueTasksWhileEditing(){
  const panel=$('queue-jobs-panel');if(!panel)return;
  const holder=document.createElement('div');holder.innerHTML=queue();const next=holder.querySelector('#queue-jobs-panel');panel.replaceWith(next);
  next.querySelectorAll('[data-job]').forEach(button=>button.onclick=()=>act('job',{job_id:button.dataset.job,operation:button.dataset.op}));
+ wireGuidanceLinks(next);
  if($('restore-version'))$('restore-version').onclick=async()=>{const value=await ask('恢复哪个项目版本（恢复形成新版本，费用记录保留）');if(value)act('restore_version',{revision:+value})};
 }
 function updateQueueSettingsStatus(group){

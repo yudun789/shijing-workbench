@@ -2,13 +2,70 @@ import copy
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from agent_routing import image_route, save_settings
+from agent_routing import AgentRouteError, image_route, save_settings
+from local_agent import AgentAdapterError
 from production_storyboard_images import generated_image
-from production_storyboard_job import image_review, known_jump_reviews, scope_revision
+from production_storyboard_job import (agent_instruction, check_request, execute, image_review,
+                                       known_jump_reviews, scope_revision, storyboard_failure_guidance)
+from production_store import ProjectStore
 
 
 class StoryboardJobTests(unittest.TestCase):
+    def test_plan_instruction_prefers_word_start_frame(self):
+        prompt = agent_instruction('storyboard_plan')
+        self.assertIn('anchor_frame 优先选 words 中该词播报的起帧', prompt)
+
+    def test_unapproved_skin_stops_before_agent_invoke(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as folder:
+            store = ProjectStore(Path(folder))
+            project = store.create('未批准项目')
+            project['workflow_version'] = 2
+            service = SimpleNamespace(store=store)
+            with patch('production_storyboard_job.invoke') as invoke:
+                with self.assertRaisesRegex(ValueError, '项目配图风格尚未批准'):
+                    check_request(project, {}, {}, store=store)
+                with self.assertRaisesRegex(ValueError, '项目配图风格尚未批准'):
+                    execute(service, {'options': {}}, project, {}, Path(folder), lambda *_: None)
+                invoke.assert_not_called()
+
+    def test_failure_guidance_maps_known_and_strips_unknown_traceback(self):
+        skin = storyboard_failure_guidance(ValueError('项目配图风格尚未批准'))
+        self.assertEqual((skin['code'], skin['action_target']), ('skin_unapproved', 'project_skin'))
+        unknown = storyboard_failure_guidance('Traceback (most recent call last):\n  File "secret.py", line 9\nRuntimeError: private')
+        self.assertEqual(unknown['code'], 'unknown')
+        self.assertNotIn('Traceback', unknown['summary'])
+        self.assertNotIn('secret.py', unknown['summary'])
+
+    def test_failure_guidance_maps_agent_quota(self):
+        for error in (AgentAdapterError('usage_limit', '账号达到上限'), 'Agent 用量已达上限', '额度已用尽', 'HTTP 429'):
+            with self.subTest(error=str(error)):
+                guidance = storyboard_failure_guidance(error)
+                self.assertEqual((guidance['code'], guidance['action_target']), ('agent_quota', 'agent_settings'))
+
+    def test_failure_guidance_maps_unavailable_model_and_cli(self):
+        for error in (AgentRouteError('model_unavailable', '拒绝所选型号'),
+                      AgentAdapterError('cli_missing', '无法启动'), '所选型号不可用', 'Agent CLI 不可用'):
+            with self.subTest(error=str(error)):
+                guidance = storyboard_failure_guidance(error)
+                self.assertEqual((guidance['code'], guidance['action_target']), ('agent_config', 'agent_settings'))
+
+    def test_failure_guidance_maps_timeout_and_invalid_response(self):
+        for error in (AgentAdapterError('timeout_without_salvage', '没有完整回复'),
+                      AgentAdapterError('invalid_response', '返回内容错误'),
+                      '等待超时', '返回无法使用的结果', '缺少 plan 或 draft'):
+            with self.subTest(error=str(error)):
+                guidance = storyboard_failure_guidance(error)
+                self.assertEqual((guidance['code'], guidance['action_target']),
+                                 ('agent_timeout_or_format', 'agent_settings'))
+
+    def test_failure_guidance_ignores_keywords_in_raw_traceback_paths(self):
+        traceback = 'Traceback (most recent call last):\n  File "素材/文件/额度/模型.py", line 9\nRuntimeError: private'
+        guidance = storyboard_failure_guidance(traceback)
+        self.assertEqual(guidance['code'], 'unknown')
+        self.assertNotIn('素材', guidance['summary'])
     def test_visual_review_requires_actual_images_and_preserves_local_identity(self):
         expected = {'I001': {'image_id': 'I001', 'scene_ids': ['scene-a'], 'path': 'actual.png', 'sha256': 'same'}}
         conclusion = {'image_review': {'consistent': True, 'note': '同一写实摄影风格', 'items': []}}

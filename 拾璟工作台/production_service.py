@@ -48,6 +48,11 @@ class ProductionService:
         d=self.store.load(pid) if pid else None
         if d and project_status(d)=='deleted':d=None
         config=self.store.online_ai_config()
+        try:
+            from agent_routing import settings as agent_settings
+            routes=agent_settings(self.store.directory)
+        except (OSError,ValueError,KeyError,TypeError):
+            routes=None
         if d:
             from project_sample_rules import current,ready
             from course_fonts import using_project_font
@@ -139,7 +144,8 @@ class ProductionService:
                 'workflow_policy':__import__('production_agent_policy').public_policy(),
                 'common_rules':__import__('production_common_rules').approved_baseline(self.store.directory),
                 'design_skills':skill_status(),'ai_provider_presets':presets(),
-                'production_ai_signature':ai_signature(d) if d else None,'online_ai_revision':config['revision']}
+                'production_ai_signature':ai_signature(d) if d else None,'online_ai_revision':config['revision'],
+                'agent_settings':routes}
     def media(self,pid,key):
         d=self.store.load(pid);paths=dict(d.get('resources',{}))
         def collect(obj):
@@ -239,6 +245,13 @@ class ProductionService:
             if kind=='template_study' and (not isinstance((options or {}).get('samples'),list)
                     or not 1<=len(options['samples'])<=10):
                 raise ValueError('请提供 1–10 对样片和工程')
+            if kind=='template_study':
+                for row in options['samples']:
+                    if not isinstance(row,dict):raise ValueError('样品条目须提供课节、视频和工程')
+                    video=self.store.owned_path(pid,row.get('video') or '')
+                    project_file=self.store.owned_path(pid,row.get('project_file') or '')
+                    if video.suffix.lower() not in {'.mp4','.mov','.mxf','.mkv'} or project_file.suffix.lower()!='.prproj':
+                        raise ValueError('请填写课节名并选择成片视频及 .prproj 工程')
             if not active(d):d=self.store.with_online_ai(d)
             lesson=self.store.lesson(d,lid) if lid else None
             allowed={'agent_keying','prepare_editing','common_rules','inspect','auditions','sync','transcribe','cuts','rough_audio','rough_video','compose','documents','design_preflight','design','semantic','sample_rules','sample','full','export','export_nle','premiere_produce','bundle','chart','reference','regions','image_search','image_download','online','key_preview','export_pr','assemble','audio_preview','defects','voice_instruction','local_instruction','ai_content','ai_instruction','ai_probe'}
@@ -246,7 +259,7 @@ class ProductionService:
             if kind=='storyboard':
                 if not lesson:raise ValueError('请选择课节')
                 from production_storyboard_job import check_request
-                check_request(d,lesson,options or {})
+                check_request(d,lesson,options or {},store=self.store)
             if kind=='premiere_produce' and lesson and any(row.get('status')=='prepared' for row in lesson.get('premiere_revisions',[])):
                 raise ValueError('请先交付或结束本课已有的 Premiere 修改')
             if kind in {'agent_keying','prepare_editing','transcribe','cuts','rough_audio','compose'}:require_main_audio(lesson)
@@ -369,6 +382,15 @@ class ProductionService:
                                  fallback_prompt=str(e),allow_fallback=False,fallback_declined=False,finished=now())
                     else:
                         j.update(status='budget_paused' if isinstance(e,BudgetPause) else 'blocked' if isinstance(e,ValueError) else 'failed',error=str(e),message=str(e),finished=now())
+                    if j.get('kind')=='storyboard':
+                        from production_storyboard_job import storyboard_failure_guidance
+                        has_design=False
+                        with suppress(ValueError,OSError,KeyError):
+                            has_design=bool(self.store.lesson(self.store.load(j['project_id']),
+                                j['lesson_id']).get('layered_design'))
+                        guidance=storyboard_failure_guidance(e,has_design)
+                        j.update(raw_error=str(e),failure_guidance=guidance,error=guidance['summary'],
+                                 message=guidance['summary'],fallback_prompt=guidance['summary'])
                     write_json(self.jobdir/(j['id']+'.json'),j)
                     if j.get('kind') in {'design','design_preflight','semantic','local_instruction','storyboard'} and j.get('lesson_id'):
                         from production_design_history import record_failure

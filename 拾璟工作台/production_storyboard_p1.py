@@ -13,6 +13,7 @@ from production_timing import rough_joins
 
 WIDTH, HEIGHT = 1920, 1080
 FPS = 30  # Layered design preview timebase, independent of delivery frame rate.
+ANCHOR_BREATH_TOLERANCE_FRAMES = 15
 MIN_WIDTH = {'value': WIDTH * .15, 'source': 'fallback', 'reference': 'V2 任务书 §6.2'}
 STYLE_SUFFIXES = {
     '写实为主': '统一写实摄影质感和光照，避免卡通、插画与混合媒介。',
@@ -75,6 +76,16 @@ def frame_number(value, label):
     if type(value) is not int or value < 0:
         raise ValueError(f'{label}须为剪后时间轴的非负整数帧')
     return value
+
+
+def anchor_near_speech(anchor_frame, words):
+    if not words:
+        return True
+    anchor_time = anchor_frame / FPS
+    tolerance = ANCHOR_BREATH_TOLERANCE_FRAMES / FPS
+    eps = 1e-6
+    return any(w['start'] - tolerance - eps <= anchor_time <= w['end'] + tolerance + eps
+               for w in words)
 
 
 def style_identity(skin):
@@ -166,8 +177,7 @@ def prepare_plan(document, library, public, timing):
             raise ValueError('配图口播锚点须落在该幕实际时间内')
         for image in row['images']:
             windows = timing.get('words') or []
-            if windows and not any(w['start'] <= (image['anchor_frame'] + 1) / FPS
-                                   and w['end'] >= image['anchor_frame'] / FPS for w in windows):
+            if not anchor_near_speech(image['anchor_frame'], windows):
                 raise ValueError('配图锚点没有对应到剪后口播')
         row.update(end_frame=end, duration_seconds=(end - start) / FPS)
         row['ratio_targets'] = {k: {key: value[key] for key in ('range', 'sample_count')}

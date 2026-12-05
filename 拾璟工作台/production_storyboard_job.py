@@ -18,7 +18,7 @@ from production_store import current_design_signature
 PLAN = """为这节课制作可编辑分镜。仅用文本消息直接返回单个完整合法 JSON，不要调用任何工具或读写文件。返回 version:1,task:storyboard_plan,plan,draft。
 配图数量与版式必须用项目带图统计、批准模板和规则决定。缺同类样片容量时用已有证据的版式或有教学理由的纯文字；不要编造阈值、色值证据、讲师姓名或批准。
 plan.scenes 与 draft.scenes 一一对应，从剪后 0 秒开始。每幕 plan 写 start_frame（30 帧时基）、visual_mode（full/side/presenter/full_presenter）、reason（是否配图的教学理由）、images，另填批准的 skeleton_id+skeleton_version 或 is_new_pattern:true+new_pattern_reason+new_pattern_evidence。人名条按 namebar_config 区分：teacher_asset 用本课专属单层，blank_shared_with_text 用公共无字条加上方原生姓名文字双层，并依据 namebar_reference 对齐位置与出入场。
-每幅教学图写 layer_id（draft 当前幕中从 1 开始的图层位置）、slot:[x,y,w,h]（整数）、origin（generated/courseware/photograph）、content、anchor（口播原句）、anchor_frame（剪后整数帧，图片此时可见）。只要有教学配图，只有 slots.images 存在的骨架才可引用。其余必须标注新创版式，使用项目同类容量证据。generated 再写 composition，source 在 draft 里填 illustration:planned。已有课件／实拍写 source_asset 与 source_reference。讲师同屏的图写 role:main。
+每幅教学图写 layer_id（draft 当前幕中从 1 开始的图层位置）、slot:[x,y,w,h]（整数）、origin（generated/courseware/photograph）、content、anchor（口播原句）、anchor_frame（剪后整数帧，图片此时可见）。anchor_frame 优先选 words 中该词播报的起帧；仅为覆盖跳帧时可选紧邻词元 15 帧内的换气点，且必须落在当前幕内。只要有教学配图，只有 slots.images 存在的骨架才可引用。其余必须标注新创版式，使用项目同类容量证据。generated 再写 composition，source 在 draft 里填 illustration:planned。已有课件／实拍写 source_asset 与 source_reference。讲师同屏的图写 role:main。
 plan.multi_image_decisions 是数组，每段多图填 scene_starts（连续幕起帧）、mode（full_screen/lecturer_sequential/split_scenes）、relationship（comparison/listing）、detail（normal/high）、reason。全屏同屏多图用互不重叠的等大槽位，每图 caption_layer_id 对应可见文字。比例须在该项目版式计数的实测区间内，教学图可见宽至少 288px。原生出图优先用 CLI 可产的 3:2、2:3 或 1:1 槽位。
 plan.jump_reviews 按输入 joins 的 ID 填 {status:confirmed/continuous/pending,observation,exception?}。用附带的相邻原片核对，比较人物在完整画面中的横纵位置。输入 known_jump_reviews 是与本轮粗剪指纹绑定的人工确认点。实际跳帧优先对齐全屏切换或可见的幕内变化，无覆盖时须有具体例外。pending 会阻断。不存在的接点不填。
 draft 另含 fonts（若有候选字体，title、body 必须选择输入中的有效 ID）。每幕 draft 填 start（start_frame/30）、title、sample_ref（使用实际输入参考编号）、visual_mode、layers。每层须有 kind（text/image/rect/person）、x,y,w,h,opacity。文字再含 role（title/body/label/package）、text,size,weight,color,align,line_height。图片给 source，包装只用输入 assets 中登记的标识。人物是 kind:person；用人物背景串讲，知识点用侧板或全屏。有背景板时用人物收束；若背景对应样片是讲师开场，则保留讲师开场；若配置了人名条（namebar_config 或 opening_namebar），首次讲师开场与整课结尾（最后一幕）讲师收束均须在讲师图层上方放置对应人名条。
@@ -35,12 +35,58 @@ def agent_instruction(task):
     return PLAN if task == 'storyboard_plan' else REVIEW
 
 
-def check_request(project, lesson, options):
+def check_skin_approval(store, project):
+    from production_template_library import project_library
+    from production_storyboard_p1 import style_identity
+    if store is None:
+        return
+    skin = project_library(store, project['id']).get('approved_skin')
+    style_identity(skin)
+
+
+def storyboard_failure_guidance(error, has_existing_design=False):
+    message = str(error or '')
+    reason = getattr(error, 'reason', None)
+    source = str(reason or message).lower()
+    if not reason and 'Traceback (most recent call last):' in message:
+        source = ''
+    if '项目配图风格尚未批准' in source or '项目皮肤' in source:
+        code, summary, label, target = ('skin_unapproved', '项目皮肤或配图风格尚未批准，请先到项目皮肤确认。',
+                                        '前往项目皮肤', 'project_skin')
+    elif '样片' in source or '骨架' in source:
+        code, summary, label, target = ('sample_missing', '项目样片或模板依据需要补齐，请检查两层模板库。',
+                                        '前往两层模板库', 'template_library')
+    elif any(term in source for term in ('usage_limit', '用量', '额度', '429')):
+        code, summary, label, target = ('agent_quota', '设计 Agent 用量已达上限，请在额度恢复后重试。',
+                                        '前往 Agent 设置', 'agent_settings')
+    elif any(term in source for term in ('route_missing', 'backend_unavailable', 'model_unavailable',
+                                         'cli_missing', '后端', '型号', '模型', 'cli', 'agent 设置', 'agent 后端设置', '配置')):
+        code, summary, label, target = ('agent_config', '设计 Agent 配置不可用，请检查 Agent 设置。',
+                                        '前往 Agent 设置', 'agent_settings')
+    elif any(term in source for term in ('timeout_without_salvage', 'invalid_response', '超时',
+                                         '无法使用的结果', '缺少 plan 或 draft')):
+        code, summary, label, target = ('agent_timeout_or_format', '设计 Agent 超时或返回结果无法使用，请检查 Agent 设置后重试。',
+                                        '前往 Agent 设置', 'agent_settings')
+    elif '粗剪' in source or '删剪' in source or '口播' in source or '跳帧' in source:
+        code, summary, label, target = ('cuts', '剪辑或口播时间依据需要核对，请返回剪辑与文稿。',
+                                        '前往剪辑与文稿', 'cuts')
+    elif '素材' in source or '文件' in source:
+        code, summary, label, target = ('materials', '生成所需素材无法使用，请检查素材准备。',
+                                        '前往素材准备', 'materials')
+    else:
+        code, summary, label, target = ('unknown', '设计稿生成未完成，请检查本课设计稿和任务设置后重试。',
+                                        '查看设计稿' if has_existing_design else '前往剪辑与文稿',
+                                        'design' if has_existing_design else 'cuts')
+    return {'code': code, 'summary': summary, 'action_label': label, 'action_target': target}
+
+
+def check_request(project, lesson, options, store=None):
     from production_agent_flow import require_inputs
     from production_agent_policy import active
     from production_layered_design import basis
     if not active(project):
         raise ValueError('当前项目未启用分层制作流程')
+    check_skin_approval(store, project)
     if options.get('basis') != basis(project, lesson):
         raise ValueError('课节、素材或设计稿已变化，请刷新后重新提交')
     require_inputs(project, lesson)
@@ -362,7 +408,7 @@ def execute(service, job, project, lesson, work, progress):
     from production_layered_design import (lesson_timing, lock_session_image_plan, prepare, publish, render_session)
     store = service.store
     options = job['options']
-    check_request(project, lesson, options)
+    check_request(project, lesson, options, store=store)
     route = required_route('storyboard_plan', store.directory)
     job['execution_path'] = [' · '.join(route[k] for k in ('backend', 'model', 'reasoning_effort'))]
     prior = prior_version(lesson)

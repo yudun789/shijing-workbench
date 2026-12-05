@@ -201,10 +201,10 @@ def state(project,lesson,blocked_scene_ids=()):
         elif agent:
             if not source_key(project):
                 action=next_action('关联本项目样片','goto','materials')
-                hint='首次生成设计稿时，Codex 会先分析本项目样片。'
+                hint='首次生成设计稿时，分析 Agent 会先分析本项目样片。'
             elif not design_open:
                 action=next_action('完成粗剪并生成设计稿','focus','workflow-rough-audio')
-                hint='在画面和波形时间轴上完成删剪，然后准备本课 Codex 设计会话。'
+                hint='在画面和波形时间轴上完成删剪，然后由设计 Agent 生成本课设计稿。'
             else:
                 action=next_action('下一步 · 审核设计稿','goto','design')
                 hint='设计稿已就绪，可逐段查看与调整。'

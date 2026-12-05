@@ -7,7 +7,7 @@ from PIL import Image
 
 from atomic_json import read
 from production_storyboard_p1 import (
-    capacity_basis, check_rendered, file_sha, measure_state, multi_decisions, prepare_plan, verify_evidence,
+    anchor_near_speech, capacity_basis, check_rendered, file_sha, measure_state, multi_decisions, prepare_plan, verify_evidence,
 )
 
 
@@ -49,6 +49,40 @@ class StoryboardP1Tests(unittest.TestCase):
 
     def lock(self):
         return prepare_plan(self.document, self.library, self.public, self.timing)
+
+    def test_anchor_breath_nine_frames_and_exact_fifteen_frame_boundary(self):
+        original_document, original_timing = self.document, self.timing
+        for anchor, speech in ((3845, 3854), (6051, 6060), (10203, 10212)):
+            self.assertTrue(anchor_near_speech(anchor, [{'start': speech / 30, 'end': (speech + 1) / 30}]))
+            self.spec['anchor_frame'] = anchor
+            duration = (anchor + 30) / 30
+            self.document = {'scenes': [{**self.row, 'images': []},
+                                        {**self.row, 'start_frame': anchor, 'images': [self.spec]}],
+                             'jump_reviews': {}}
+            self.timing = {'duration': duration, 'kept_spans': [
+                dict(source_start=0, source_end=duration, output_start=0, output_end=duration)],
+                'words': [{'start': speech / 30, 'end': (speech + 1) / 30}]}
+            self.lock()
+        self.document, self.timing = original_document, original_timing
+        self.spec['anchor_frame'] = 45
+        for gap in (9, 15):
+            for word_start in (self.spec['anchor_frame'] + gap, self.spec['anchor_frame'] - gap):
+                with self.subTest(gap=gap, word_start=word_start):
+                    self.timing['words'] = [{'start': word_start / 30, 'end': word_start / 30}]
+                    self.lock()
+
+    def test_anchor_breath_sixteen_frames_rejected_before_and_after_word(self):
+        self.spec['anchor_frame'] = 45
+        for word in (self.spec['anchor_frame'] + 16, self.spec['anchor_frame'] - 16):
+            self.timing['words'] = [{'start': word / 30, 'end': word / 30}]
+            with self.assertRaisesRegex(ValueError, '配图锚点没有对应到剪后口播'):
+                self.lock()
+
+    def test_anchor_breath_cannot_cross_scene_boundary(self):
+        self.spec['anchor_frame'] = 120
+        self.timing['words'] = [{'start': 119 / 30, 'end': 119 / 30}]
+        with self.assertRaisesRegex(ValueError, '配图口播锚点须落在该幕实际时间内'):
+            self.lock()
 
     def run_gate(self, columns=None, motion=(), before_color='gray'):
         locked = self.lock()

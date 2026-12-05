@@ -64,7 +64,9 @@
     }
     save.disabled = true;
     try {
-      display(await request({routes, image_generation, expected_revision: revision}));
+      const saved=await request({routes, image_generation, expected_revision: revision});
+      display(saved);
+      if(state){state.agent_settings=saved;render()}
       status.textContent = '已保存。后续 Agent 调用使用新配置。';
     } catch (error) {
       status.textContent = error.message;

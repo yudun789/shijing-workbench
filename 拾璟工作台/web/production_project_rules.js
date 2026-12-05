@@ -136,8 +136,8 @@ function visualRepairMarkup(){
 function sampleTypographyMarkup(d,busy){
  if(d.workflow_version!==2)return '';
  const typography=d.typography||{},roles=typography.roles||{},inherited=typography.inherited_roles||{};
- const label=busy?'Codex 正在提取项目字号。':typography.confirmed?'本项目字号已就绪。':
-  'Codex 根据本项目样片填写字号。标题或正文证据不足时，可换样片重新分析。';
+ const label=busy?`${esc(agentRouteLabel('analysis'))} 正在提取项目字号。`:typography.confirmed?'本项目字号已就绪。':
+  `${esc(agentRouteLabel('analysis'))} 根据本项目样片填写字号。标题或正文证据不足时，可换样片重新分析。`;
  const mode=m=>`<p>${m==='side'?'侧板':'全屏'} · ${[['title','标题'],['body','正文'],['label','小标题'],['caption','图注']].map(([key,name])=>{
   const role=m+'.'+key,value=roles[role];
   return `${name} ${Number.isFinite(value)?value+' px'+(inherited[role]?'（沿用正文）':''):'待分析'}`;
@@ -150,8 +150,8 @@ function agentSampleRulesMarkup(){
  const busy=state.jobs.some(j=>j.project_id===pid&&['design','sample_rules'].includes(j.kind)&&j.phase==='sample_rules'&&['queued','running'].includes(j.status));
  const heading='本项目样片规则';
  if(!d.shared.sample)return `<section class="panel"><h2>${heading}</h2><p>请在素材准备关联本项目样片。</p></section>`;
- const current=d.sample_rules_review?.ready&&report?.agent_backend==='codex';
- return `<section class="panel" id="sample-rule-review"><h2>${heading}</h2><p>${busy?'Codex 正在分析本项目样片。':current?'本项目后续课节会自动沿用已分析的样片规则。':'首次确认粗剪后，Codex 会分析样片并接着生成设计稿。'}</p>
+ const current=Boolean(d.sample_rules_review?.ready&&report);
+ return `<section class="panel" id="sample-rule-review"><h2>${heading}</h2><p>${busy?`${esc(agentRouteLabel('analysis'))} 正在分析本项目样片。`:current?'本项目后续课节会自动沿用已分析的样片规则。':`首次确认粗剪后，${esc(agentRouteLabel('analysis'))} 会分析样片并接着生成设计稿。`}</p>
  ${current?`<details><summary>查看分析结果与字号</summary>${sampleTypographyMarkup(d,busy)}<ul>${(report.rules||[]).map(r=>`<li><strong>${esc(r.title)}</strong> · ${esc(r.detail)}</li>`).join('')}</ul>${(report.frames||[]).map(f=>f.frame?.path_url?`<p><a href="${esc(f.frame.path_url)}" target="_blank" rel="noopener">样片 ${esc(f.second)} 秒</a> · ${esc(f.observation)}</p>`:'').join('')}</details>`:''}</section>`;
 }
 
@@ -271,20 +271,24 @@ function templateCard(row, scope){
 function templateLibraryMarkup(){
  const library = project()?.template_library;
  if(!library)return '';
- const draft = templateLibraryDrafts.get(pid) || '';
+ const pair=library.imported_sample_pair||{};
+ const importedLine=pair.ready?`${pair.label} | ${pair.video} | ${pair.project_file}`:'';
+ const draft = templateLibraryDrafts.has(pid)?templateLibraryDrafts.get(pid):(library.samples.length?'':importedLine);
  const busy = state.jobs.find(j=>j.kind==='template_study'&&['queued','running'].includes(j.status));
  const skin = library.skin_candidate;
  return `<details class="panel" id="template-library-panel" ${templateLibraryOpen.has(pid)?'open':''}>
   <summary>两层模板库</summary>
-  <section>
+  <section id="template-study-section">
    <h2>批量提炼</h2>
+   ${pair.ready?`<div class="actions"><button type="button" id="template-study-use-imported" ${busy?'disabled':''}>一键使用本项目已导入样片提炼</button><button type="button" id="template-study-prefill">带入下方批量框</button></div>`:''}
+   ${pair.has_video!==pair.has_project_file?`<p class="muted">已导入样片${pair.has_video?'成片，尚缺样片工程':'工程，尚缺样片成片'}。补齐后可一键提炼。</p>`:''}
    <label>同课样品路径<textarea rows="3" id="template-study-input" placeholder="课节名 | 成片路径 | Premiere 工程路径 | 主序列 UID（可选）">${esc(draft)}</textarea></label>
    <p class="muted">每行一对已经核对同课的样品，最多十对。路径须位于工作区，或已导入本项目。主序列唯一匹配时可省略 UID。</p>
    <button type="button" id="template-study-run" ${busy?'disabled':''}>排队提炼样品</button>
    ${busy?`<p role="status">${esc(busy.message)}</p>`:''}
    <ul>${library.samples.map(s=>`<li>${esc(s.label)} · ${esc(s.sequence_name)} · ${s.frame_count} 帧</li>`).join('')}</ul>
   </section>
-  ${skin?`<section><h2>项目皮肤</h2>
+  ${skin?`<section id="template-skin-section"><h2>项目皮肤</h2>
    <p>${library.approved_skin?.token===skin.token?'当前样品的皮肤已确认':'待确认样片皮肤'}</p>
    <details><summary>标题样式与包装索引</summary>
     <ul>${Object.entries(skin.title_roles).map(([key,values])=>`<li>${esc(key)} · ${esc(values.map(v=>v.join(' × ')).join('、'))}</li>`).join('')}</ul>
@@ -311,6 +315,15 @@ function wireTemplateLibrary(){
  panel.ontoggle = () => panel.open ? templateLibraryOpen.add(projectId) : templateLibraryOpen.delete(projectId);
  const input = $('template-study-input');
  input.oninput = () => templateLibraryDrafts.set(projectId,input.value);
+ const pair=project().template_library.imported_sample_pair;
+ const importedLine=pair?.ready?`${pair.label} | ${pair.video} | ${pair.project_file}`:'';
+ const prefill=$('template-study-prefill');
+ if(prefill)prefill.onclick=()=>{input.value=importedLine;templateLibraryDrafts.set(projectId,input.value);input.focus()};
+ const imported=$('template-study-use-imported');
+ if(imported)imported.onclick=async()=>{
+  const job=await act('task',{kind:'template_study',options:{samples:[{label:pair.label,video:pair.video,project_file:pair.project_file}]}});
+  if(job)templateLibraryDrafts.delete(projectId);
+ };
  $('template-study-run').onclick = async () => {
   const samples = input.value.split('\n').map(line=>line.trim()).filter(Boolean).map(line=>line.split('|').map(value=>value.trim()));
   if(!samples.length||samples.some(row=>row.length<3||row.length>4||row.slice(0,3).some(value=>!value))){
