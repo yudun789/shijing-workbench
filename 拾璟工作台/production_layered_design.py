@@ -644,6 +644,17 @@ def checked_number(value,label,low,high):
     return round(value,3)
 
 
+def checked_reveal_at(value, kind, start, end, scene_index=None):
+    limit = max(0, end - start - 1 / 30)
+    if kind not in ('image', 'text') or type(value) not in (int, float) or not isfinite(value) or not 0 <= value <= limit:
+        scene = f'第 {scene_index} 幕' if scene_index is not None else '本幕'
+        current = f'当前值 {value} 秒，' if type(value) in (int, float) and isfinite(value) else ''
+        reason = '只可为文字或配图指定本幕出场时间，' if kind not in ('image', 'text') else '出场秒数超出允许范围，'
+        raise ValueError(f'{scene}{reason}{current}本幕允许区间 0～{limit:.2f} 秒；'
+                         '须填写相对本幕起点的秒数而非整课绝对秒数')
+    return round(value, 3)
+
+
 FONT_WEIGHT_NAMES = {'thin': 100, 'extralight': 200, 'ultralight': 200,
                      'light': 300, 'normal': 400, 'regular': 400,
                      'medium': 500, 'semibold': 600, 'demibold': 600,
@@ -982,9 +993,7 @@ def build_scenes(project,lesson,timing,draft,assets,folder,make_presenter=presen
                     fingerprints[str(path)]=fingerprint(path)
                 layer['fingerprint']=fingerprints[str(path)]
             if 'reveal_at' in raw:
-                if layer['kind'] not in ('image','text'):
-                    raise ValueError('只可为文字或配图指定本幕出场时间')
-                layer['reveal_at']=checked_number(raw['reveal_at'],'本幕出场秒数',0,max(0,end-start-1/30))
+                layer['reveal_at']=checked_reveal_at(raw['reveal_at'],layer['kind'],start,end,scene_index=index)
             source=layer.get('source')
             if layer['kind']=='image':
                 if moving:=(context or {}).get('moving_packaging',{}).get(source):

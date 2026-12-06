@@ -12,12 +12,65 @@ from atomic_json import read, write
 from agent_routing import AgentRouteError, image_route, save_settings
 from local_agent import AgentAdapterError
 from production_storyboard_images import generated_image
-from production_storyboard_job import (agent_instruction, attach_images, check_request, execute, image_review,
+from production_storyboard_job import (agent_instruction, attach_images, check_before_images, check_request, execute, image_review,
                                        known_jump_reviews, scope_revision, storyboard_failure_guidance)
+from production_layered_design import checked_reveal_at
 from production_store import ProjectStore
 
 
 class StoryboardJobTests(unittest.TestCase):
+    def test_plan_instruction_defines_relative_reveal_seconds(self):
+        prompt = agent_instruction('storyboard_plan')
+        self.assertIn('所有 reveal_at 均为相对本幕起点 start 的秒数', prompt)
+        self.assertIn('从 0 开始，范围 0 至本幕时长减 1 帧', prompt)
+        self.assertIn('禁止填写整课绝对秒数', prompt)
+
+    def _reveal_precheck_inputs(self, kind='text', value=9.5):
+        layer = {'kind': kind, 'x': 0, 'y': 0, 'w': 100, 'h': 100, 'reveal_at': value}
+        if kind == 'text':
+            layer.update(text='讲解要点', role='body', size=30, color='#ffffff')
+        elif kind == 'rect':
+            layer['color'] = '#ffffff'
+        draft = {'scenes': [
+            {'start': 0, 'visual_mode': 'full', 'layers': [
+                {'kind': 'text', 'x': 0, 'y': 0, 'w': 100, 'h': 100,
+                 'text': '课程开始', 'role': 'body', 'size': 30, 'color': '#ffffff'}]},
+            {'start': 12, 'visual_mode': 'full', 'layers': [layer]},
+        ]}
+        locked = {'scenes': [
+            {'start_frame': 0, 'visual_mode': 'full', 'images': []},
+            {'start_frame': 360, 'visual_mode': 'full', 'images': []},
+        ]}
+        return draft, locked, {'fonts': {}, 'assets': {}}, {'duration': 22.67, 'words': []}
+
+    def test_reveal_precheck_rejects_absolute_seconds_and_displays_detail(self):
+        args = self._reveal_precheck_inputs(value=29.6)
+        with patch('production_layered_design.sample_style_rows'), patch('production_layered_design.verify_opening_namebar'), patch('production_layered_design.verify_teacher_ending'):
+            with self.assertRaises(ValueError) as raised:
+                check_before_images(*args)
+        detail = str(raised.exception)
+        for expected in ('第 2 幕', '29.6', '0～10.64 秒', '须填写相对本幕起点的秒数而非整课绝对秒数'):
+            self.assertIn(expected, detail)
+        self.assertFalse(any(char in detail for char in '/\\:\r\n'))
+        self.assertIn(detail, storyboard_failure_guidance(raised.exception)['summary'])
+
+    def test_reveal_precheck_rejects_non_text_image_layer(self):
+        args = self._reveal_precheck_inputs(kind='rect', value=1)
+        with patch('production_layered_design.sample_style_rows'), patch('production_layered_design.verify_opening_namebar'), patch('production_layered_design.verify_teacher_ending'):
+            with self.assertRaises(ValueError) as raised:
+                check_before_images(*args)
+        detail = str(raised.exception)
+        self.assertIn('只可为文字或配图指定本幕出场时间', detail)
+        self.assertIn('第 2 幕', detail)
+        self.assertIn('须填写相对本幕起点的秒数而非整课绝对秒数', detail)
+        self.assertIn(detail, storyboard_failure_guidance(raised.exception)['summary'])
+
+    def test_relative_reveal_seconds_pass_both_checks(self):
+        args = self._reveal_precheck_inputs(value=9.5)
+        with patch('production_layered_design.sample_style_rows'), patch('production_layered_design.verify_opening_namebar'), patch('production_layered_design.verify_teacher_ending'):
+            check_before_images(*args)
+        self.assertEqual(checked_reveal_at(9.5, 'text', 12, 22.67, scene_index=2), 9.5)
+
     def test_plan_instruction_requires_reveal_at_for_conceptual_labels(self):
         prompt = agent_instruction('storyboard_plan')
         self.assertIn('未在口播中逐字出现的概括性分组小标题/标签', prompt)
