@@ -19,6 +19,58 @@ from production_store import ProjectStore
 
 
 class StoryboardJobTests(unittest.TestCase):
+    def test_plan_requires_consistent_generated_style_and_unframed_bottom_anchor(self):
+        prompt = agent_instruction('storyboard_plan')
+        self.assertIn('同课所有 origin:generated 配图的 composition 必须使用完全一致的画风', prompt)
+        self.assertIn('严禁同课内混用三维渲染与纯白底扁平图', prompt)
+        self.assertIn('kind:person 未加出镜框（frame）时底层素材为 1920×1080', prompt)
+        self.assertIn('侧板右置讲师须保持 16:9 比例并贴齐画布底边', prompt)
+
+    def test_review_rejection_guidance_preserves_safe_slash_and_redacts_unsafe_text(self):
+        detail = '设计 Agent 打回本版，按审核意见退改重算：S04/S05 同课样片配图风格不一致。' + '请统一画风。' * 35
+        guidance = storyboard_failure_guidance(ValueError(detail), has_existing_design=True)
+        self.assertEqual((guidance['code'], guidance['action_target']), ('review_rejected', 'design'))
+        self.assertIn('S04/S05', guidance['summary'])
+        self.assertIn(detail[:200], guidance['summary'])
+        self.assertEqual(guidance['summary'], f'设计审核退改：{detail[:200]}。请点「继续」按审核意见自动重算。')
+        unsafe_details = (detail + '\nTraceback (most recent call last):', detail + ' ValueError: secret',
+                          detail + ' Error: secret', detail + ' Exception: secret',
+                          detail + ' C:\\secret\\file.py', detail + ' /etc/passwd',
+                          detail + ' /Users/private', detail + ' /home/private',
+                          detail + ' /tmp/private', detail + ' /var/private',
+                          detail + ' file.js', detail + ' file.json', detail + ' file.exe',
+                          detail + ' file.ps1', detail + '\x7f')
+        for unsafe in unsafe_details:
+            with self.subTest(unsafe=unsafe[-25:]):
+                summary = storyboard_failure_guidance(ValueError(unsafe))['summary']
+                self.assertNotIn('S04/S05', summary)
+                self.assertNotIn('secret', summary)
+                self.assertNotIn('private', summary)
+
+    def test_browser_corrects_review_rejection_saved_as_sample_missing(self):
+        source = Path(__file__).parent.parent / 'web' / 'production.js'
+        script = source.read_text(encoding='utf-8')
+        start = script.index('function storyboardFailureGuidance(job){')
+        end = script.index('\nfunction goToGuidanceTarget', start)
+        detail = '设计 Agent 打回本版，按审核意见退改重算：S04/S05 样片配图风格不一致。' + '请统一画风。' * 35
+        saved = {'code': 'sample_missing', 'summary': '项目样片或模板依据需要补齐。',
+                 'action_target': 'template_library'}
+        jobs = [{'raw_error': detail, 'failure_guidance': saved},
+                {'raw_error': detail, 'has_existing_design': True, 'failure_guidance': saved},
+                {'raw_error': detail + ' /tmp/private', 'failure_guidance': saved},
+                {'raw_error': detail + '\nTraceback', 'failure_guidance': saved},
+                {'raw_error': detail + ' Error: secret', 'failure_guidance': saved},
+                {'raw_error': detail + ' Exception: secret', 'failure_guidance': saved}]
+        node = script[start:end] + '\nprocess.stdout.write(JSON.stringify(' + json.dumps(jobs, ensure_ascii=False) + '.map(storyboardFailureGuidance)))'
+        guidance = json.loads(subprocess.run(['node', '-e', node], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual([row['code'] for row in guidance], ['review_rejected'] * len(jobs))
+        self.assertEqual([row['action_target'] for row in guidance[:2]], ['cuts', 'design'])
+        self.assertIn('S04/S05', guidance[0]['summary'])
+        self.assertIn(detail[:200], guidance[0]['summary'])
+        for row in guidance[2:]:
+            self.assertNotIn('S04/S05', row['summary'])
+            self.assertNotIn('private', row['summary'])
+
     def test_plan_instruction_defines_relative_reveal_seconds(self):
         prompt = agent_instruction('storyboard_plan')
         self.assertIn('所有 reveal_at 均为相对本幕起点 start 的秒数', prompt)

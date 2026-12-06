@@ -127,6 +127,30 @@ class StoryboardVisualTests(unittest.TestCase):
         self.assertEqual(clipped['status'],'cropped')
         self.assertLess(clipped['rendered_headroom'], clipped['projection']['min_headroom'])
 
+    def test_unframed_bottom_anchor_blocks_floating_half_body_only(self):
+        source = self.subject('anchored-source.png', 100, alpha_only=True)
+        poster = self.subject('anchored-poster.png', 100)
+        for path in (source, poster):
+            with Image.open(path) as image:
+                copy = image.copy()
+            ImageDraw.Draw(copy).rectangle((720, 700, 1200, 1079), fill=255 if copy.mode == 'L' else (225, 224, 207, 255))
+            copy.save(path)
+        narrow = self.folder / 'floating.png'
+        image = Image.new('RGBA', (1920, 1080), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        draw.ellipse((928, 345, 992, 409), fill=(225, 224, 207, 255))
+        draw.rectangle((870, 400, 1050, 780), fill=(225, 224, 207, 255))
+        image.save(narrow)
+        layer = {'source_alpha': str(source), 'path': str(poster), 'x': 600, 'y': 0, 'w': 720, 'h': 1020}
+        floating = measure_head(layer, narrow)
+        self.assertEqual(floating['status'], 'floating')
+        self.assertEqual(floating['source_bottom'], 1079)
+        self.assertEqual(floating['rendered_bottom'], 780)
+        self.assertIn('讲师底边悬空截断', floating['reason'])
+        self.assertEqual(measure_head({**layer, 'x': 500, 'w': 1920, 'h': 1080}, poster)['status'], 'passed')
+        full_body = self.subject('full-body.png', 100, alpha_only=True)
+        self.assertEqual(measure_head({**layer, 'source_alpha': str(full_body)}, narrow)['status'], 'passed')
+
     def test_source_top_cut_stays_blocked_after_repositioning(self):
         source = self.subject('source-cut.png',-65,alpha_only=True)
         poster = self.subject('poster-cut.png',-65)

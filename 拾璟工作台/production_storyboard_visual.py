@@ -100,6 +100,23 @@ def crown_box(path):
     return [int(columns[0]), top, int(columns[-1])+1, top + len(slab)]
 
 
+def silhouette_bottom(path):
+    with Image.open(path) as image:
+        if image.mode == 'L':
+            alpha = np.asarray(image)
+        elif 'A' in image.getbands():
+            alpha = np.asarray(image.getchannel('A'))
+        else:
+            return None
+    mask = alpha >= 160
+    mass = mask.mean()
+    if mass < .001 or mass > .85:
+        return None
+    occupied = mask.sum(axis=1) >= max(3, min(15, mask.shape[1] // 128))
+    last = np.flatnonzero(occupied[:-2] & occupied[1:-1] & occupied[2:])
+    return int(last[-1] + 2) if last.size else None
+
+
 def projected_top(layer, poster_size, crown):
     from production_presenter_frame import radius
     x, y, w, h = (layer[k] for k in ('x', 'y', 'w', 'h'))
@@ -157,6 +174,14 @@ def measure_head(layer, rendered):
     if (projection['left'] < left or projection['right'] > right or displaced
             or clearance < projection['min_headroom']):
         return {**result, 'status': 'cropped', 'reason': '渲染后讲师头顶超出画框或上沿留白不足'}
+    if not layer.get('frame'):
+        raw_bottom = silhouette_bottom(source)
+        actual_bottom = silhouette_bottom(rendered)
+        if (raw_bottom is not None and actual_bottom is not None
+                and raw_bottom >= source_info['size'][1] - 2 and actual_bottom < 1080 - 20):
+            return {**result, 'status': 'floating', 'source_bottom': raw_bottom,
+                    'rendered_bottom': actual_bottom,
+                    'reason': '无出镜框的半身讲师底边悬空截断，请保持宽屏比例并将讲师图层贴齐画布底边'}
     return {**result, 'status': 'passed'}
 
 

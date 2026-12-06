@@ -30,8 +30,14 @@ function storyboardFailureGuidance(job){
  const targets=['project_skin','template_library','agent_settings','cuts','materials','design'];
   const cleanDetail=value=>typeof value==='string'&&value.length>0&&value.length<=240&&value===value.trim()&&/[\u4e00-\u9fff]/.test(value)&&!/(?:traceback|\b[A-Za-z_][\w.]*(?:Error|Exception)\s*:|[/\\:\r\n\x00-\x1f])/i.test(value);
   const fallback={code:'unknown',summary:'设计稿生成未完成，请检查本课设计稿和任务设置后重试。',action_label:'前往剪辑与文稿',action_target:'cuts'};
+  if(source.trim().startsWith('设计 Agent 打回本版')){
+   const unsafe=/(?:traceback|\b(?:[A-Za-z_][\w.]*)?(?:Error|Exception)\s*:|\\|[A-Za-z]:|\/(?:etc|Users|home|tmp|var)\/|\.(?:py|js|json|exe|ps1)\b|[\x00-\x1f\x7f-\x9f])/i.test(source);
+   const brief=unsafe?'审核意见包含无法安全展示的内容':source.trim().slice(0,200);
+   const hasDesign=!!(job?.has_existing_design||job?.design_exists||saved?.action_target==='design');
+   return {code:'review_rejected',summary:`设计审核退改：${brief}。请点「继续」按审核意见自动重算。`,action_label:hasDesign?'查看设计稿':'前往剪辑与文稿',action_target:hasDesign?'design':'cuts'};
+  }
   if(/(?:Traceback|\b[A-Za-z_][\w.]*(?:Error|Exception)\s*:|[/\\:\r\n\x00-\x1f])/i.test(source))return fallback;
-  if(cleanDetail(source)&&/(?:第\s*\d+\s*幕|实际出字倒序|出场顺序|reveal_at|storyboard-checks\.json|渲染包装|讲师头顶|图文比|侧板应使用)/.test(source))return {code:'unknown',summary:`设计稿校验未通过：${source}。请检查本课设计稿和任务设置后重试。`,action_label:'前往剪辑与文稿',action_target:'cuts'};
+  if(cleanDetail(source)&&/(?:第\s*\d+\s*幕|实际出字倒序|出场顺序|reveal_at|storyboard-checks\.json|渲染包装|讲师头顶|讲师底边|悬空截断|图文比|侧板应使用)/.test(source))return {code:'unknown',summary:`设计稿校验未通过：${source}。请检查本课设计稿和任务设置后重试。`,action_label:'前往剪辑与文稿',action_target:'cuts'};
   if(cleanDetail(source)&&/(?:生图未通过|Codex 生图)/.test(source)){
    const reason=source.includes('生图未通过')?source.split('生图未通过',2)[1].replace(/^[： ；]+/,''):source;
    return {code:'image_generation',summary:`分镜配图生成未通过${reason?'：'+reason:''}。请检查生图设置后重试。`,action_label:'前往 Agent 设置',action_target:'agent_settings'};
