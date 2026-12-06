@@ -41,6 +41,8 @@ def generate(item, route, work, output):
     event_path = work / '事件.jsonl'
     prompt = ('调用本会话原生 image generation 工具生成一张图片。仅使用以下文字；'
               '勿读取其他项目文件或下载、裁切、缩放、代码绘制。'
+              '构图底线：只画干净的教学主体插画或示意图，严禁自绘顶部标题栏、底部总结条、装饰边框或大段中文说明；'
+              '若提示词要求简短部位标注，须严格忠于提示词，严禁自行编造未提及的因果箭头、对比结论或数值。'
               '完成后回复原生 PNG 的完整路径（仅一个），不需要复制。\n\n' + item['prompt'])
     (work / '完整提示词.txt').write_text(prompt, encoding='utf-8')
     args = [executable, 'exec', '--skip-git-repo-check', '--sandbox', 'workspace-write', '--ephemeral',

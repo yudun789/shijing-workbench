@@ -11,14 +11,108 @@ from unittest.mock import patch
 from atomic_json import read, write
 from agent_routing import AgentRouteError, image_route, save_settings
 from local_agent import AgentAdapterError
-from production_storyboard_images import generated_image
+from production_storyboard_images import generate, generated_image
 from production_storyboard_job import (agent_instruction, attach_images, check_before_images, check_request, execute, image_review,
-                                       known_jump_reviews, rejection_feedback, scope_revision, storyboard_failure_guidance)
+                                       known_jump_reviews, rejection_feedback, review_rejection_feedback, scope_revision,
+                                       storyboard_failure_guidance)
 from production_layered_design import checked_reveal_at
 from production_store import ProjectStore
 
 
 class StoryboardJobTests(unittest.TestCase):
+    def test_plan_forbids_generated_bars_and_invented_chinese_explanations(self):
+        prompt = agent_instruction('storyboard_plan')
+        for requirement in ('generated 配图只画干净的教学主体与必要简短部位名',
+                            '禁止在图内自绘顶部标题栏、底部边条、装饰外框',
+                            '大段中文句子与因果公式', '完整文字解释与数据放旁边的可编辑正文层',
+                            '编造错误箭头/多车型混指'):
+            self.assertIn(requirement, prompt)
+
+    def test_generate_saves_composition_floor_without_changing_prompt_identity(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            root = Path(temp)
+            item = {'prompt': '锁定的三段提示词', 'prompt_sha256': 'unchanged-hash'}
+            work = root / 'attempt-01'
+            with patch('production_storyboard_images.find_codex', return_value='codex'), \
+                 patch('production_storyboard_images.cli_version', return_value='test'), \
+                 patch('production_storyboard_images.subprocess.run', side_effect=OSError('模拟调用失败')):
+                with self.assertRaisesRegex(ValueError, '模拟调用失败'):
+                    generate(item, {'model': 'test', 'reasoning_effort': 'high'}, work, root / 'image.png')
+            prompt = (work / '完整提示词.txt').read_text(encoding='utf-8')
+            for requirement in ('只画干净的教学主体插画或示意图', '严禁自绘顶部标题栏、底部总结条、装饰边框',
+                                '大段中文说明', '严禁自行编造未提及的因果箭头、对比结论或数值'):
+                self.assertIn(requirement, prompt)
+            self.assertTrue(prompt.endswith(item['prompt']))
+            self.assertEqual(item['prompt_sha256'], 'unchanged-hash')
+            self.assertEqual(read(work / '生图回执.json')['prompt_sha256'], 'unchanged-hash')
+
+    def test_review_rejection_feedback_keeps_details_and_handles_missing_fields(self):
+        issues = [' 顶栏重复 ', '顶栏重复', '箭头指错'] + [f'问题{i}' for i in range(10)]
+        visual = {'items': [
+            {'image_id': 'I001', 'scene_ids': ['S01', 'S02'], 'accepted': True, 'note': '构图可复用'},
+            {'image_id': 'I002', 'scene_ids': ['S03'], 'accepted': False, 'note': '中文误标'},
+        ]}
+        review = {'sample_review': [
+            {'scene_id': 'S01', 'approved': True, 'note': '已通过'},
+            {'scene_id': 'S03', 'approved': False, 'note': '配图错指'},
+        ]}
+        feedback = review_rejection_feedback('整体打回', issues, visual, review)
+        self.assertTrue(feedback.startswith('整体打回\n待改清单：'))
+        self.assertEqual(feedback.count('- 顶栏重复'), 1)
+        self.assertEqual(feedback.split('逐图审核明细：')[0].count('\n- '), 10)
+        self.assertNotIn('问题9', feedback)
+        self.assertIn('I001｜关联分镜：S01、S02｜通过可复用｜构图可复用', feedback)
+        self.assertIn('I002｜关联分镜：S03｜打回须重改｜中文误标', feedback)
+        self.assertIn('未通过分镜：\n- S03｜配图错指', feedback)
+        self.assertNotIn('已通过', feedback)
+        self.assertEqual(review_rejection_feedback('仅摘要', None, None, None), '仅摘要')
+        self.assertEqual(review_rejection_feedback('仅摘要', [], {}, {}), '仅摘要')
+        self.assertIn('审核状态未标明', review_rejection_feedback('摘要', [], {'items': [{}]}, {}))
+
+    def test_execute_review_rejection_saves_details_but_raises_brief_error(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            root = Path(temp)
+            folder = root / 'session'
+            folder.mkdir()
+            work = root / 'work'
+            work.mkdir()
+            write(folder / 'lesson-context.json', {'storyboard_p1': {'joins': []}})
+            write(folder / 'manifest.json', {'digest': 'manifest', 'scenes': []})
+            store = SimpleNamespace(directory=root)
+            service = SimpleNamespace(store=store)
+            job = {'id': 'job', 'options': {'according_to_ppt': False}}
+            project, lesson = {'id': 'project'}, {'id': 'lesson', 'scenes': []}
+            proposal = {'plan': {'scenes': []}, 'draft': {'scenes': []}}
+            review = {'approved': False, 'note': '整体打回', 'design_issues': ['中文误标'],
+                      'sample_review': [{'scene_id': 'S03', 'approved': False, 'note': '画面错指'}]}
+            visual = {'status': 'blocked', 'items': [
+                {'image_id': 'I002', 'scene_ids': ['S03'], 'accepted': False, 'note': '箭头错误'}]}
+            with ExitStack() as stack:
+                def mocked(name, **kwargs):
+                    return stack.enter_context(patch(name, **kwargs))
+                mocked('production_storyboard_job.check_request')
+                mocked('production_storyboard_job.required_route', return_value={
+                    'backend': 'test', 'model': 'test', 'reasoning_effort': 'high'})
+                mocked('production_storyboard_job.prior_version', return_value=None)
+                mocked('production_storyboard_job.plan_proposal', return_value=proposal)
+                mocked('production_storyboard_job.known_jump_reviews', return_value={})
+                mocked('production_storyboard_job.provenance', return_value={})
+                mocked('production_layered_design.prepare', return_value={'folder': str(folder), 'id': 'session'})
+                mocked('production_layered_design.lock_session_image_plan', return_value={'scenes': []})
+                mocked('production_layered_design.lesson_timing', return_value={})
+                mocked('production_storyboard_job.check_before_images')
+                mocked('production_storyboard_job.attach_images', return_value={})
+                mocked('production_layered_design.render_session')
+                mocked('production_storyboard_job.review_render', return_value=(review, visual))
+                with self.assertRaises(ValueError) as error:
+                    execute(service, job, project, lesson, work, lambda *_: None)
+            self.assertEqual(str(error.exception), '设计 Agent 打回本版，按审核意见退改重算：整体打回')
+            feedback = read(folder / 'storyboard-rejected.json')['feedback']
+            for detail in ('整体打回', '待改清单：\n- 中文误标',
+                           '逐图审核明细：\n- I002｜关联分镜：S03｜打回须重改｜箭头错误',
+                           '未通过分镜：\n- S03｜画面错指'):
+                self.assertIn(detail, feedback)
+
     def test_plan_requires_consistent_generated_style_and_unframed_bottom_anchor(self):
         prompt = agent_instruction('storyboard_plan')
         self.assertIn('同课所有 origin:generated 配图的 composition 必须使用完全一致的画风', prompt)

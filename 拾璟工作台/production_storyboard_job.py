@@ -19,7 +19,7 @@ from production_store import current_design_signature
 PLAN = """为这节课制作可编辑分镜。仅用文本消息直接返回单个完整合法 JSON，不要调用任何工具或读写文件。返回 version:1,task:storyboard_plan,plan,draft。
 配图数量与版式必须用项目带图统计、批准模板和规则决定。缺同类样片容量时用已有证据的版式或有教学理由的纯文字；不要编造阈值、色值证据、讲师姓名或批准。
 plan.scenes 与 draft.scenes 一一对应，从剪后 0 秒开始。每幕 plan 写 start_frame（30 帧时基）、visual_mode（full/side/presenter/full_presenter）、reason（是否配图的教学理由）、images，另填批准的 skeleton_id+skeleton_version 或 is_new_pattern:true+new_pattern_reason+new_pattern_evidence。人名条按 namebar_config 区分：teacher_asset 用本课专属单层，blank_shared_with_text 用公共无字条加上方原生姓名文字双层，并依据 namebar_reference 对齐位置与出入场。
-每幅教学图写 layer_id（draft 当前幕中从 1 开始的图层位置）、slot:[x,y,w,h]（整数）、origin（generated/courseware/photograph）、content、anchor（口播原句）、anchor_frame（剪后整数帧，图片此时可见）。anchor_frame 优先选 words 中该词播报的起帧；仅为覆盖跳帧时可选紧邻词元 15 帧内的换气点，且必须落在当前幕内。只要有教学配图，只有 slots.images 存在的骨架才可引用。其余必须标注新创版式，使用项目同类容量证据。generated 再写 composition，source 在 draft 里填 illustration:planned。已有课件／实拍写 source_asset 与 source_reference。讲师同屏的图写 role:main。
+每幅教学图写 layer_id（draft 当前幕中从 1 开始的图层位置）、slot:[x,y,w,h]（整数）、origin（generated/courseware/photograph）、content、anchor（口播原句）、anchor_frame（剪后整数帧，图片此时可见）。anchor_frame 优先选 words 中该词播报的起帧；仅为覆盖跳帧时可选紧邻词元 15 帧内的换气点，且必须落在当前幕内。只要有教学配图，只有 slots.images 存在的骨架才可引用。其余必须标注新创版式，使用项目同类容量证据。generated 再写 composition，source 在 draft 里填 illustration:planned。已有课件／实拍写 source_asset 与 source_reference。讲师同屏的图写 role:main。generated 配图只画干净的教学主体与必要简短部位名，禁止在图内自绘顶部标题栏、底部边条、装饰外框或大段中文句子与因果公式（完整文字解释与数据放旁边的可编辑正文层，避免各图各自画出不同顶栏底条或编造错误箭头/多车型混指）。
 plan.multi_image_decisions 是数组，每段多图填 scene_starts（连续幕起帧）、mode（full_screen/lecturer_sequential/split_scenes）、relationship（comparison/listing）、detail（normal/high）、reason。全屏同屏多图用互不重叠的等大槽位，每图 caption_layer_id 对应可见文字。比例须在该项目版式计数的实测区间内，教学图可见宽至少 288px。原生出图优先用 CLI 可产的 3:2、2:3 或 1:1 槽位。比例（image_to_body = 教学图面积之和 ÷ 同幕全部正文与标签外接框面积，不是配图占画布面积比）须在该项目版式计数的实测区间内。side 侧板每幕最多 1 个 role:body 图层（简短一组正文提示，多行可合并在同一 body 图层内，多条较长要点应拆幕或换用 full 全屏板）。同课所有 origin:generated 配图的 composition 必须使用完全一致的画风、渲染媒介、底色与光照描述（例如全部统一为洁净浅色底三维工程渲染，或全部统一为扁平矢量图解），严禁同课内混用三维渲染与纯白底扁平图导致跨图风格割裂。
 plan.jump_reviews 按输入 joins 的 ID 填 {status:confirmed/continuous/pending,observation,exception?}。用附带的相邻原片核对，比较人物在完整画面中的横纵位置。输入 known_jump_reviews 是与本轮粗剪指纹绑定的人工确认点。实际跳帧优先对齐全屏切换或可见的幕内变化，无覆盖时须有具体例外。pending 会阻断。不存在的接点不填。
 draft 另含 fonts（若有候选字体，title、body 必须选择输入中的有效 ID）。每幕 draft 填 start（start_frame/30）、title、sample_ref（使用实际输入参考编号）、visual_mode、layers。每层须有 kind（text/image/rect/person）、x,y,w,h,opacity。文字再含 role（title/body/label/package）、text,size,weight（100–900 数字，如 400/500/700）,color,align,line_height。图片给 source，包装只用输入 assets 中登记的标识。人物是 kind:person；用人物背景串讲，知识点用侧板或全屏。有背景板时用人物收束；若背景对应样片是讲师开场，则保留讲师开场；若配置了人名条（namebar_config 或 opening_namebar），首次讲师开场与整课结尾（最后一幕）讲师收束均须在讲师图层上方放置对应人名条。
@@ -485,6 +485,37 @@ def rejection_feedback(exc, folder):
     return f'{exc}\n逐幕阻断明细：\n' + '\n'.join(details) if details else str(exc)
 
 
+def review_rejection_feedback(note, issues, visual, review):
+    sections = [note]
+    pending = list(dict.fromkeys(issue.strip() for issue in (issues or [])
+                                 if isinstance(issue, str) and issue.strip()))[:10]
+    if pending:
+        sections.append('待改清单：\n' + '\n'.join(f'- {issue}' for issue in pending))
+
+    image_items = visual.get('items') if isinstance(visual, dict) else None
+    image_details = []
+    for item in image_items if isinstance(image_items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        image_id = item.get('image_id') or '未标识配图'
+        scene_ids = item.get('scene_ids')
+        scenes = '、'.join(str(scene) for scene in scene_ids) if isinstance(scene_ids, list) else ''
+        status = ('通过可复用' if item.get('accepted') is True else
+                  '打回须重改' if item.get('accepted') is False else '审核状态未标明')
+        image_details.append(f'- {image_id}｜关联分镜：{scenes or "未标明"}｜{status}｜{item.get("note") or "未说明原因"}')
+    if image_details:
+        sections.append('逐图审核明细：\n' + '\n'.join(image_details))
+
+    sample_review = review.get('sample_review') if isinstance(review, dict) else None
+    scene_details = []
+    for item in sample_review if isinstance(sample_review, list) else []:
+        if isinstance(item, dict) and item.get('approved') is False:
+            scene_details.append(f'- {item.get("scene_id") or "未标识分镜"}｜{item.get("note") or "未说明原因"}')
+    if scene_details:
+        sections.append('未通过分镜：\n' + '\n'.join(scene_details))
+    return '\n'.join(sections)
+
+
 def execute(service, job, project, lesson, work, progress):
     from production_layered_design import (lesson_timing, lock_session_image_plan, prepare, publish, render_session)
     store = service.store
@@ -538,7 +569,9 @@ def execute(service, job, project, lesson, work, progress):
     if not review['approved'] or visual['status'] == 'blocked':
         issues = review.get('design_issues') or []
         note = checked_text(review.get('note'), '退改原因')
-        write(rejected, {'plan':plan,'draft':draft,'feedback':note,'review':provenance(review)})
+        write(rejected, {'plan':plan,'draft':draft,
+                         'feedback':review_rejection_feedback(note, issues, visual, review),
+                         'review':provenance(review)})
         job['result']={'visual_review':visual['status'],'issues':[item for item in issues if isinstance(item,str)][:20]}
         raise ValueError('设计 Agent 打回本版，按审核意见退改重算：' + note)
     receipt = {'job': job['id'], 'plan_agent': provenance(result), 'review_agent': provenance(review),
