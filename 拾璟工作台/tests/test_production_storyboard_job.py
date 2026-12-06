@@ -1,19 +1,147 @@
 import copy
+from contextlib import ExitStack, nullcontext
+import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from atomic_json import read, write
 from agent_routing import AgentRouteError, image_route, save_settings
 from local_agent import AgentAdapterError
 from production_storyboard_images import generated_image
-from production_storyboard_job import (agent_instruction, check_request, execute, image_review,
+from production_storyboard_job import (agent_instruction, attach_images, check_request, execute, image_review,
                                        known_jump_reviews, scope_revision, storyboard_failure_guidance)
 from production_store import ProjectStore
 
 
 class StoryboardJobTests(unittest.TestCase):
+    def test_plan_instruction_requires_reveal_at_for_conceptual_labels(self):
+        prompt = agent_instruction('storyboard_plan')
+        self.assertIn('未在口播中逐字出现的概括性分组小标题/标签', prompt)
+        self.assertIn('必须显式填写 reveal_at（秒）', prompt)
+        self.assertIn('不得晚于下方对应条目', prompt)
+
+    def test_failure_guidance_prioritizes_reveal_order_without_leaking_unsafe_details(self):
+        detail = ('第 2 幕「课程导入与核心模块总览」实际出字倒序：上方「核心展开模块」在 20.1 秒，'
+                  '下方「通用试验条件」在 10.8 秒；请按口播调整排版或 reveal_at')
+        guidance = storyboard_failure_guidance(ValueError(detail))
+        self.assertIn(detail, guidance['summary'])
+        self.assertIn('实际出字倒序', guidance['summary'])
+        self.assertNotEqual(guidance['code'], 'cuts')
+        for unsafe in (f'{detail}\nTraceback (most recent call last):',
+                       f'C:\\secret\\file.py {detail}', f'ValueError: {detail}'):
+            with self.subTest(unsafe=unsafe):
+                summary = storyboard_failure_guidance(ValueError(unsafe))['summary']
+                self.assertNotIn('实际出字倒序', summary)
+                self.assertNotIn('secret', summary)
+                self.assertNotIn('Traceback', summary)
+
+    def test_historical_cuts_guidance_uses_clean_raw_validation_detail(self):
+        source = Path(__file__).parent.parent / 'web' / 'production.js'
+        script = source.read_text(encoding='utf-8')
+        start = script.index('function storyboardFailureGuidance(job){')
+        end = script.index('\nfunction goToGuidanceTarget', start)
+        detail = ('第 2 幕「课程导入与核心模块总览」实际出字倒序：上方「核心展开模块」在 20.1 秒，'
+                  '下方「通用试验条件」在 10.8 秒；请按口播调整排版或 reveal_at')
+        saved = {'code': 'cuts', 'summary': '剪辑或口播时间依据需要核对',
+                 'action_label': '前往剪辑与文稿', 'action_target': 'cuts'}
+        jobs = [{'raw_error': detail, 'failure_guidance': saved}]
+        jobs += [{'raw_error': unsafe, 'failure_guidance': saved} for unsafe in (
+            f'{detail}\nTraceback (most recent call last):',
+            f'C:\\secret\\file.py {detail}', f'ValueError: {detail}')]
+        node = script[start:end] + '\nprocess.stdout.write(JSON.stringify(' + json.dumps(jobs, ensure_ascii=False) + '.map(storyboardFailureGuidance)))'
+        completed = subprocess.run(['node', '-e', node], capture_output=True, text=True, check=True)
+        guidance = json.loads(completed.stdout)
+        self.assertIn(detail, guidance[0]['summary'])
+        self.assertEqual(guidance[0]['code'], 'unknown')
+        for row in guidance[1:]:
+            self.assertNotIn('实际出字倒序', row['summary'])
+            self.assertNotIn('secret', row['summary'])
+            self.assertNotIn('Traceback', row['summary'])
+
+    def _execute_at_stage(self, failing_stage=None):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            root = Path(temp)
+            folder = root / 'session'
+            folder.mkdir()
+            work = root / 'work'
+            work.mkdir()
+            write(folder / 'lesson-context.json', {'storyboard_p1': {'joins': []}})
+            write(folder / 'manifest.json', {'digest': 'manifest', 'scenes': []})
+            rejected = folder / 'storyboard-rejected.json'
+            if failing_stage is None:
+                write(rejected, {'plan': {}, 'draft': {}, 'feedback': '旧退改'})
+            store = SimpleNamespace(directory=root, load=lambda _: {}, lesson=lambda *_: {}, lock=nullcontext())
+            service = SimpleNamespace(store=store, lock=nullcontext())
+            job = {'id': 'job', 'options': {'according_to_ppt': False}}
+            project, lesson = {'id': 'project'}, {'id': 'lesson', 'scenes': []}
+            proposal = {'plan': {'scenes': []}, 'draft': {'scenes': []}}
+            with ExitStack() as stack:
+                def mocked(name, **kwargs):
+                    return stack.enter_context(patch(name, **kwargs))
+                mocked('production_storyboard_job.check_request')
+                mocked('production_storyboard_job.required_route', return_value={
+                    'backend': 'test', 'model': 'test', 'reasoning_effort': 'high'})
+                mocked('production_storyboard_job.prior_version', return_value=None)
+                mocked('production_storyboard_job.plan_proposal', return_value=proposal)
+                mocked('production_storyboard_job.known_jump_reviews', return_value={})
+                mocked('production_layered_design.prepare', return_value={'folder': str(folder), 'id': 'session'})
+                mocked('production_layered_design.lock_session_image_plan', return_value={'scenes': []})
+                mocked('production_layered_design.lesson_timing', return_value={})
+                mocked('production_storyboard_job.check_before_images',
+                       side_effect=ValueError('第 2 幕出场顺序错误') if failing_stage == 'check_before_images' else None)
+                mocked('production_storyboard_job.attach_images', return_value={})
+                mocked('production_layered_design.render_session',
+                       side_effect=ValueError('第 2 幕实际出字倒序') if failing_stage == 'render_session' else None)
+                mocked('production_storyboard_job.review_render', return_value=(
+                    {'approved': True, 'selected_model': 'test'}, {'status': 'no_images'}))
+                mocked('production_layered_design.publish', return_value={'id': 'published'})
+                if failing_stage:
+                    with self.assertRaises(ValueError):
+                        execute(service, job, project, lesson, work, lambda *_: None)
+                    saved = read(rejected)
+                    self.assertEqual(set(saved), {'plan', 'draft', 'feedback', 'stage'})
+                    self.assertEqual(saved['plan'], proposal['plan'])
+                    self.assertEqual(saved['draft'], proposal['draft'])
+                    self.assertEqual(saved['stage'], failing_stage)
+                    self.assertIn('第 2 幕', saved['feedback'])
+                    self.assertNotIn('storyboard_p1', saved['draft'])
+                else:
+                    execute(service, job, project, lesson, work, lambda *_: None)
+                    self.assertFalse(rejected.exists())
+                    self.assertEqual(job['result']['id'], 'published')
+
+    def test_validation_failures_save_json_rejection_for_whole_lesson(self):
+        for stage in ('check_before_images', 'render_session'):
+            with self.subTest(stage=stage):
+                self._execute_at_stage(stage)
+
+    def test_attach_images_reuses_attempt_cache_with_prior_missing_storyboard_p1(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            folder = Path(temp)
+            attempt = folder / 'image-jobs' / 's001-l01' / 'attempt-01'
+            attempt.mkdir(parents=True)
+            source = attempt / '原图.png'
+            source.write_bytes(b'cached image')
+            receipt = {'status': 'passed', 'image_sha256': __import__('hashlib').sha256(source.read_bytes()).hexdigest(),
+                       'prompt_sha256': 'prompt'}
+            write(attempt / '生图回执.json', receipt)
+            locked = {'digest': 'plan', 'scenes': [{'images': [
+                {'origin': 'generated', 'layer_id': 1, 'prompt_sha256': 'prompt'}]}]}
+            draft = {'scenes': [{'layers': [{'kind': 'image'}]}]}
+            previous = {'folder': folder, 'draft': {'scenes': [{'layers': [{'kind': 'image'}]}]}}
+            with patch('production_storyboard_images.generate') as generate:
+                receipts = attach_images(None, locked, draft, folder, previous, lambda *_: None)
+                generate.assert_not_called()
+            self.assertTrue(receipts['illustration:s001-l01.png']['reused'])
+            self.assertEqual((folder / 'illustrations' / 's001-l01.png').read_bytes(), b'cached image')
+
+    def test_successful_publish_removes_stale_rejection(self):
+        self._execute_at_stage()
+
     def test_plan_instruction_requires_numeric_weight(self):
         self.assertIn('weight（100–900 数字，如 400/500/700）',agent_instruction('storyboard_plan'))
 
