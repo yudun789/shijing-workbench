@@ -77,6 +77,36 @@ class StoryboardJobTests(unittest.TestCase):
         self.assertIn('必须显式填写 reveal_at（秒）', prompt)
         self.assertIn('不得晚于下方对应条目', prompt)
 
+    def test_plan_instruction_requires_relative_reveal_for_item_body_and_label(self):
+        prompt = agent_instruction('storyboard_plan')
+        self.assertIn('分条出现的正文（body）与对应标签（label）也须显式填写', prompt)
+        self.assertIn('按阅读顺序（同行从左到右、多行自上而下）单调不减', prompt)
+
+    def test_preimage_check_rejects_effective_reveal_inversion_from_words(self):
+        draft, locked, context, timing = self._reveal_precheck_inputs(value=1)
+        draft['scenes'][1]['layers'].insert(0, {
+            'kind':'text','role':'body','text':'较晚讲述的正文','x':0,'y':0,'w':100,'h':40,
+            'size':30,'color':'#ffffff'})
+        draft['scenes'][1]['layers'][1]['y'] = 150
+        timing['words'] = [{'text':'较晚讲述的正文','start':20,'end':21,'kept_span':0}]
+        with patch('production_layered_design.sample_style_rows'), patch('production_layered_design.verify_opening_namebar'), patch('production_layered_design.verify_teacher_ending'):
+            with self.assertRaisesRegex(ValueError, '实际出字倒序'):
+                check_before_images(draft, locked, context, timing)
+
+    def test_preimage_preview_preserves_checked_layers_and_valid_cues(self):
+        draft, locked, context, timing = self._reveal_precheck_inputs(value=1)
+        draft['scenes'][1]['layers'].append({
+            'kind':'rect','x':0,'y':0,'w':100,'h':100,'color':'#ffffff','cue_with':[1]})
+        timing['words'] = [{'text':'讲解要点','start':13,'end':14,'kept_span':0}]
+        with patch('production_layered_design.sample_style_rows'), patch('production_layered_design.verify_opening_namebar'), patch('production_layered_design.verify_teacher_ending'), patch('production_layered_design.validate_effective_reveal_order') as checked:
+            check_before_images(draft, locked, context, timing)
+        scenes, words = checked.call_args.args
+        self.assertEqual(words, timing['words'])
+        layer = scenes[1]['plan']['layers'][0]
+        self.assertTrue({'id','kind','role','text','x','y','w','h','reveal_at'} <= layer.keys())
+        self.assertEqual((layer['id'],layer['reveal_at']), (1,1))
+        self.assertEqual(scenes[1]['plan']['layers'][1]['cue_with'], [1])
+
     def test_failure_guidance_prioritizes_reveal_order_without_leaking_unsafe_details(self):
         detail = ('第 2 幕「课程导入与核心模块总览」实际出字倒序：上方「核心展开模块」在 20.1 秒，'
                   '下方「通用试验条件」在 10.8 秒；请按口播调整排版或 reveal_at')

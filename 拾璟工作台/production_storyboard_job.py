@@ -23,7 +23,7 @@ plan.scenes 与 draft.scenes 一一对应，从剪后 0 秒开始。每幕 plan 
 plan.multi_image_decisions 是数组，每段多图填 scene_starts（连续幕起帧）、mode（full_screen/lecturer_sequential/split_scenes）、relationship（comparison/listing）、detail（normal/high）、reason。全屏同屏多图用互不重叠的等大槽位，每图 caption_layer_id 对应可见文字。比例须在该项目版式计数的实测区间内，教学图可见宽至少 288px。原生出图优先用 CLI 可产的 3:2、2:3 或 1:1 槽位。
 plan.jump_reviews 按输入 joins 的 ID 填 {status:confirmed/continuous/pending,observation,exception?}。用附带的相邻原片核对，比较人物在完整画面中的横纵位置。输入 known_jump_reviews 是与本轮粗剪指纹绑定的人工确认点。实际跳帧优先对齐全屏切换或可见的幕内变化，无覆盖时须有具体例外。pending 会阻断。不存在的接点不填。
 draft 另含 fonts（若有候选字体，title、body 必须选择输入中的有效 ID）。每幕 draft 填 start（start_frame/30）、title、sample_ref（使用实际输入参考编号）、visual_mode、layers。每层须有 kind（text/image/rect/person）、x,y,w,h,opacity。文字再含 role（title/body/label/package）、text,size,weight（100–900 数字，如 400/500/700）,color,align,line_height。图片给 source，包装只用输入 assets 中登记的标识。人物是 kind:person；用人物背景串讲，知识点用侧板或全屏。有背景板时用人物收束；若背景对应样片是讲师开场，则保留讲师开场；若配置了人名条（namebar_config 或 opening_namebar），首次讲师开场与整课结尾（最后一幕）讲师收束均须在讲师图层上方放置对应人名条。
-如需幕内变化，加 draft.scenes[].mid_changes:[{frame,trigger,description,layers:[{layer_id,after:{x,y,w,h,opacity 中参与变化的字段}}]}]。正文与口播先后须一致。未在口播中逐字出现的概括性分组小标题/标签，必须显式填写 reveal_at（秒），且不得晚于下方对应条目，避免自动词匹配造成实际出字倒序。所有 reveal_at 均为相对本幕起点 start 的秒数（从 0 开始，范围 0 至本幕时长减 1 帧，禁止填写整课绝对秒数）。不要做成整页截图或在设计稿内加转场。
+如需幕内变化，加 draft.scenes[].mid_changes:[{frame,trigger,description,layers:[{layer_id,after:{x,y,w,h,opacity 中参与变化的字段}}]}]。正文与口播先后须一致。未在口播中逐字出现的概括性分组小标题/标签，必须显式填写 reveal_at（秒），且不得晚于下方对应条目，避免自动词匹配造成实际出字倒序。分条出现的正文（body）与对应标签（label）也须显式填写相对本幕起点的 reveal_at，按阅读顺序（同行从左到右、多行自上而下）单调不减（同行左侧标签与右侧正文可填相同或递增秒数），避免正文留空退回短语自动匹配导致提前出字或倒序。所有 reveal_at 均为相对本幕起点 start 的秒数（从 0 开始，范围 0 至本幕时长减 1 帧，禁止填写整课绝对秒数）。不要做成整页截图或在设计稿内加转场。
 对照实际 packaging 的分图（P 编号）选用已登记底板。按同类样片的实际用色与色块覆盖量组织标题、要点与编号。浅底包装用实样的轻描边、胶囊和小标记，勿用大面积深色替代。讲师头顶须完整，按画布或出镜框内沿保留上方空间，前景取景已裁掉的部分先修正再排。实际暗色占比、配色覆盖和讲师前景会在渲染后校验。有 prior 时，修改意见未涉及的图像内容、构图及槽位按原字段照录，这样可以重用原图。单幕退改有从 0 开始的 target_index。保持幕数、起帧和其他幕 JSON 原样，只改目标幕。若调整会波及其他幕或时间，请在 note 提示整课退改。"""
 
 REVIEW = """逐幕对照提供的项目样片和实际渲染画面，独立核验整课配图。仅用文本消息直接返回单个完整合法 JSON，不要调用任何工具或读写文件。返回 version:1,task:storyboard_review。
@@ -284,7 +284,8 @@ def scope_revision(plan, draft, previous, index):
 
 def check_before_images(draft, locked, context, timing):
     from production_layered_design import (checked_layer, checked_reveal_at, sample_style_rows, selected_fonts,
-                                           validate_spoken_order, verify_opening_namebar, verify_teacher_ending)
+                                           validate_effective_reveal_order, validate_spoken_order,
+                                           verify_opening_namebar, verify_teacher_ending)
     rows = draft.get('scenes')
     if not isinstance(rows, list) or len(rows) != len(locked['scenes']) or any(not isinstance(row, dict) for row in rows):
         raise ValueError('配图计划与实际分镜不对应')
@@ -293,6 +294,7 @@ def check_before_images(draft, locked, context, timing):
     verify_opening_namebar(rows, context)
     verify_teacher_ending(rows, context)
     starts = []
+    preview_scenes = []
     for scene_index, (row, planned) in enumerate(zip(rows, locked['scenes'], strict=True), 1):
         at = row.get('start')
         if (type(at) not in (int, float) or abs(at * FPS - planned['start_frame']) > .06
@@ -311,11 +313,29 @@ def check_before_images(draft, locked, context, timing):
                 raise ValueError('计划槽位与分镜图层尺寸不一致')
             if image['origin'] == 'generated':
                 layer['source'] = 'illustration:planned'
+        preview_layers = []
         for index, layer in enumerate(layers, 1):
             checked = checked_layer(layer, index, {*context['assets'], 'person', 'illustration:planned'})
             if 'reveal_at' in layer:
-                checked_reveal_at(layer['reveal_at'], checked['kind'], starts[-1], end, scene_index=scene_index)
-    validate_spoken_order(rows, starts, timing['duration'], timing['words'])
+                checked['reveal_at'] = checked_reveal_at(layer['reveal_at'], checked['kind'], starts[-1], end,
+                                                        scene_index=scene_index)
+            preview_layers.append(checked)
+        text_ids = {layer['id'] for layer in preview_layers if layer['kind'] == 'text'}
+        for raw, checked in zip(layers, preview_layers, strict=True):
+            if 'cue_with' not in raw:
+                continue
+            ids = raw['cue_with']
+            is_text_backing = checked['kind'] == 'rect' or (checked['kind'] == 'image' and checked.get('decoration'))
+            if (not is_text_backing or not isinstance(ids, list) or not ids
+                    or any(type(key) is not int or key not in text_ids for key in ids)):
+                raise ValueError(f'第 {scene_index} 幕 cue_with 须引用同幕文字图层编号')
+            checked['cue_with'] = list(dict.fromkeys(ids))
+        preview_scenes.append({'id': f'preview-{scene_index}', 'plan': {
+            'scene': {'title': row.get('title', ''), 'start': starts[-1], 'end': end},
+            'layers': preview_layers}})
+    words = timing.get('words') or []
+    validate_spoken_order(rows, starts, timing['duration'], words)
+    validate_effective_reveal_order(preview_scenes, words)
 
 
 def attach_images(store, locked, draft, folder, previous, progress):

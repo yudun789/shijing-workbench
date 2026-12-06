@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw
 
 from decision_engine import render_plan_svg
 from decision_service import write_json
-from production_layered_design import basis, session_root, prepare, render_session, sample_style_rows, validate_layers, validate_spoken_order, validate_effective_reveal_order, checked_layer, checked_weight, presenter_png, preview_keying_fallback, sample_green_screen_color
+from production_layered_design import basis, session_root, prepare, render_session, sample_style_rows, validate_layers, validate_spoken_order, validate_effective_reveal_order, reading_order_text_layers, checked_layer, checked_weight, presenter_png, preview_keying_fallback, sample_green_screen_color
 from production_media import fingerprint
 from production_service import ProductionService
 from production_store import current_design_signature, scene_signature
@@ -114,6 +114,37 @@ class LayeredDesignTests(unittest.TestCase):
                 {'id':2,'kind':'text','role':'body','text':'后面的段落','x':200,'y':400,'reveal_at':3}]
         scene={'id':'first','plan':{'scene':{'title':'顺序','start':0,'end':10},'layers':layers}}
         words=[{'text':'前面的段落','start':8,'end':9,'kept_span':0}]
+        with self.assertRaisesRegex(ValueError,'实际出字倒序'):
+            validate_effective_reveal_order([scene],words)
+
+    def test_reading_order_groups_offset_same_row_with_minimal_layers(self):
+        left={'x':220,'y':296}
+        right={'x':496,'y':292}
+        lower={'x':220,'y':400}
+        self.assertEqual(reading_order_text_layers([right,lower,left]),[left,right,lower])
+
+    def test_same_row_label_before_higher_body_passes_both_orders(self):
+        left={'id':1,'kind':'text','role':'label','text':'左侧标签','x':220,'y':296,'w':200,'h':36,'reveal_at':.3}
+        right={'id':2,'kind':'text','role':'body','text':'右侧正文','x':496,'y':292,'w':700,'h':60,'reveal_at':1.7}
+        row={'title':'同行','layers':[left,right]}
+        scene={'id':'same','plan':{'scene':{'title':'同行','start':0,'end':10},'layers':[left,right]}}
+        words=[{'text':'其他口播','start':2,'end':3,'kept_span':0}]
+        validate_spoken_order([row],[0],10,words)
+        validate_effective_reveal_order([scene],words)
+        left['reveal_at']=9.0
+        with self.assertRaisesRegex(ValueError,'出场顺序与口播不一致'):
+            validate_spoken_order([row],[0],10,words)
+        with self.assertRaisesRegex(ValueError,'实际出字倒序'):
+            validate_effective_reveal_order([scene],words)
+
+    def test_true_vertical_reveal_inversion_remains_blocked(self):
+        upper={'id':1,'kind':'text','role':'body','text':'上方正文','x':220,'y':200,'w':400,'h':40,'reveal_at':8}
+        lower={'id':2,'kind':'text','role':'body','text':'下方正文','x':220,'y':320,'w':400,'h':40,'reveal_at':1}
+        row={'title':'上下','layers':[upper,lower]}
+        scene={'id':'vertical','plan':{'scene':{'title':'上下','start':0,'end':10},'layers':[upper,lower]}}
+        words=[{'text':'其他口播','start':2,'end':3,'kept_span':0}]
+        with self.assertRaisesRegex(ValueError,'出场顺序与口播不一致'):
+            validate_spoken_order([row],[0],10,words)
         with self.assertRaisesRegex(ValueError,'实际出字倒序'):
             validate_effective_reveal_order([scene],words)
 

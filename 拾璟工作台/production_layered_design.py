@@ -829,6 +829,31 @@ def presenter_png(project,lesson,source_second,path,settings=None,*,audit_alpha=
 
 
 
+def reading_order_text_layers(layers):
+    """Group text on the same visual row before reading left to right."""
+    ordered=sorted(layers,key=lambda layer:(layer['y'],layer['x']))
+    rows=[]
+    for layer in ordered:
+        for row in rows:
+            anchor=row[0]
+            def separate(other):
+                if isinstance(layer.get('w'),(int,float)) and isinstance(other.get('w'),(int,float)):
+                    return (layer['x']+layer['w']<=other['x']+16 or
+                            other['x']+other['w']<=layer['x']+16)
+                return layer['x']!=other['x']
+            aligned=abs(layer['y']-anchor['y'])<=24
+            if not aligned and all(isinstance(item.get('h'),(int,float)) and item['h']>0
+                                   for item in (layer,anchor)):
+                overlap=min(layer['y']+layer['h'],anchor['y']+anchor['h'])-max(layer['y'],anchor['y'])
+                aligned=overlap>=min(layer['h'],anchor['h'])*0.5
+            if aligned and all(separate(other) for other in row):
+                row.append(layer)
+                break
+        else:
+            rows.append([layer])
+    return [layer for row in rows for layer in sorted(row,key=lambda item:(item['x'],item['y']))]
+
+
 def validate_spoken_order(rows,starts,duration,words):
     """Reject clear storyboard/voice inversions before publishing editable layers."""
     from rule_execution import norm
@@ -855,10 +880,9 @@ def validate_spoken_order(rows,starts,duration,words):
     for index,(row,start,end) in enumerate(zip(rows,starts,starts[1:]+[duration]),1):
         if not isinstance(row.get('layers'),list):
             continue
-        text=sorted((layer for layer in row['layers'] if isinstance(layer,dict) and layer.get('kind')=='text' and
+        text=reading_order_text_layers(layer for layer in row['layers'] if isinstance(layer,dict) and layer.get('kind')=='text' and
                      layer.get('role') in {'body','label'} and
-                     all(isinstance(layer.get(k), (int,float)) for k in ('x','y'))),
-                    key=lambda layer:(layer['y'],layer['x']))
+                     all(isinstance(layer.get(k), (int,float)) for k in ('x','y')))
         explicit=[layer for layer in text if isinstance(layer.get('reveal_at'),(int,float))]
         for before,after in zip(explicit,explicit[1:]):
             if abs(after.get('x',0)-before.get('x',0))<=500 and after['reveal_at']+0.5<before['reveal_at']:
@@ -892,8 +916,8 @@ def validate_effective_reveal_order(scenes,words):
 
     cues=cue_layers({'scenes':scenes,'words':words})
     for index,scene in enumerate(scenes,1):
-        layers=sorted((layer for layer in scene['plan']['layers'] if layer['kind']=='text' and
-                       layer['role'] in {'body','label'}),key=lambda layer:(layer['y'],layer['x']))
+        layers=reading_order_text_layers(layer for layer in scene['plan']['layers'] if layer['kind']=='text' and
+                                         layer['role'] in {'body','label'})
         timed=[(layer,cues[scene['id']].get(layer['id'])) for layer in layers]
         for (before,first),(after,second) in zip(timed,timed[1:]):
             if (first and second and abs(before['x']-after['x'])<=500 and
