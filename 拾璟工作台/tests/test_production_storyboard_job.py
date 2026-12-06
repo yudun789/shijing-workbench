@@ -13,7 +13,7 @@ from agent_routing import AgentRouteError, image_route, save_settings
 from local_agent import AgentAdapterError
 from production_storyboard_images import generated_image
 from production_storyboard_job import (agent_instruction, attach_images, check_before_images, check_request, execute, image_review,
-                                       known_jump_reviews, scope_revision, storyboard_failure_guidance)
+                                       known_jump_reviews, rejection_feedback, scope_revision, storyboard_failure_guidance)
 from production_layered_design import checked_reveal_at
 from production_store import ProjectStore
 
@@ -24,6 +24,13 @@ class StoryboardJobTests(unittest.TestCase):
         self.assertIn('所有 reveal_at 均为相对本幕起点 start 的秒数', prompt)
         self.assertIn('从 0 开始，范围 0 至本幕时长减 1 帧', prompt)
         self.assertIn('禁止填写整课绝对秒数', prompt)
+
+    def test_plan_instruction_defines_ratio_and_single_side_body(self):
+        prompt = agent_instruction('storyboard_plan')
+        self.assertIn('image_to_body = 教学图面积之和 ÷ 同幕全部正文与标签外接框面积', prompt)
+        self.assertIn('不是配图占画布面积比', prompt)
+        self.assertIn('side 侧板每幕最多 1 个 role:body 图层', prompt)
+        self.assertIn('多行可合并在同一 body 图层内', prompt)
 
     def _reveal_precheck_inputs(self, kind='text', value=9.5):
         layer = {'kind': kind, 'x': 0, 'y': 0, 'w': 100, 'h': 100, 'reveal_at': value}
@@ -183,7 +190,7 @@ class StoryboardJobTests(unittest.TestCase):
             self.assertNotIn('secret', row['summary'])
             self.assertNotIn('Traceback', row['summary'])
 
-    def _execute_at_stage(self, failing_stage=None):
+    def _execute_at_stage(self, failing_stage=None, checks=None):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
             root = Path(temp)
             folder = root / 'session'
@@ -192,6 +199,8 @@ class StoryboardJobTests(unittest.TestCase):
             work.mkdir()
             write(folder / 'lesson-context.json', {'storyboard_p1': {'joins': []}})
             write(folder / 'manifest.json', {'digest': 'manifest', 'scenes': []})
+            if checks is not None:
+                write(folder / 'storyboard-checks.json', checks)
             rejected = folder / 'storyboard-rejected.json'
             if failing_stage is None:
                 write(rejected, {'plan': {}, 'draft': {}, 'feedback': '旧退改'})
@@ -230,6 +239,7 @@ class StoryboardJobTests(unittest.TestCase):
                     self.assertEqual(saved['stage'], failing_stage)
                     self.assertIn('第 2 幕', saved['feedback'])
                     self.assertNotIn('storyboard_p1', saved['draft'])
+                    return saved
                 else:
                     execute(service, job, project, lesson, work, lambda *_: None)
                     self.assertFalse(rejected.exists())
@@ -239,6 +249,40 @@ class StoryboardJobTests(unittest.TestCase):
         for stage in ('check_before_images', 'render_session'):
             with self.subTest(stage=stage):
                 self._execute_at_stage(stage)
+
+    def test_render_rejection_includes_unique_scene_issues(self):
+        issues = [
+            {'scene': 'L02', 'frame': 30, 'code': 'side_copy', 'detail': '侧板正文过多',
+             'adjustments': ['拆幕', '换全屏板']},
+            {'scene': 'L02', 'frame': 60, 'code': 'side_copy', 'detail': '侧板正文过多',
+             'adjustments': ['拆幕', '换全屏板']},
+            {'scene': 'L03', 'frame': 90, 'code': 'ratio_range', 'detail': '图文比超范围',
+             'adjustments': ['缩图']},
+        ]
+        checks = {'status': 'blocked', 'scene_checks': [{'scene_id': 'L01'}, {'scene_id': 'L02'},
+                                                       {'scene_id': 'L03'}], 'issues': issues}
+        saved = self._execute_at_stage('render_session', checks)
+        self.assertIn('第 2 幕（L02）', saved['feedback'])
+        self.assertIn('第 3 幕（L03）', saved['feedback'])
+        self.assertIn('side_copy｜侧板正文过多；建议：拆幕、换全屏板', saved['feedback'])
+        self.assertIn('ratio_range｜图文比超范围；建议：缩图', saved['feedback'])
+        self.assertEqual(saved['feedback'].count('side_copy｜侧板正文过多'), 1)
+
+    def test_rejection_feedback_falls_back_and_caps_issues(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            folder = Path(temp)
+            error = ValueError('原始阻断')
+            self.assertEqual(rejection_feedback(error, folder), str(error))
+            for checks in ({'status': 'passed', 'issues': [{'scene': 'L01', 'code': 'x', 'detail': 'x'}]},
+                           {'status': 'blocked', 'issues': []}):
+                write(folder / 'storyboard-checks.json', checks)
+                self.assertEqual(rejection_feedback(error, folder), str(error))
+            write(folder / 'storyboard-checks.json', {'status': 'blocked', 'issues': [
+                {'scene': f'L{i:02d}', 'code': 'ratio_range', 'detail': f'错误{i}', 'adjustments': ['调整']}
+                for i in range(21)]})
+            feedback = rejection_feedback(error, folder)
+            self.assertEqual(feedback.count('｜ratio_range｜'), 20)
+            self.assertNotIn('错误20', feedback)
 
     def test_attach_images_reuses_attempt_cache_with_prior_missing_storyboard_p1(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:

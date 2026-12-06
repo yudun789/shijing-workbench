@@ -146,6 +146,29 @@ class StoryboardP1Tests(unittest.TestCase):
                 self.assertIn(str(count), failure['detail'])
                 self.assertEqual(failure['adjustments'], ['换全屏板', '拆成多张分镜', '顺序展示'])
 
+    def test_progressive_copy_checks_ratio_at_complete_layout_only(self):
+        self.document['jump_reviews']['join-60'] = {'status': 'continuous', 'observation': '相邻讲师画面连续'}
+        first = {**self.body, 'h': 200, 'reveal_at': 1}
+        second = {**self.body, 'id': 4, 'y': 280, 'h': 200, 'reveal_at': 2}
+        report = self.run_gate(columns=[self.board, first, second, self.teaching])
+        states = report['scene_checks'][0]['states']
+        self.assertEqual([state['frame'] for state in states], [0, 30, 60])
+        self.assertIsNone(states[0]['image_to_body'])
+        self.assertGreater(states[1]['image_to_body'], states[2]['ratio_target']['range'][1])
+        self.assertEqual(states[2]['image_to_body'], .75)
+        self.assertEqual(report['issues'], [])
+
+        narrow = [{**first, 'w': 400}, {**second, 'w': 400}]
+        with self.assertRaisesRegex(ValueError, '图文比'):
+            self.run_gate(columns=[self.board, *narrow, self.teaching])
+        issues = read(self.folder / 'storyboard-checks.json')['issues']
+        self.assertEqual([(issue['frame'], issue['code']) for issue in issues], [(60, 'ratio_range')])
+
+        with self.assertRaisesRegex(ValueError, '缺少可复核的图文比依据'):
+            self.run_gate(columns=[self.board, self.teaching])
+        issues = read(self.folder / 'storyboard-checks.json')['issues']
+        self.assertEqual([(issue['frame'], issue['code']) for issue in issues], [(0, 'ratio_basis')])
+
     def test_square_native_file_and_capacity_rejection(self):
         self.teaching['path'] = self.picture('square.png', (400, 400), 'white')
         self.spec['slot'] = [900, 80, 240, 160]

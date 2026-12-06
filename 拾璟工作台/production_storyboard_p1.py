@@ -298,7 +298,7 @@ def overlap(a, b):
     return min(a[0] + a[2], b[0] + b[2]) > max(a[0], b[0]) and min(a[1] + a[3], b[1] + b[3]) > max(a[1], b[1])
 
 
-def measure_state(row, layers, planned, frame, issues, sid):
+def measure_state(row, layers, planned, frame, issues, sid, *, check_ratio=True):
     from production_layered_design import layered_visual_mode
     mode = layered_visual_mode(layers)
     text = {layer['id']: clipped_box(layer) for layer in layers
@@ -329,10 +329,10 @@ def measure_state(row, layers, planned, frame, issues, sid):
     area = bounds_area([box for box in text.values() if box_area(box)])
     ratio = round(sum(map(box_area, boxes)) / area, 6) if count and area else None
     basis = row['ratio_targets'].get(f'{mode}/{count}')
-    if count and (not basis or ratio is None):
+    if check_ratio and count and (not basis or ratio is None):
         add_issue(issues, sid, frame, 'ratio_basis', '该版式、图数或无正文状态缺少可复核的图文比依据',
                   '补测同类样片', '换用有图文比实测依据的版式')
-    elif count and not basis['range'][0] <= ratio <= basis['range'][1]:
+    elif check_ratio and count and not basis['range'][0] <= ratio <= basis['range'][1]:
         low, high = basis['range']
         add_issue(issues, sid, frame, 'ratio_range', f'图文比 {ratio:.4f} 超出实测区间 {low:.4f}–{high:.4f}',
                   '放大图或删减文字' if ratio < low else '适量缩图或拆分镜',
@@ -537,7 +537,16 @@ def check_rendered(project, scenes, raw_rows, locked, submission, video, folder,
         timeline.update(state_layers)
         if visual_context is not None:
             visual_states.extend((scene, frame, layers) for frame,layers in state_layers.items())
-        measurements = [measure_state(row, value, planned, frame, issues, sid) for frame, value in state_layers.items()]
+        frames = list(state_layers)
+        change_frames = {change['frame'] for change in changes}
+        measurements = []
+        for i, frame in enumerate(frames):
+            value = state_layers[frame]
+            next_frame = frames[i + 1] if i + 1 < len(frames) else None
+            check_ratio = (next_frame is None or next_frame in change_frames
+                           or {layer['id'] for layer in teaching_layers(value)} !=
+                           {layer['id'] for layer in teaching_layers(state_layers[next_frame])})
+            measurements.append(measure_state(row, value, planned, frame, issues, sid, check_ratio=check_ratio))
         states[start] = measurements
         for image in planned.values():
             anchor_state = state_at(layers, changes, image['anchor_frame'], start)

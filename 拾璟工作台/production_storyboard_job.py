@@ -20,7 +20,7 @@ PLAN = """为这节课制作可编辑分镜。仅用文本消息直接返回单�
 配图数量与版式必须用项目带图统计、批准模板和规则决定。缺同类样片容量时用已有证据的版式或有教学理由的纯文字；不要编造阈值、色值证据、讲师姓名或批准。
 plan.scenes 与 draft.scenes 一一对应，从剪后 0 秒开始。每幕 plan 写 start_frame（30 帧时基）、visual_mode（full/side/presenter/full_presenter）、reason（是否配图的教学理由）、images，另填批准的 skeleton_id+skeleton_version 或 is_new_pattern:true+new_pattern_reason+new_pattern_evidence。人名条按 namebar_config 区分：teacher_asset 用本课专属单层，blank_shared_with_text 用公共无字条加上方原生姓名文字双层，并依据 namebar_reference 对齐位置与出入场。
 每幅教学图写 layer_id（draft 当前幕中从 1 开始的图层位置）、slot:[x,y,w,h]（整数）、origin（generated/courseware/photograph）、content、anchor（口播原句）、anchor_frame（剪后整数帧，图片此时可见）。anchor_frame 优先选 words 中该词播报的起帧；仅为覆盖跳帧时可选紧邻词元 15 帧内的换气点，且必须落在当前幕内。只要有教学配图，只有 slots.images 存在的骨架才可引用。其余必须标注新创版式，使用项目同类容量证据。generated 再写 composition，source 在 draft 里填 illustration:planned。已有课件／实拍写 source_asset 与 source_reference。讲师同屏的图写 role:main。
-plan.multi_image_decisions 是数组，每段多图填 scene_starts（连续幕起帧）、mode（full_screen/lecturer_sequential/split_scenes）、relationship（comparison/listing）、detail（normal/high）、reason。全屏同屏多图用互不重叠的等大槽位，每图 caption_layer_id 对应可见文字。比例须在该项目版式计数的实测区间内，教学图可见宽至少 288px。原生出图优先用 CLI 可产的 3:2、2:3 或 1:1 槽位。
+plan.multi_image_decisions 是数组，每段多图填 scene_starts（连续幕起帧）、mode（full_screen/lecturer_sequential/split_scenes）、relationship（comparison/listing）、detail（normal/high）、reason。全屏同屏多图用互不重叠的等大槽位，每图 caption_layer_id 对应可见文字。比例须在该项目版式计数的实测区间内，教学图可见宽至少 288px。原生出图优先用 CLI 可产的 3:2、2:3 或 1:1 槽位。比例（image_to_body = 教学图面积之和 ÷ 同幕全部正文与标签外接框面积，不是配图占画布面积比）须在该项目版式计数的实测区间内。side 侧板每幕最多 1 个 role:body 图层（简短一组正文提示，多行可合并在同一 body 图层内，多条较长要点应拆幕或换用 full 全屏板）。
 plan.jump_reviews 按输入 joins 的 ID 填 {status:confirmed/continuous/pending,observation,exception?}。用附带的相邻原片核对，比较人物在完整画面中的横纵位置。输入 known_jump_reviews 是与本轮粗剪指纹绑定的人工确认点。实际跳帧优先对齐全屏切换或可见的幕内变化，无覆盖时须有具体例外。pending 会阻断。不存在的接点不填。
 draft 另含 fonts（若有候选字体，title、body 必须选择输入中的有效 ID）。每幕 draft 填 start（start_frame/30）、title、sample_ref（使用实际输入参考编号）、visual_mode、layers。每层须有 kind（text/image/rect/person）、x,y,w,h,opacity。文字再含 role（title/body/label/package）、text,size,weight（100–900 数字，如 400/500/700）,color,align,line_height。图片给 source，包装只用输入 assets 中登记的标识。人物是 kind:person；用人物背景串讲，知识点用侧板或全屏。有背景板时用人物收束；若背景对应样片是讲师开场，则保留讲师开场；若配置了人名条（namebar_config 或 opening_namebar），首次讲师开场与整课结尾（最后一幕）讲师收束均须在讲师图层上方放置对应人名条。
 如需幕内变化，加 draft.scenes[].mid_changes:[{frame,trigger,description,layers:[{layer_id,after:{x,y,w,h,opacity 中参与变化的字段}}]}]。正文与口播先后须一致。未在口播中逐字出现的概括性分组小标题/标签，必须显式填写 reveal_at（秒），且不得晚于下方对应条目，避免自动词匹配造成实际出字倒序。分条出现的正文（body）与对应标签（label）也须显式填写相对本幕起点的 reveal_at，按阅读顺序（同行从左到右、多行自上而下）单调不减（同行左侧标签与右侧正文可填相同或递增秒数），避免正文留空退回短语自动匹配导致提前出字或倒序。所有 reveal_at 均为相对本幕起点 start 的秒数（从 0 开始，范围 0 至本幕时长减 1 帧，禁止填写整课绝对秒数）。不要做成整页截图或在设计稿内加转场。
@@ -444,6 +444,39 @@ def review_render(store, project, folder, context, manifest, route, feedback, pr
     return answer, visual
 
 
+def rejection_feedback(exc, folder):
+    checks_path = folder / 'storyboard-checks.json'
+    if not checks_path.is_file():
+        return str(exc)
+    try:
+        checks = read(checks_path)
+    except (OSError, ValueError):
+        return str(exc)
+    if not isinstance(checks, dict) or checks.get('status') != 'blocked' or not checks.get('issues'):
+        return str(exc)
+    scene_numbers = {row['scene_id']: i for i, row in enumerate(checks.get('scene_checks', []), 1)
+                     if isinstance(row, dict) and row.get('scene_id')}
+    details = []
+    seen = set()
+    for issue in checks['issues']:
+        if not isinstance(issue, dict):
+            continue
+        scene, code, detail = (issue.get(key) for key in ('scene', 'code', 'detail'))
+        key = (scene, code, detail)
+        if key in seen or not code or not detail:
+            continue
+        seen.add(key)
+        location = f'第 {scene_numbers[scene]} 幕（{scene}）' if scene in scene_numbers else (f'场景 {scene}' if scene else '全课')
+        if issue.get('frame') is not None:
+            location += f'，帧 {issue["frame"]}'
+        suggestions = issue.get('adjustments') or []
+        suggestion = f'；建议：{"、".join(suggestions)}' if suggestions else ''
+        details.append(f'{location}｜{code}｜{detail}{suggestion}')
+        if len(details) == 20:
+            break
+    return f'{exc}\n逐幕阻断明细：\n' + '\n'.join(details) if details else str(exc)
+
+
 def execute(service, job, project, lesson, work, progress):
     from production_layered_design import (lesson_timing, lock_session_image_plan, prepare, publish, render_session)
     store = service.store
@@ -489,7 +522,7 @@ def execute(service, job, project, lesson, work, progress):
         render_session(store, folder)
     except ValueError as exc:
         if target is None:
-            write(rejected, {'plan': plan, 'draft': draft, 'feedback': str(exc), 'stage': 'render_session'})
+            write(rejected, {'plan': plan, 'draft': draft, 'feedback': rejection_feedback(exc, folder), 'stage': 'render_session'})
         raise
     manifest = read(folder / 'manifest.json')
     progress('storyboard_review', '正在审核实际渲染和同课配图风格')
