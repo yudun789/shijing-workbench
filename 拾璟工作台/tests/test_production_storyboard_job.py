@@ -39,6 +39,44 @@ class StoryboardJobTests(unittest.TestCase):
                 self.assertNotIn('secret', summary)
                 self.assertNotIn('Traceback', summary)
 
+    def test_image_generation_guidance_precedes_cli_configuration_and_hides_unsafe_details(self):
+        detail = 'Codex CLI 生图未通过：Codex 生图未指明该会话中唯一提交的原图'
+        guidance = storyboard_failure_guidance(ValueError(detail))
+        self.assertEqual((guidance['code'], guidance['action_target']), ('image_generation', 'agent_settings'))
+        self.assertIn('分镜配图生成未通过', guidance['summary'])
+        self.assertIn('唯一提交的原图', guidance['summary'])
+        self.assertNotIn('设计 Agent 配置不可用', guidance['summary'])
+        for unsafe in (f'{detail}\nTraceback (most recent call last):', f'C:\\secret\\file.py {detail}'):
+            with self.subTest(unsafe=unsafe):
+                summary = storyboard_failure_guidance(ValueError(unsafe))['summary']
+                self.assertNotIn('唯一提交的原图', summary)
+                self.assertNotIn('secret', summary)
+                self.assertNotIn('Traceback', summary)
+
+    def test_historical_agent_config_image_failure_guidance_is_corrected_in_browser(self):
+        source = Path(__file__).parent.parent / 'web' / 'production.js'
+        script = source.read_text(encoding='utf-8')
+        start = script.index('function storyboardFailureGuidance(job){')
+        end = script.index('\nfunction goToGuidanceTarget', start)
+        detail = 'Codex CLI 生图未通过：Codex 生图未指明该会话中唯一提交的原图'
+        saved = {'code': 'agent_config', 'summary': '设计 Agent 配置不可用，请检查 Agent 设置。',
+                 'action_label': '前往 Agent 设置', 'action_target': 'agent_settings'}
+        jobs = [{'raw_error': detail, 'failure_guidance': saved},
+                {'raw_error': 'Codex 生图未指明该会话中唯一提交的原图'},
+                {'raw_error': f'C:\\secret\\file.py {detail}', 'failure_guidance': saved},
+                {'raw_error': f'{detail}\nTraceback (most recent call last):', 'failure_guidance': saved}]
+        node = script[start:end] + '\nprocess.stdout.write(JSON.stringify(' + json.dumps(jobs, ensure_ascii=False) + '.map(storyboardFailureGuidance)))'
+        completed = subprocess.run(['node', '-e', node], capture_output=True, text=True, check=True)
+        guidance = json.loads(completed.stdout)
+        for row in guidance[:2]:
+            self.assertEqual((row['code'], row['action_target']), ('image_generation', 'agent_settings'))
+            self.assertIn('分镜配图生成未通过', row['summary'])
+            self.assertNotIn('设计 Agent 配置不可用', row['summary'])
+        for row in guidance[2:]:
+            self.assertNotIn('唯一提交的原图', row['summary'])
+            self.assertNotIn('secret', row['summary'])
+            self.assertNotIn('Traceback', row['summary'])
+
     def test_historical_cuts_guidance_uses_clean_raw_validation_detail(self):
         source = Path(__file__).parent.parent / 'web' / 'production.js'
         script = source.read_text(encoding='utf-8')
@@ -257,6 +295,22 @@ class StoryboardJobTests(unittest.TestCase):
                 generated_image(events, filename, root)
             target = root / session / filename
             target.parent.mkdir()
+            target.write_bytes(b'inside')
+            self.assertEqual(generated_image(events, filename, root), (session, target.resolve()))
+
+    def test_cli_recovery_accepts_call_name_only_inside_reported_session(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as folder:
+            root = Path(folder)
+            session = '47f161c9-619b-4201-a9f9-671e2e8ef3cc'
+            filename = 'call_YhbX4StVEjxjYDgu1e1xnbhI.png'
+            events = [{'type': 'thread.started', 'thread_id': session}]
+            (root / filename).write_bytes(b'outside')
+            with self.assertRaisesRegex(ValueError, '不在本次会话'):
+                generated_image(events, filename, root)
+            target = root / session / filename
+            target.parent.mkdir()
+            with self.assertRaisesRegex(ValueError, '不在本次会话'):
+                generated_image(events, filename, root)
             target.write_bytes(b'inside')
             self.assertEqual(generated_image(events, filename, root), (session, target.resolve()))
 

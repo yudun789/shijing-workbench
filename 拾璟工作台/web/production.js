@@ -32,6 +32,10 @@ function storyboardFailureGuidance(job){
   const fallback={code:'unknown',summary:'设计稿生成未完成，请检查本课设计稿和任务设置后重试。',action_label:'前往剪辑与文稿',action_target:'cuts'};
   if(/(?:Traceback|\b[A-Za-z_][\w.]*(?:Error|Exception)\s*:|[/\\:\r\n\x00-\x1f])/i.test(source))return fallback;
   if(cleanDetail(source)&&/(?:第\s*\d+\s*幕|实际出字倒序|出场顺序|reveal_at)/.test(source))return {code:'unknown',summary:`设计稿校验未通过：${source}。请检查本课设计稿和任务设置后重试。`,action_label:'前往剪辑与文稿',action_target:'cuts'};
+  if(cleanDetail(source)&&/(?:生图未通过|Codex 生图)/.test(source)){
+   const reason=source.includes('生图未通过')?source.split('生图未通过',2)[1].replace(/^[： ；]+/,''):source;
+   return {code:'image_generation',summary:`分镜配图生成未通过${reason?'：'+reason:''}。请检查生图设置后重试。`,action_label:'前往 Agent 设置',action_target:'agent_settings'};
+  }
  if(saved?.code==='unknown'&&cleanDetail(source)&&targets.includes(saved.action_target))return {...saved,summary:`设计稿校验未通过：${source}。请检查本课设计稿和任务设置后重试。`};
   if(saved&&targets.includes(saved.action_target)&&typeof saved.summary==='string'&&!/(?:Traceback|\b[A-Za-z_][\w.]*(?:Error|Exception)\s*:|[/\\:\r\n\x00-\x1f])/i.test(saved.summary))return saved;
  if(/项目皮肤|配图风格/.test(source))return {code:'skin_unapproved',summary:'项目皮肤或配图风格尚未批准，请先到项目皮肤确认。',action_label:'前往项目皮肤',action_target:'project_skin'};

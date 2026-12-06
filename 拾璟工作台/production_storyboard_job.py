@@ -60,6 +60,10 @@ def storyboard_failure_guidance(error, has_existing_design=False):
         code, summary, label, target = ('unknown', f'设计稿校验未通过：{detail}。请检查本课设计稿和任务设置后重试。',
                                         '查看设计稿' if has_existing_design else '前往剪辑与文稿',
                                         'design' if has_existing_design else 'cuts')
+    elif clean_detail and ('生图未通过' in detail or 'Codex 生图' in detail):
+        image_reason = detail.split('生图未通过', 1)[-1].lstrip('： ；') if '生图未通过' in detail else detail
+        summary = '分镜配图生成未通过' + (f'：{image_reason}' if image_reason else '') + '。请检查生图设置后重试。'
+        code, label, target = 'image_generation', '前往 Agent 设置', 'agent_settings'
     elif '项目配图风格尚未批准' in source or '项目皮肤' in source:
         code, summary, label, target = ('skin_unapproved', '项目皮肤或配图风格尚未批准，请先到项目皮肤确认。',
                                         '前往项目皮肤', 'project_skin')

@@ -23,7 +23,7 @@ def generated_image(events, answer, generated_root):
     session, = threads
     if not isinstance(session, str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', session):
         raise ValueError('Codex 生图会话 ID 无效')
-    names = set(re.findall(r'\bexec-[0-9a-f-]{36}\.png\b', answer, re.I))
+    names = set(re.findall(r'\b(?:exec-[0-9a-f-]{36}|call_[0-9A-Za-z_-]{8,64})\.png\b', answer, re.I))
     root = Path(generated_root).resolve()
     session_root = (root / session).resolve()
     if len(names) != 1 or session_root.parent != root:
