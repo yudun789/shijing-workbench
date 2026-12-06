@@ -161,7 +161,7 @@ def measure_head(layer, rendered):
 
 
 def check_states(project, entries, context, folder, capture, issues):
-    from production_layered_design import layered_visual_mode
+    from production_layered_design import layered_visual_mode, source_role
     from production_storyboard_p1 import add_issue, file_sha, frame_evidence, teaching_layers
 
     root = folder / 'visual-proof'
@@ -192,7 +192,10 @@ def check_states(project, entries, context, folder, capture, issues):
                 for layer in layers:
                     if layer['kind'] == 'text':
                         continue
-                    if layer['kind'] == 'person' or layer['id'] in actual_teaching:
+                    if (layer['kind'] == 'person' or layer['id'] in actual_teaching
+                            or (layer.get('kind') == 'image' and layer.get('path')
+                                and (source_role(layer.get('source')) in {'namebar', 'teacher_namebar'}
+                                     or layer.get('namebar_role') == 'bar'))):
                         layer = {**layer, 'path': neutral_picture(layer['path'], profile['palette'][0], root)}
                     packaging.append(layer)
                 view = {'id': f'{sid}-f{frame}-skin', 'plan': {'layers': packaging, 'scene': {'start':frame/30}}}

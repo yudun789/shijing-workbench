@@ -4,7 +4,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from production_storyboard_visual import measure_head, measure_skin, projected_top, sample_skin
+from production_storyboard_visual import check_states, measure_head, measure_skin, projected_top, sample_skin
 from production_storyboard_p1 import verify_evidence
 
 
@@ -35,6 +35,72 @@ class StoryboardVisualTests(unittest.TestCase):
             rgba.putalpha(alpha)
             rgba.save(path)
         return path
+
+    def _check_skin_layer(self, layer):
+        background = self.colors('skin-reference.png', '#ADC8DB')
+        bar = self.folder / 'bar.png'
+        overlay = Image.new('RGBA', (1920, 1080), (0, 0, 0, 0))
+        ImageDraw.Draw(overlay).rectangle((400, 400, 1519, 649), fill='#93132C')
+        overlay.save(bar)
+        layer = {**layer, 'id': 2, 'x': 400, 'y': 400, 'w': 1120, 'h': 250}
+        if layer.get('path') is True:
+            layer['path'] = str(bar)
+        scene = {'id': 'scene-1', 'plan': {'sample_ref': 'reference-1'}}
+        base = {'id': 1, 'kind': 'image', 'source': 'full:registered', 'path': str(background)}
+        context = {'sample_frames': [{'id': 'reference-1', 'mode': 'full',
+                                      'path': str(background), 'second': 0}]}
+        issues = []
+        captured = []
+
+        def capture(project, views, root):
+            for view in views:
+                canvas = Image.new('RGBA', (1920, 1080), '#ADC8DB')
+                for item in view['plan']['layers'][1:]:
+                    if item['kind'] == 'image' and item.get('path'):
+                        with Image.open(item['path']) as picture:
+                            canvas = Image.alpha_composite(canvas, picture.convert('RGBA'))
+                    elif item['kind'] == 'rect':
+                        ImageDraw.Draw(canvas).rectangle((400, 400, 1519, 649), fill=item['color'])
+                output = root / f"{view['id']}.png"
+                canvas.convert('RGB').save(output)
+                view['plan']['composition_preview'] = {'path': str(output)}
+                captured.append(view['plan']['layers'][1])
+
+        report = check_states({}, [(scene, 0, [base, layer])], context, self.folder, capture, issues)
+        return report['scene-1'][0], issues, captured[0], bar
+
+    def test_registered_namebar_images_are_neutralized_without_losing_alpha(self):
+        for layer in ({'kind': 'image', 'source': 'teacher_namebar:registered', 'path': True},
+                      {'kind': 'image', 'source': 'namebar:registered', 'path': True},
+                      {'kind': 'image', 'source': 'other:registered', 'namebar_role': 'bar', 'path': True}):
+            with self.subTest(layer=layer):
+                result, issues, rendered_layer, original = self._check_skin_layer(layer)
+                self.assertNotEqual(rendered_layer['path'], str(original))
+                with Image.open(rendered_layer['path']) as neutral:
+                    self.assertEqual(neutral.getpixel((0, 0))[3], 0)
+                    self.assertEqual(neutral.getpixel((500, 500))[3], 255)
+                self.assertTrue(result['dark_passed'])
+                self.assertTrue(result['palette_passed'])
+                self.assertFalse(any(issue['code'] in {'skin_palette', 'skin_dark_area'} for issue in issues))
+
+    def test_other_image_and_rect_packaging_still_fail_skin_checks(self):
+        for layer in ({'kind': 'image', 'source': 'other:registered', 'path': True},
+                      {'kind': 'rect', 'source': 'namebar:registered', 'namebar_role': 'bar', 'color': '#93132C'}):
+            with self.subTest(layer=layer):
+                result, issues, rendered_layer, original = self._check_skin_layer(layer)
+                if layer['kind'] == 'image':
+                    self.assertEqual(rendered_layer['path'], str(original))
+                self.assertFalse(result['dark_passed'])
+                self.assertFalse(result['palette_passed'])
+                self.assertEqual({issue['code'] for issue in issues}, {'skin_palette', 'skin_dark_area'})
+
+    def test_namebar_without_path_is_not_neutralized(self):
+        result, issues, rendered_layer, _ = self._check_skin_layer(
+            {'kind': 'image', 'source': 'teacher_namebar:registered'})
+        self.assertNotIn('path', rendered_layer)
+        self.assertTrue(result['dark_passed'])
+        self.assertTrue(result['palette_passed'])
+        self.assertEqual(issues, [])
 
     def test_sample_derived_area_allows_a_small_accent_and_blocks_a_large_fill(self):
         sample = self.colors('reference.png', '#A0BDD2', 10)

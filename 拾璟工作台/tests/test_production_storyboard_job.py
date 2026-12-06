@@ -32,6 +32,11 @@ class StoryboardJobTests(unittest.TestCase):
         self.assertIn('side 侧板每幕最多 1 个 role:body 图层', prompt)
         self.assertIn('多行可合并在同一 body 图层内', prompt)
 
+    def test_plan_warns_against_repeated_dark_fills(self):
+        prompt = agent_instruction('storyboard_plan')
+        self.assertIn('勿用大面积深色替代', prompt)
+        self.assertIn('多个并列标签或卡片避免批量填充深色实底，以免渲染深底占比超标', prompt)
+
     def _reveal_precheck_inputs(self, kind='text', value=9.5):
         layer = {'kind': kind, 'x': 0, 'y': 0, 'w': 100, 'h': 100, 'reveal_at': value}
         if kind == 'text':
@@ -189,6 +194,47 @@ class StoryboardJobTests(unittest.TestCase):
             self.assertNotIn('实际出字倒序', row['summary'])
             self.assertNotIn('secret', row['summary'])
             self.assertNotIn('Traceback', row['summary'])
+
+    def test_render_skin_guidance_precedes_sample_missing_and_redacts_unsafe_details(self):
+        detail = '渲染包装偏离同类样片的实读配色。逐点记录见 storyboard-checks.json'
+        guidance = storyboard_failure_guidance(ValueError(detail))
+        self.assertEqual(guidance['code'], 'unknown')
+        self.assertIn(detail, guidance['summary'])
+        self.assertNotIn('项目样片或模板依据需要补齐', guidance['summary'])
+        for unsafe in (f'C:\\secret\\file.py {detail}', f'{detail}\nTraceback (most recent call last):'):
+            with self.subTest(unsafe=unsafe):
+                summary = storyboard_failure_guidance(ValueError(unsafe))['summary']
+                self.assertNotIn(detail, summary)
+                self.assertNotIn('secret', summary)
+                self.assertNotIn('Traceback', summary)
+        missing = storyboard_failure_guidance(ValueError('缺少项目样片，请先补齐'))
+        self.assertEqual(missing['code'], 'sample_missing')
+
+    def test_browser_corrects_historical_sample_missing_for_render_skin(self):
+        source = Path(__file__).parent.parent / 'web' / 'production.js'
+        script = source.read_text(encoding='utf-8')
+        start = script.index('function storyboardFailureGuidance(job){')
+        end = script.index('\nfunction goToGuidanceTarget', start)
+        detail = '渲染包装偏离同类样片的实读配色。逐点记录见 storyboard-checks.json'
+        saved = {'code': 'sample_missing', 'summary': '项目样片或模板依据需要补齐，请检查两层模板库。',
+                 'action_label': '前往两层模板库', 'action_target': 'template_library'}
+        jobs = [{'raw_error': detail, 'failure_guidance': saved},
+                {'raw_error': detail},
+                {'raw_error': f'C:\\secret\\file.py {detail}', 'failure_guidance': saved},
+                {'raw_error': f'{detail}\nTraceback (most recent call last):', 'failure_guidance': saved},
+                {'raw_error': '缺少项目样片，请先补齐'}]
+        node = script[start:end] + '\nprocess.stdout.write(JSON.stringify(' + json.dumps(jobs, ensure_ascii=False) + '.map(storyboardFailureGuidance)))'
+        completed = subprocess.run(['node', '-e', node], capture_output=True, text=True, check=True)
+        guidance = json.loads(completed.stdout)
+        for row in guidance[:2]:
+            self.assertEqual(row['code'], 'unknown')
+            self.assertIn(detail, row['summary'])
+            self.assertNotIn('项目样片或模板依据需要补齐', row['summary'])
+        for row in guidance[2:4]:
+            self.assertNotIn(detail, row['summary'])
+            self.assertNotIn('secret', row['summary'])
+            self.assertNotIn('Traceback', row['summary'])
+        self.assertEqual(guidance[4]['code'], 'sample_missing')
 
     def _execute_at_stage(self, failing_stage=None, checks=None):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
