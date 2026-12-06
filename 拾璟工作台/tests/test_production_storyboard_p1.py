@@ -104,6 +104,54 @@ class StoryboardP1Tests(unittest.TestCase):
                                   {'plan_digest': locked['digest'], 'image_receipts': {self.teaching['source']: receipt}},
                                   self.image, self.folder, capture)
 
+    def test_full_to_presenter_scene_switch_covers_confirmed_jump(self):
+        self.document={'scenes':[self.row,{'start_frame':60,'visual_mode':'presenter',
+                                         'reason':'结尾由讲师直接说明，无需配图','images':[],
+                                         'is_new_pattern':True,'new_pattern_reason':'讲师收尾',
+                                         'new_pattern_evidence':'样片讲师画面'}],
+                       'jump_reviews':{'join-60':{'status':'confirmed','observation':'讲师位置跳动'}}}
+        locked=self.lock()
+        scenes=[{'id':'full','plan':{'scene':{'start':0,'end':2},'visual_mode':'full',
+                'layers':[self.board,self.body,self.teaching], 'composition_preview':{'path':self.full}}},
+                {'id':'presenter','plan':{'scene':{'start':2,'end':4},'visual_mode':'presenter',
+                'layers':[layer('person',10,0,0,1920,1080,source='person',path=self.full)],
+                'composition_preview':{'path':self.full}}}]
+        receipt={'image_sha256':file_sha(self.image),'backend':'fixture','model':'fixture',
+                 'execution_ref':'fixture','prompt_sha256':locked['scenes'][0]['images'][0]['prompt_sha256']}
+        source={'before':{'path':self.image,'sha256':file_sha(self.image)},
+                'after':{'path':self.full,'sha256':file_sha(self.full)}}
+        with patch('production_storyboard_p1.source_join_evidence',return_value={'join-60':source}):
+            report=check_rendered({},scenes,[{'mid_changes':[]},{'mid_changes':[]}],locked,
+                                  {'plan_digest':locked['digest'],
+                                   'image_receipts':{self.teaching['source']:receipt}},
+                                  self.image,self.folder,lambda *args:None)
+        self.assertEqual(report['issues'],[])
+        self.assertEqual(report['jump_cut_coverage'][0]['method'],'scene_switch')
+        self.assertEqual(report['jump_cut_coverage'][0]['aligned_frame'],60)
+
+    def test_nonfull_scene_switch_still_rejects_uncovered_jump(self):
+        self.document={'scenes':[{'start_frame':0,'visual_mode':'presenter','images':[],
+                                  'reason':'讲师引入概念','is_new_pattern':True,
+                                  'new_pattern_reason':'讲师说明','new_pattern_evidence':'样片讲师画面'},
+                                 {'start_frame':60,'visual_mode':'presenter','images':[],
+                                  'reason':'讲师继续说明','is_new_pattern':True,
+                                  'new_pattern_reason':'讲师说明','new_pattern_evidence':'样片讲师画面'}],
+                       'jump_reviews':{'join-60':{'status':'confirmed','observation':'讲师位置跳动'}}}
+        locked=self.lock()
+        person=layer('person',1,0,0,1920,1080,source='person',path=self.full)
+        scenes=[{'id':str(i),'plan':{'scene':{'start':start,'end':end},
+                                    'visual_mode':'presenter','layers':[person],
+                                    'composition_preview':{'path':self.full}}}
+                for i,(start,end) in enumerate(((0,2),(2,4)))]
+        source={'before':{'path':self.image,'sha256':file_sha(self.image)},
+                'after':{'path':self.full,'sha256':file_sha(self.full)}}
+        with patch('production_storyboard_p1.source_join_evidence',return_value={'join-60':source}):
+            with self.assertRaisesRegex(ValueError,'无有效覆盖'):
+                check_rendered({},scenes,[{'mid_changes':[]},{'mid_changes':[]}],locked,
+                               {'plan_digest':locked['digest'],'image_receipts':{}},
+                               self.image,self.folder,lambda *args:None)
+        self.assertEqual(read(self.folder/'storyboard-checks.json')['issues'][0]['code'],'uncovered_jump')
+
     def test_three_prompt_parts_approved_style_and_measured_basis(self):
         plan = self.lock()
         self.assertEqual(plan['capacity_basis']['groups']['full/1']['range'], [.75, .75])

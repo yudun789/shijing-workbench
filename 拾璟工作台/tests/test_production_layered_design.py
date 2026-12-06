@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw
 
 from decision_engine import render_plan_svg
 from decision_service import write_json
-from production_layered_design import basis, session_root, prepare, render_session, sample_style_rows, validate_layers, validate_spoken_order, validate_effective_reveal_order, reading_order_text_layers, checked_layer, checked_weight, presenter_png, preview_keying_fallback, sample_green_screen_color
+from production_layered_design import basis, session_root, prepare, library_sample_frames, render_session, sample_style_rows, validate_layers, validate_spoken_order, validate_effective_reveal_order, reading_order_text_layers, checked_layer, checked_weight, presenter_png, preview_keying_fallback, sample_green_screen_color
 from production_media import fingerprint
 from production_service import ProductionService
 from production_store import current_design_signature, scene_signature
@@ -187,6 +187,91 @@ class LayeredDesignTests(unittest.TestCase):
             png=previews/(s['id']+('-'+signature[:16] if versioned else '')+'.png')
             Image.new('RGB',(64,36),'white').save(png)
             s['plan']['composition_preview']={'path':str(png),'scene_signature':signature}
+
+    def test_v2_library_frames_retain_observed_modes_and_visual_peers(self):
+        from atomic_json import read
+        from production_storyboard_visual import check_states
+        from production_template_library import evidence_folder, project_file
+
+        root=evidence_folder(self.store,self.project['id'],'sample-one')
+        root.mkdir(parents=True)
+        fallback=root/'style-full.png'
+        Image.new('RGB',(64,36),'white').save(fallback)
+        write_json(root/'input-evidence.json',{'frames':[
+            {'sha256':'side-sha','path':str(self.source)},
+            {'sha256':'missing-sha','path':str(root/'missing.png')}]})
+        write_json(project_file(self.store,self.project['id']),{'samples':{'sample-one':{
+            'observations':[
+                {'mode':'side','second':1,'frame_sha256':'side-sha'},
+                {'mode':'full','second':2,'frame_sha256':'full-sha'},
+                {'mode':'  ','second':3,'frame_sha256':'side-sha'},
+                {'mode':'full','second':4,'frame_sha256':'missing-sha'}],
+            'style_evidence':[{'frame_sha256':'full-sha','frame':fallback.name}]}}})
+        expected=[{'mode':'side','second':1,'path':str(self.source)},
+                  {'mode':'full','second':2,'path':str(fallback)}]
+        self.assertEqual(library_sample_frames(self.store,self.project),expected)
+        with patch('production_layered_design.lesson_timing',return_value=self.timing),patch(
+            'production_layered_design.session_assets',return_value=({'full':self.source,'side':self.source},[])
+        ),patch('project_sample_rules.extract_sample_frames',side_effect=AssertionError('V2 frames must be used')):
+            session=prepare(self.store,self.project,self.lesson)
+        context=read(Path(session['folder'])/'lesson-context.json')
+        refs=context['sample_frames']
+        self.assertEqual([(r['mode'],r['second'],r['path']) for r in refs],
+                         [('side',1,str(self.source)),('full',2,str(fallback))])
+        entries=[({'id':'side','plan':{'sample_ref':refs[0]['id']}},0,[
+                     {'id':1,'kind':'image','source':'side','path':str(self.source)},
+                     {'id':2,'kind':'person','path':str(self.source)}]),
+                 ({'id':'full','plan':{'sample_ref':refs[1]['id']}},30,[
+                     {'id':3,'kind':'image','source':'full','path':str(self.source)}])]
+        def capture(project,views,folder):
+            for view in views:
+                path=folder/(view['id']+'.png')
+                Image.new('RGB',(1920,1080),'white').save(path)
+                view['plan']['composition_preview']={'path':str(path)}
+        issues=[]
+        with patch('production_storyboard_visual.measure_head',return_value={'status':'passed'}):
+            report=check_states(self.project,entries,context,self.folder,capture,issues)
+        self.assertEqual(issues,[])
+        self.assertEqual([report[key][0]['profile']['sample_id'] for key in ('side','full')],
+                         [refs[0]['id'],refs[1]['id']])
+
+    def test_v2_library_frames_safely_fall_back_when_evidence_is_missing_or_damaged(self):
+        from production_template_library import evidence_folder, project_file
+
+        library=project_file(self.store,self.project['id'])
+        self.assertEqual(library_sample_frames(None,self.project),[])
+        self.assertEqual(library_sample_frames(self.store,self.project),[])
+        library.parent.mkdir(parents=True,exist_ok=True)
+        library.write_text('{bad json',encoding='utf-8')
+        self.assertEqual(library_sample_frames(self.store,self.project),[])
+        write_json(library,{'samples':{'sample-one':{
+            'observations':[{'mode':'side','second':1,'frame_sha256':'side-sha'}]}}})
+        self.assertEqual(library_sample_frames(self.store,self.project),[])
+        evidence=evidence_folder(self.store,self.project['id'],'sample-one')/'input-evidence.json'
+        evidence.parent.mkdir(parents=True,exist_ok=True)
+        evidence.write_text('{bad json',encoding='utf-8')
+        self.assertEqual(library_sample_frames(self.store,self.project),[])
+        write_json(evidence,{'frames':[{'sha256':'side-sha','path':str(self.source)}]})
+        self.assertEqual(library_sample_frames(self.store,self.project),
+                         [{'mode':'side','second':1,'path':str(self.source)}])
+
+    def test_v2_library_without_observations_uses_legacy_frame_extraction(self):
+        from atomic_json import read
+        from production_template_library import evidence_folder, project_file
+
+        root=evidence_folder(self.store,self.project['id'],'sample-one')
+        root.mkdir(parents=True)
+        write_json(root/'input-evidence.json',{'frames':[{'sha256':'side-sha','path':str(self.source)}]})
+        write_json(project_file(self.store,self.project['id']),{'samples':{'sample-one':{'observations':[]}}})
+        with patch('production_layered_design.lesson_timing',return_value=self.timing),patch(
+            'production_layered_design.session_assets',return_value=({'full':self.source},[])
+        ),patch('production_media.probe',return_value={'duration':10}),patch(
+            'project_sample_rules.extract_sample_frames',return_value=[{'second':2,'frame':{'path':str(self.source)}}]
+        ) as extract:
+            session=prepare(self.store,self.project,self.lesson)
+        extract.assert_called_once()
+        self.assertEqual(read(Path(session['folder'])/'lesson-context.json')['sample_frames'],
+                         [{'id':'S01','second':2,'path':str(self.source)}])
 
     def test_manual_session_publishes_same_native_layers_and_supports_edit_and_undo(self):
         assets={'full':self.source}

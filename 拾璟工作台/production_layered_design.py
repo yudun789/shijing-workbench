@@ -379,6 +379,71 @@ def include_library_context(project,lesson,context):
             context['assets'][item['source']]=item['path']
 
 
+def library_sample_frames(store,project):
+    if store is None or not isinstance(project,dict) or not project.get('id'):
+        return []
+    from production_template_library import evidence_folder, project_library
+
+    try:
+        library=project_library(store,project['id'])
+    except (OSError,ValueError,KeyError,TypeError):
+        return []
+    samples=library.get('samples') if isinstance(library,dict) else None
+    if not isinstance(samples,dict):
+        return []
+    refs=[]
+    for sample_id,sample in samples.items():
+        if not isinstance(sample_id,str) or not isinstance(sample,dict):
+            continue
+        try:
+            folder=evidence_folder(store,project['id'],sample_id)
+            evidence=read_json(folder/'input-evidence.json')
+        except (OSError,ValueError,KeyError,TypeError):
+            continue
+        frames=evidence.get('frames') if isinstance(evidence,dict) else None
+        if not isinstance(frames,list):
+            continue
+        paths={}
+        for frame in frames:
+            if not isinstance(frame,dict) or not isinstance(frame.get('sha256'),str):
+                continue
+            value=frame.get('path')
+            if not isinstance(value,str) or not value:
+                continue
+            path=Path(value)
+            if not path.is_absolute():
+                path=folder/path
+            try:
+                if path.is_file():
+                    paths[frame['sha256']]=path
+            except OSError:
+                continue
+        styles=sample.get('style_evidence',[])
+        for style in styles if isinstance(styles,list) else []:
+            if not isinstance(style,dict) or not isinstance(style.get('frame_sha256'),str):
+                continue
+            name=style.get('frame')
+            if isinstance(name,str) and name and Path(name).name==name:
+                path=folder/name
+                try:
+                    if path.is_file():
+                        paths.setdefault(style['frame_sha256'],path)
+                except OSError:
+                    continue
+        observations=sample.get('observations',[])
+        for obs in observations if isinstance(observations,list) else []:
+            if not isinstance(obs,dict):
+                continue
+            mode=obs.get('mode')
+            frame_sha=obs.get('frame_sha256')
+            path=paths.get(frame_sha) if isinstance(frame_sha,str) else None
+            if isinstance(mode,str) and mode.strip() and path is not None:
+                second=obs.get('second',0)
+                refs.append({'mode':mode,'second':second if type(second) in (int,float) and isfinite(second) else 0,
+                             'path':str(path)})
+    return refs
+
+
 def prepare(store,project,lesson,according_to_ppt=False,session_id=None,feedback=None,storyboard_job=None):
     from project_sample_rules import current,extract_sample_frames
     from production_media import probe
@@ -405,6 +470,8 @@ def prepare(store,project,lesson,according_to_ppt=False,session_id=None,feedback
     report=current(project) or {}
     refs=[{'mode':f['mode'],'second':f['second'],'path':f['frame']['path']}
           for f in report.get('frames',[]) if Path(f['frame']['path']).is_file()]
+    if not refs:
+        refs=library_sample_frames(store,project)
     if not refs:
         sample=project['shared']['sample']['path']
         frames=folder.parents[1]/'sample-frames'/digest(source_key(project))[:16]

@@ -613,7 +613,7 @@ def check_rendered(project, scenes, raw_rows, locked, submission, video, folder,
         if status == 'confirmed':
             if not visible_difference(sources[join['id']]['before'], sources[join['id']]['after']):
                 add_issue(issues, None, frame, 'jump_evidence', '已确认跳帧的实际相邻画面完全相同，请重新核对时间点')
-            if full_cover(after):
+            if full_cover(before) or full_cover(after):
                 method = 'scene_switch' if frame in scene_starts and before != after else 'full_screen_cover'
             elif frame in effective_changes:
                 method = 'rendered_mid_change'
