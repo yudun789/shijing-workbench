@@ -627,7 +627,7 @@ def require_current(store, project, lesson):
         check_snapshot(store.directory, project, lesson, saved, context.get('production_rules'))
         locked = session_image_plan(store, project, lesson, lesson_timing(lesson), folder)
         from production_layered_design import library_digest, packaging_digest
-        if saved.get('library_digest') != library_digest(project, lesson) or saved.get('packaging_digest') != packaging_digest(project):
+        if saved.get('library_digest') != library_digest(project, lesson) or saved.get('packaging_digest') != packaging_digest(project, lesson):
             raise ValueError('项目素材或包装已更新，请重算设计稿')
         if (proof.get('status') != 'passed' or receipt['manifest_digest'] != manifest['digest'] or
                 digest({key: manifest[key] for key in ('session', 'scenes', 'storyboard_p1')}) != manifest['digest']

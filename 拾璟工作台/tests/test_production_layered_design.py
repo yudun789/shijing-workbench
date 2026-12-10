@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw
 
 from decision_engine import digest, render_plan_svg
 from decision_service import write_json
-from production_layered_design import basis, session_root, prepare, library_sample_frames, render_session, sample_style_rows, validate_layers, validate_spoken_order, validate_effective_reveal_order, reading_order_text_layers, checked_layer, checked_weight, presenter_png, preview_keying_fallback, sample_green_screen_color, replacements, is_packaging_source
+from production_layered_design import basis, session_root, prepare, library_sample_frames, render_session, sample_style_rows, validate_layers, validate_spoken_order, validate_effective_reveal_order, reading_order_text_layers, checked_layer, checked_weight, presenter_png, preview_keying_fallback, sample_green_screen_color, replacements, is_packaging_source, packaging_digest
 from production_libraries import library_digest
 from production_media import fingerprint
 from production_service import ProductionService
@@ -258,6 +258,35 @@ class LayeredDesignTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'当前有退改重算任务'):
             self.service.upload_layer_image(self.project['id'],self.lesson['id'],scene['id'],1,
                 'blocked.png',image.getvalue(),latest['revision'],scene_signature(scene))
+
+    def test_require_current_tracks_lesson_teacher_namebar_packaging(self):
+        namebar={'path':str(self.source),'fingerprint':fingerprint(self.source),
+                 'contains_name_verified':True}
+        self.lesson['assets']['teacher_namebar']=namebar
+        self.assertNotEqual(packaging_digest(self.project),packaging_digest(self.project,self.lesson))
+        draft={'scenes':[]}
+        write_json(self.folder/'draft.json',draft)
+        write_json(self.folder/'session.json',{
+            'library_digest':library_digest(self.project,self.lesson),
+            'packaging_digest':packaging_digest(self.project,self.lesson)})
+        proof={'status':'passed','plan_digest':'locked','draft_digest':digest(draft)}
+        manifest={'session':{},'scenes':[],'storyboard_p1':proof}
+        manifest['digest']=digest(manifest)
+        write_json(self.folder/'manifest.json',manifest)
+        self.lesson['layered_design']={'folder':str(self.folder),'storyboard_review':{
+            'manifest_digest':manifest['digest'],
+            'design_signature':current_design_signature(self.lesson),
+            'visual':{'items':[]}}}
+        with ExitStack() as stack:
+            stack.enter_context(patch('production_layered_design.checked_context',return_value={'production_rules':{}}))
+            stack.enter_context(patch('production_design_rules.check_snapshot'))
+            stack.enter_context(patch('production_layered_design.lesson_timing',return_value={}))
+            stack.enter_context(patch('production_layered_design.session_image_plan',return_value={'digest':'locked'}))
+            stack.enter_context(patch('production_storyboard_job.verify_evidence'))
+            require_current(self.store,self.project,self.lesson)
+            namebar['fingerprint']='changed-fingerprint'
+            with self.assertRaisesRegex(ValueError,'^项目素材或包装已更新，请重算设计稿$'):
+                require_current(self.store,self.project,self.lesson)
 
     def test_storyboard_manual_signature_keeps_file_evidence_checks(self):
         scene=self.storyboard_manual_fixture()
