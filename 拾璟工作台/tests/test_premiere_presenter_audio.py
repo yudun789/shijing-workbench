@@ -13,7 +13,8 @@ from production_media import fingerprint
 from production_nle import layered_video_tracks
 from production_premiere_layers import CHAIN, CLIP_ITEMS, frame_ticks, index, read_project, ref, write_project
 from production_premiere_offline import (NativeTimeline, canonical_media_name, media_display_names,
-                                         produce_offline, serialized_key_color, verify_native_timeline)
+                                         offline_presenter_keying, produce_offline,
+                                         serialized_key_color, verify_native_timeline)
 from production_premiere_layers import verify_unframed_presenters
 from production_premiere_masks import frame_geometry
 from production_store import current_design_signature
@@ -372,6 +373,76 @@ class PresenterAudioTests(unittest.TestCase):
         self.assertEqual(len(report['unframed_presenters']),1)
         self.assertEqual(report['unframed_presenters'][0]['key']['color'],'0x12AB34')
         self.assertTrue(Path(artifact['path']).is_file())
+
+    def test_offline_samples_median_and_writes_keying_report(self):
+        lesson,plan=self.presenter_case()
+        layer=lesson['scenes'][0]['plan']['layers'][0]
+        del layer['keying']
+        lesson['assets']={'main_video':{'path':plan['files'][0]['path']}}
+        lesson['design_approval']={'signature':current_design_signature(lesson)}
+        expected_color='0x12A220'
+        presenter=plan['video'][0]['clips'][0]
+        presenter['offline_key_color']=expected_color
+        presenter['presenter_segments'][0]['color']=expected_color
+        project={'id':'fixture','style_version':1,'output':{'fps':30,'fps_confirmed':True},
+                 'shared':{'sample_project':{'path':str(self.donor),'fingerprint':fingerprint(self.donor)}}}
+        service=SimpleNamespace(store=SimpleNamespace(owned_path=lambda _id,path:Path(path)),jobs=lambda:[])
+        work=self.folder/'sampled-output'
+        work.mkdir()
+        samples={'0.36':'0x10A020','1.5':'0xF0A421','2.55':'0x12A220'}
+        def sample(path,second,folder):
+            self.assertEqual(Path(path),Path(lesson['assets']['main_video']['path']))
+            self.assertEqual(folder,work/'keying-sample')
+            return {'color':samples[str(second)]}
+        with patch('production_media.probe',return_value={'duration':3}),\
+             patch('production_layered_design.preview_keying_fallback',side_effect=sample) as fallback:
+            keying=offline_presenter_keying(project,lesson,work,lambda *_:None)
+            self.assertEqual(keying['color'],expected_color)
+            self.assertEqual(keying['sample_seconds'],[.36,1.5,2.55])
+            self.assertEqual(keying['source'],'main_video_sample')
+            self.assertEqual(len(fallback.call_args_list),3)
+            with patch('production_animation_cases.resolve_plan',return_value=(None,{})),\
+                 patch('production_premiere.build_timeline',return_value=(work,plan)) as builder,\
+                 patch('production_premiere_compatibility.inspect',return_value={'status':'ok','templates':{}}):
+                artifact=produce_offline(service,project,lesson,work,lambda *_:None)
+        passed_lesson=builder.call_args.args[2]
+        self.assertEqual(passed_lesson['_premiere_keying'],keying)
+        self.assertNotIn('_premiere_keying',lesson)
+        report=json.loads(Path(artifact['structure_report']['path']).read_text(encoding='utf-8'))
+        self.assertEqual(report['offline_keying'],keying)
+        self.assertEqual(report['unframed_presenters'][0]['key']['color'],expected_color)
+        self.assertTrue(Path(artifact['path']).is_file())
+
+    def test_offline_keeps_confirmed_or_explicit_keying(self):
+        lesson,plan=self.presenter_case()
+        layer=lesson['scenes'][0]['plan']['layers'][0]
+        main=plan['files'][0]['path']
+        lesson['assets']={'main_video':{'path':main}}
+        with patch('production_media.probe') as probe,\
+             patch('production_layered_design.preview_keying_fallback') as fallback:
+            del layer['keying']
+            lesson['keying']={'color':'0x123456'}
+            self.assertIsNone(offline_presenter_keying({},lesson,self.folder,lambda *_:None))
+            del lesson['keying']
+            layer['keying']={'color':'green'}
+            self.assertIsNone(offline_presenter_keying({},lesson,self.folder,lambda *_:None))
+            del layer['keying']
+            layer['frame']={'crop':[0,0,64,36]}
+            layer['frame_keying']={'color':'green'}
+            self.assertIsNone(offline_presenter_keying({},lesson,self.folder,lambda *_:None))
+            probe.assert_not_called()
+            fallback.assert_not_called()
+
+    def test_offline_missing_main_does_not_invent_key_color(self):
+        lesson,_=self.presenter_case()
+        del lesson['scenes'][0]['plan']['layers'][0]['keying']
+        with patch('production_media.probe') as probe,\
+             patch('production_layered_design.preview_keying_fallback') as fallback:
+            self.assertIsNone(offline_presenter_keying({},lesson,self.folder,lambda *_:None))
+            probe.assert_not_called()
+            fallback.assert_not_called()
+        with self.assertRaisesRegex(ValueError,'请先确认本课原片'):
+            serialized_key_color(None)
 
     def test_25_fps_body_offset_and_absolute_segment_frames(self):
         lesson,plan=self.presenter_case()

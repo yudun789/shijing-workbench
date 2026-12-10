@@ -4,6 +4,7 @@ import json
 import re
 import uuid
 from pathlib import Path
+from statistics import median
 from xml.etree import ElementTree as ET
 
 from production_premiere_layers import CHAIN, CLIP_ITEMS, SECOND, Graphics, frame_ticks, index, read_project, ref, resolve_project_fps, validate_fps, write_project
@@ -60,6 +61,41 @@ def serialized_key_color(color):
         raise ValueError('请先确认本课原片的 Premiere 超级键取色')
     channels=bytes.fromhex('ff'+color[2:])
     return int.from_bytes(b''.join(bytes((channel,0)) for channel in channels),'big')
+
+
+def offline_presenter_keying(project,lesson,work,progress):
+    """Sample the lesson's source video when an enabled presenter lacks keying."""
+    from production_agent_keying import grid_times
+    from production_background_variants import keying_settings
+    from production_layered_design import preview_keying_fallback
+    from production_media import probe
+
+    needs_sample=any(
+        layer.get('kind')=='person' and layer.get('opacity',1)>0
+        and ('frame_keying' if layer.get('frame') else 'keying') not in layer
+        for scene in lesson.get('scenes') or []
+        for layer in (scene.get('plan') or {}).get('layers') or []
+    )
+    settings=keying_settings(project,lesson)
+    color=settings.get('color') if isinstance(settings,dict) else None
+    if not needs_sample or isinstance(color,str) and re.fullmatch(r'0x[\da-fA-F]{6}',color):
+        return None
+    main=((lesson.get('assets') or {}).get('main_video') or {}).get('path')
+    if not main or not Path(main).is_file():
+        return None
+
+    progress('premiere_produce','从本课正机位原片采样 Premiere 超级键绿幕颜色')
+    duration=probe(main)['duration']
+    try:
+        seconds=grid_times(duration,lesson.get('cuts') or [])[:3]
+    except ValueError:
+        seconds=[round(max(0.0,duration*0.5),3)]
+    colors=[preview_keying_fallback(main,second,work/'keying-sample')['color'] for second in seconds]
+    channels=zip(*(bytes.fromhex(color[2:]) for color in colors))
+    sampled_color='0x'+''.join(f'{int(median(channel)):02X}' for channel in channels)
+    return {'method':'colorkey','color':sampled_color,'similarity':.12,'blend':.05,
+            'despill':.5,'scale':1,'x':0,'y':0,'source':'main_video_sample',
+            'sample_seconds':seconds}
 
 
 def identity(element):
@@ -839,7 +875,10 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None):
             versions.extend((work.parent/row['id']).glob('课节-V*.prproj'))
     version=next_premiere_version(lesson,versions)
     progress('premiere_produce','准备已确认的素材、序列、轨道和课程标记')
-    folder,timeline=build_timeline(service,project,lesson,work,progress,version,offline_native=True,fps=target_fps)
+    sampled_keying=offline_presenter_keying(project,lesson,work,progress)
+    timeline_lesson={**lesson,'_premiere_keying':sampled_keying} if sampled_keying else lesson
+    folder,timeline=build_timeline(service,project,timeline_lesson,work,progress,version,
+                                   offline_native=True,fps=target_fps)
     if not timeline.get('nestedSequences'):
         raise ValueError('离线工程缺少已确认的讲师粗剪及嵌套结构')
     original_sources=[]
@@ -935,7 +974,7 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None):
                   main_sequence_fps=main['fps'],main_sequence_frame_rate_ticks=main['frame_rate_ticks'],
                   original_sources=original_sources,timeline_readback=timeline_result,
                   compatibility_report={'path':str(compatibility_path),'sha256':sha(compatibility_path)},
-                  sequences=final_sequences)
+                  sequences=final_sequences,**({'offline_keying':sampled_keying} if sampled_keying else {}))
     report_path=work/f'课节-V{version}-工程回读.json'
     write(report_path,report)
     pending.replace(filename)
