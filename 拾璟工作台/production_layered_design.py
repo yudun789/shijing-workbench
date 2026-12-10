@@ -26,7 +26,8 @@ from production_timing import output_source_spans
 from project_sample_rules import source_key
 
 SIZE = (1920, 1080)
-STILLS = {'.png', '.jpg', '.jpeg', '.webp'}
+STILLS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
+PACKAGING_SOURCE_ROLES = {'background', 'full', 'side', 'namebar', 'teacher_namebar'}
 PACKAGING_IMAGES = {'background':('person_background','人物背景'),
                     'side':('side','侧板装饰'),'full':('full','全屏底板'),
                      'namebar':('namebar','公共人名条（无字底板）'),
@@ -560,6 +561,21 @@ def source_role(source):
     if isinstance(source,str) and source.startswith('base:'):
         source=source.split(':',2)[1]
     return source.split(':',1)[0] if isinstance(source,str) else source
+
+
+def is_packaging_source(source):
+    return source_role(source) in PACKAGING_SOURCE_ROLES
+
+
+def sync_storyboard_manual_edit(lesson, scene, label='修改可编辑图层'):
+    receipt = (lesson.get('layered_design') or {}).get('storyboard_review')
+    if receipt is None:
+        return
+    receipt['design_signature'] = current_design_signature(lesson)
+    previous = receipt.get('manual_edits') or {}
+    receipt['manual_edits'] = {'count': previous.get('count', 0) + 1,
+                               'last_edited_at': now(), 'last_scene_id': scene['id'],
+                               'last_label': str(label)[:80]}
 
 
 def without_transitions(layers):
@@ -1565,8 +1581,8 @@ def patched_layers(store,project,lesson,scene,operations):
                 layer['reveal_at']=checked_number(patch['reveal_at'],'本幕出场秒数',0,
                                                   max(0,interval['end']-interval['start']-1/30))
         if 'image_path' in patch:
-            if old['kind']!='image':
-                raise ValueError('只可替换图片图层')
+            if old['kind']!='image' or is_packaging_source(old.get('source')):
+                raise ValueError('只能替换内容配图')
             path=store.owned_path(project['id'],patch['image_path'])
             if path not in {Path(a['path']).resolve() for a in replacements(lesson)} or path.suffix.lower() not in STILLS or not path.is_file():
                 raise ValueError('请选择已登记到本课的配图')
@@ -1670,13 +1686,17 @@ def layer_instruction_row(store,project,lesson,scene,options,work,progress,base)
 
 def replacements(lesson):
     allowed={}
-    for asset in (lesson.get('media_library') or []):
-        if asset.get('path') and Path(asset['path']).suffix.lower() in STILLS:
-            allowed[asset['path']]=asset.get('label') or Path(asset['path']).name
-    for row in lesson['scenes']:
+    for asset in [*(lesson.get('media_library') or []), *(lesson.get('manual_layer_images') or [])]:
+        path = asset.get('path')
+        if path and Path(path).suffix.lower() in STILLS and Path(path).is_file():
+            allowed[path] = asset.get('label') or Path(path).name
+    for row in lesson.get('scenes') or []:
         for layer in row['plan'].get('layers',[]):
-            if layer['kind']=='image' and layer.get('source','').startswith('ppt:'):
-                allowed[layer['path']]=layer['source']
+            path = layer.get('path')
+            if layer.get('kind') == 'image' and not is_packaging_source(layer.get('source')) and path and Path(path).suffix.lower() in STILLS and Path(path).is_file():
+                source = str(layer.get('source') or '')
+                label = ('分镜配图 · ' + Path(path).name) if source.startswith('illustration:') else (source or Path(path).name)
+                allowed.setdefault(path, label)
     return [{'path':path,'label':label} for path,label in allowed.items()]
 
 

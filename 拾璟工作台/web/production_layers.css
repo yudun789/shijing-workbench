@@ -20,6 +20,12 @@
 .storyboard-workspace>.storyboard-view,.storyboard-workspace>.storyboard-inspector{min-width:0;margin:0}
 .storyboard-canvas-image{display:block;width:100%;height:auto;aspect-ratio:16/9;object-fit:contain}
 .storyboard-inspector h3{margin:0 0 10px}
+.storyboard-manual-editor{padding:12px;margin-bottom:18px;border:1px solid #d7e2f0;border-radius:8px;background:#f7faff}
+.storyboard-manual-editor>label{display:block}
+.storyboard-manual-editor select{width:100%;margin-top:5px}
+.storyboard-edit-help{margin:8px 0 14px}
+.layer-image-upload{margin:8px 0 12px}
+.layer-image-upload button{width:100%}
 .workbench-v4 .storyboard-inspector>details{display:block;padding:12px 0 0;margin:12px 0 0;border-top:1px solid #dce5ef}
 .storyboard-inspector summary{font-weight:650;cursor:pointer}
 .storyboard-inspector p,.storyboard-event p{line-height:1.55;overflow-wrap:anywhere}

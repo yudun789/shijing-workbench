@@ -138,6 +138,23 @@ def make_handler(workbench, port):
                 except ConnectionError:return
                 except (ValueError,KeyError,TypeError) as exc:return self.reply({'error':str(exc)},400)
                 except Exception:return self.reply({'error':'导入分块失败，原素材保持，可重新选择文件'},500)
+            if path=='/api/production-layer-image':
+                try:
+                    if self.headers.get('Content-Type','').split(';')[0]!='application/octet-stream':
+                        raise ValueError('配图上传格式无效')
+                    size=int(self.headers.get('Content-Length','0'))
+                    if not 1<=size<=20*1024*1024:raise ValueError('配图大小须为 1 至 20 MB')
+                    params=parse_qs(urlparse(self.path).query)
+                    value=lambda key:params.get(key,[''])[0]
+                    data=self.rfile.read(size)
+                    if len(data)!=size:return self.reply({'error':'配图传输未完成'},408)
+                    revision=value('expected_revision')
+                    return self.reply(production.upload_layer_image(
+                        value('project_id'),value('lesson_id'),value('scene_id'),int(value('layer_id')),
+                        value('name'),data,int(revision) if revision else None,value('expected_signature')))
+                except ConnectionError:return
+                except (ValueError,KeyError,TypeError) as exc:return self.reply({'error':str(exc)},400)
+                except Exception as exc:return self.reply({'error':'配图上传失败：'+str(exc)},500)
             if self.headers.get('Content-Type','').split(';')[0]!='application/json':
                 self.send_error(415);return
             try:

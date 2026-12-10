@@ -1,4 +1,6 @@
 import copy
+from contextlib import ExitStack
+from io import BytesIO
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,12 +10,15 @@ from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
-from decision_engine import render_plan_svg
+from decision_engine import digest, render_plan_svg
 from decision_service import write_json
-from production_layered_design import basis, session_root, prepare, library_sample_frames, render_session, sample_style_rows, validate_layers, validate_spoken_order, validate_effective_reveal_order, reading_order_text_layers, checked_layer, checked_weight, presenter_png, preview_keying_fallback, sample_green_screen_color
+from production_layered_design import basis, session_root, prepare, library_sample_frames, render_session, sample_style_rows, validate_layers, validate_spoken_order, validate_effective_reveal_order, reading_order_text_layers, checked_layer, checked_weight, presenter_png, preview_keying_fallback, sample_green_screen_color, replacements, is_packaging_source
+from production_libraries import library_digest
 from production_media import fingerprint
 from production_service import ProductionService
 from production_store import current_design_signature, scene_signature
+from production_storyboard_job import require_current
+from production_storyboard_p1 import file_sha
 from production_workflow import REQUIRED_MATERIALS, rough_audio_signature
 from test_project_layout_rules import fixture
 
@@ -187,6 +192,113 @@ class LayeredDesignTests(unittest.TestCase):
             png=previews/(s['id']+('-'+signature[:16] if versioned else '')+'.png')
             Image.new('RGB',(64,36),'white').save(png)
             s['plan']['composition_preview']={'path':str(png),'scene_signature':signature}
+
+    def storyboard_manual_fixture(self):
+        content=checked_layer({'kind':'image','source':'illustration:original.png','x':100,'y':100,
+                               'w':640,'h':360,'opacity':1},1,{'illustration:original.png'})
+        content.update(path=str(self.source),fingerprint=fingerprint(self.source))
+        plate=checked_layer({'kind':'image','source':'full:plate-A','x':0,'y':0,
+                             'w':1920,'h':1080,'opacity':1},2,{'full:plate-A'})
+        plate.update(path=str(self.source),fingerprint=fingerprint(self.source))
+        scene={'id':'L01','plan':{'mode':'layered','scene':{'title':'测试','start':0,'end':10,'points':[]},
+               'layers':[content,plate],'storyboard_p1':{'rendered_preview':{
+                   'path':str(self.source),'sha256':file_sha(self.source)}}},
+               'history':[],'edit_log':[],'approval':None,'locked':False}
+        self.lesson['scenes']=[scene]
+        self.lesson['layered_design']={'folder':str(self.folder),'storyboard_review':{
+            'design_signature':current_design_signature(self.lesson),'visual':{'items':[]},
+            'manifest_digest':'manifest'}}
+        self.project=self.store.save(self.project,'storyboard_fixture',expected=self.project['revision'])
+        self.lesson=self.project['lessons'][0]
+        return self.lesson['scenes'][0]
+
+    def test_storyboard_manual_edits_and_upload_preserve_library_digest(self):
+        scene=self.storyboard_manual_fixture()
+        self.assertFalse(is_packaging_source('illustration:original.png'))
+        self.assertTrue(is_packaging_source('full:plate-A'))
+        self.assertIn('分镜配图 · original.png',[r['label'] for r in replacements(self.lesson)])
+        with self.assertRaisesRegex(ValueError,'只能替换内容配图'):
+            self.action('edit_layer',scene_id=scene['id'],layer_id=2,
+                        expected_signature=scene_signature(scene),patch={'image_path':str(self.source)})
+        original_library=library_digest(self.project,self.lesson)
+        with patch('production_layered_design.refresh_layer_previews'),patch('production_layered_design.added_layer_issues',return_value=[]):
+            edited=self.action('edit_layer',scene_id=scene['id'],layer_id=1,
+                               expected_signature=scene_signature(scene),patch={'x':120})
+            lesson=edited['lessons'][0];scene=lesson['scenes'][0]
+            receipt=lesson['layered_design']['storyboard_review']
+            self.assertEqual(receipt['design_signature'],current_design_signature(lesson))
+            self.assertEqual(receipt['manual_edits']['count'],1)
+            restored=self.action('restore_history',scene_id=scene['id'],index=0)
+            lesson=restored['lessons'][0];scene=lesson['scenes'][0]
+            self.assertEqual(lesson['layered_design']['storyboard_review']['manual_edits']['count'],2)
+            undone=self.action('undo',scene_id=scene['id'])
+            lesson=undone['lessons'][0];scene=lesson['scenes'][0]
+            self.assertEqual(lesson['layered_design']['storyboard_review']['manual_edits']['count'],3)
+            image=BytesIO();Image.new('RGB',(80,45),'blue').save(image,format='PNG')
+            uploaded=self.service.upload_layer_image(self.project['id'],self.lesson['id'],scene['id'],1,
+                    'replacement.png',image.getvalue(),undone['revision'],scene_signature(scene))
+        lesson=uploaded['lessons'][0];scene=lesson['scenes'][0]
+        self.assertEqual(lesson['layered_design']['storyboard_review']['manual_edits']['count'],4)
+        self.assertEqual(lesson['layered_design']['storyboard_review']['design_signature'],current_design_signature(lesson))
+        self.assertEqual(library_digest(uploaded,lesson),original_library)
+        self.assertEqual(len(lesson['manual_layer_images']),1)
+        self.assertTrue(any(r['label']=='replacement.png' for r in replacements(lesson)))
+        with self.assertRaisesRegex(ValueError,'只能替换内容配图'):
+            self.service.upload_layer_image(self.project['id'],self.lesson['id'],scene['id'],2,
+                    'bad.png',image.getvalue(),uploaded['revision'],scene_signature(scene))
+        with self.assertRaisesRegex(ValueError,'配图文件无效'):
+            self.service.upload_layer_image(self.project['id'],self.lesson['id'],scene['id'],1,
+                    'bad.png',b'not an image',uploaded['revision'],scene_signature(scene))
+        latest=self.store.load(self.project['id']);latest['lessons'][0]['storyboard_rework']={'job_id':'pending'}
+        latest=self.store.save(latest,'rework',expected=latest['revision'])
+        for action in ('edit_layer','undo','restore_history'):
+            with self.subTest(action=action),self.assertRaisesRegex(ValueError,'当前有退改重算任务'):
+                self.action(action,scene_id=scene['id'],layer_id=1,expected_signature=scene_signature(scene),
+                            patch={'x':130},index=0)
+        with self.assertRaisesRegex(ValueError,'当前有退改重算任务'):
+            self.service.upload_layer_image(self.project['id'],self.lesson['id'],scene['id'],1,
+                'blocked.png',image.getvalue(),latest['revision'],scene_signature(scene))
+
+    def test_storyboard_manual_signature_keeps_file_evidence_checks(self):
+        scene=self.storyboard_manual_fixture()
+        with patch('production_layered_design.refresh_layer_previews'),patch('production_layered_design.added_layer_issues',return_value=[]):
+            changed=self.action('edit_layer',scene_id=scene['id'],layer_id=1,
+                                expected_signature=scene_signature(scene),patch={'x':125})
+        lesson=changed['lessons'][0];scene=lesson['scenes'][0]
+        review_image=self.folder/'review-image.png';review_image.write_bytes(self.source.read_bytes())
+        receipt=lesson['layered_design']['storyboard_review']
+        receipt['visual']['items']=[{'path':str(review_image),'sha256':file_sha(review_image)}]
+        draft={'scenes':[]};write_json(self.folder/'draft.json',draft)
+        write_json(self.folder/'session.json',{'library_digest':'library','packaging_digest':'packaging'})
+        proof={'status':'passed','plan_digest':'locked','draft_digest':digest(draft)}
+        manifest={'session':{},'scenes':[],'storyboard_p1':proof}
+        manifest['digest']=digest(manifest)
+        write_json(self.folder/'manifest.json',manifest)
+        receipt['manifest_digest']=manifest['digest']
+        changed=self.store.save(changed,'evidence_fixture',expected=changed['revision'])
+        lesson=changed['lessons'][0];scene=lesson['scenes'][0]
+        with ExitStack() as stack:
+            stack.enter_context(patch('production_layered_design.checked_context',return_value={'production_rules':{}}))
+            stack.enter_context(patch('production_design_rules.check_snapshot'))
+            stack.enter_context(patch('production_layered_design.lesson_timing',return_value={}))
+            stack.enter_context(patch('production_layered_design.session_image_plan',return_value={'digest':'locked'}))
+            stack.enter_context(patch('production_layered_design.library_digest',return_value='library'))
+            stack.enter_context(patch('production_layered_design.packaging_digest',return_value='packaging'))
+            stack.enter_context(patch('production_storyboard_job.verify_evidence'))
+            stack.enter_context(patch('production_layered_design.refresh_layer_previews'))
+            stack.enter_context(patch('production_pipeline.validate_scene',return_value=[]))
+            require_current(self.store,changed,lesson)
+            approved=self.action('approve_scene',scene_id=scene['id'],expected_signature=scene_signature(scene))
+            with patch.object(self.service,'check_gate'):
+                signed=self.action('approve_design',expected_design_signature=current_design_signature(approved['lessons'][0]))
+            self.assertEqual(signed['lessons'][0]['design_approval']['signature'],current_design_signature(signed['lessons'][0]))
+            review_image.write_bytes(b'external change')
+            with self.assertRaisesRegex(ValueError,'审核时使用的教学图片已变化'):
+                require_current(self.store,changed,lesson)
+            review_image.write_bytes(self.source.read_bytes())
+            self.source.write_bytes(b'external change')
+            with self.assertRaisesRegex(ValueError,'已审核的分镜预览文件变化'):
+                require_current(self.store,changed,lesson)
 
     def test_v2_library_frames_retain_observed_modes_and_visual_peers(self):
         from atomic_json import read

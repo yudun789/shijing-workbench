@@ -13,13 +13,110 @@ from agent_routing import AgentRouteError, image_route, save_settings
 from local_agent import AgentAdapterError
 from production_storyboard_images import generate, generated_image
 from production_storyboard_job import (agent_instruction, attach_images, check_before_images, check_request, execute, image_review,
-                                       known_jump_reviews, rejection_feedback, review_rejection_feedback, scope_revision,
+                                        combined_feedback, known_jump_reviews, plan_proposal, rejection_feedback,
+                                        review_rejection_feedback, require_current, scope_revision,
                                        storyboard_failure_guidance)
 from production_layered_design import checked_reveal_at
+from production_service import ProductionService
 from production_store import ProjectStore
+from test_project_layout_rules import fixture
 
 
 class StoryboardJobTests(unittest.TestCase):
+    def test_combined_feedback_and_plan_payload(self):
+        expected='人工退改要求：\n缩小配图\n\n上轮校验或视觉审核退改意见（须与人工要求一并满足）：\n箭头错指'
+        self.assertEqual(combined_feedback(' 缩小配图 ', ' 箭头错指 '),expected)
+        self.assertEqual(combined_feedback(' 同一意见 ', '同一意见'), '同一意见')
+        self.assertEqual(combined_feedback(None, ' 审核意见 '), '审核意见')
+        self.assertIsNone(combined_feedback('  ', None))
+        context={'storyboard_p1':{'joins':[],'capacity_basis':{'groups':{}},'skin':None,
+                                  'skeletons':{},'visual_candidates':[]},
+                 'sample_frames':[],'packaging_choices':[],'transcript':'','regions':{},'fonts':{},
+                 'assets':[],'according_to_ppt':False,'reusable_namebar':None,'teacher_ending':None,
+                 'production_rules':{}}
+        previous={'plan':{'scenes':[]},'draft':{'scenes':[]},'feedback':' 箭头错指 '}
+        store=SimpleNamespace(folder=lambda _:Path('.'),directory=Path('.'))
+        with patch('production_layered_design.lesson_timing',return_value={'duration':1,'words':[]}), \
+             patch('production_storyboard_job.source_join_evidence',return_value={}), \
+             patch('production_storyboard_job.contact_frames',return_value=[]), \
+             patch('production_storyboard_job.invoke',return_value={}) as invoked:
+            plan_proposal(store,{'id':'project'},{'name':'测试','assets':{'main_video':{'path':'video'}}},
+                          Path('.'),context,{'options':{'feedback':' 缩小配图 '}},previous,None,
+                          {},lambda *_:None,Path('.'))
+        self.assertEqual(invoked.call_args.args[3]['feedback'],expected)
+
+    def test_cancel_storyboard_jobs_unlocks_current_review(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            with patch.object(ProductionService,'_start'):
+                service=ProductionService(SimpleNamespace(),SimpleNamespace(),SimpleNamespace(),Path(temp)/'data')
+            project=service.store.save(fixture(),'fixture')
+            pid=project['id'];lid=project['lessons'][0]['id'];job_id='a'*16
+            job={'id':job_id,'kind':'storyboard','project_id':pid,'lesson_id':lid,
+                 'status':'failed','created':1}
+            write(service.jobdir/(job_id+'.json'),job)
+            project['lessons'][0]['storyboard_rework']={'job_id':job_id}
+            project=service.store.save(project,'rework',expected=project['revision'])
+            with patch.object(service,'_start'):
+                service.action({'action':'job','project_id':pid,'job_id':job_id,'operation':'cancel'})
+            current=service.store.load(pid)
+            self.assertNotIn('storyboard_rework',current['lessons'][0])
+            require_current(service.store,current,current['lessons'][0])
+            project=current
+            project['lessons'][0]['storyboard_rework']={'job_id':job_id}
+            project=service.store.save(project,'rework',expected=project['revision'])
+            write(service.jobdir/(job_id+'.json'),{**job,'status':'queued'})
+            service.action({'action':'cancel_storyboard_rework','project_id':pid,'lesson_id':lid,
+                            'expected_revision':project['revision']})
+            current=service.store.load(pid)
+            self.assertNotIn('storyboard_rework',current['lessons'][0])
+            self.assertEqual(read(service.jobdir/(job_id+'.json'))['status'],'cancelled')
+            require_current(service.store,current,current['lessons'][0])
+
+    def test_execute_retry_keeps_prior_feedback_for_whole_and_single_scene(self):
+        for target in (None,'S01'):
+            for stage in ('check_before_images','render_session'):
+                with self.subTest(target=target,stage=stage),tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+                    root=Path(temp);folder=root/'session';folder.mkdir();work=root/'work';work.mkdir()
+                    write(folder/'lesson-context.json',{'storyboard_p1':{'joins':[]}})
+                    plan={'scenes':[{'start_frame':0}]} if target else {'scenes':[]}
+                    draft={'scenes':[{'start':0}]} if target else {'scenes':[]}
+                    baseline={'plan':copy.deepcopy(plan),'draft':copy.deepcopy(draft),'folder':folder}
+                    rejected={'feedback':'上轮审核箭头错指'} if target else {
+                        'plan':plan,'draft':draft,'feedback':'上轮审核箭头错指'}
+                    write(folder/'storyboard-rejected.json',rejected)
+                    store=SimpleNamespace(directory=root);service=SimpleNamespace(store=store)
+                    lesson={'id':'lesson','scenes':[{'id':target}] if target else []}
+                    job={'id':'job','options':{'according_to_ppt':False,'feedback':'人工缩小配图',
+                                               'scene_id':target}}
+                    with ExitStack() as stack:
+                        def mocked(name,**kwargs):return stack.enter_context(patch(name,**kwargs))
+                        mocked('production_storyboard_job.check_request')
+                        mocked('production_storyboard_job.required_route',return_value={
+                            'backend':'test','model':'test','reasoning_effort':'high'})
+                        mocked('production_storyboard_job.prior_version',return_value=baseline if target else None)
+                        proposal=mocked('production_storyboard_job.plan_proposal',return_value={
+                            'plan':copy.deepcopy(plan),'draft':copy.deepcopy(draft)})
+                        mocked('production_storyboard_job.known_jump_reviews',return_value={})
+                        mocked('production_layered_design.prepare',return_value={'folder':str(folder),'id':'session'})
+                        mocked('production_layered_design.lock_session_image_plan',return_value={'scenes':[]})
+                        mocked('production_layered_design.lesson_timing',return_value={})
+                        mocked('production_storyboard_job.check_before_images',
+                               side_effect=ValueError('出场顺序错误') if stage=='check_before_images' else None)
+                        mocked('production_storyboard_job.attach_images',return_value={})
+                        mocked('production_layered_design.render_session',
+                               side_effect=ValueError('预览图文倒序') if stage=='render_session' else None)
+                        with self.assertRaises(ValueError):
+                            execute(service,job,{'id':'project'},lesson,work,lambda *_:None)
+                    previous=proposal.call_args.args[6]
+                    self.assertEqual(previous['feedback'],'上轮审核箭头错指')
+                    self.assertEqual(previous['plan'],plan)
+                    self.assertEqual(previous['draft'],draft)
+                    self.assertIn('人工缩小配图',combined_feedback(job['options']['feedback'],previous['feedback']))
+                    self.assertIn('上轮审核箭头错指',combined_feedback(job['options']['feedback'],previous['feedback']))
+                    saved=read(folder/'storyboard-rejected.json')
+                    self.assertEqual(set(saved),{'feedback','stage'} if target else {'plan','draft','feedback','stage'})
+                    self.assertEqual(saved['stage'],stage)
+                    self.assertTrue(saved['feedback'])
     def test_plan_forbids_generated_bars_and_invented_chinese_explanations(self):
         prompt = agent_instruction('storyboard_plan')
         for requirement in ('generated 配图只画干净的教学主体与必要简短部位名',

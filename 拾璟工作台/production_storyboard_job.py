@@ -217,6 +217,15 @@ def known_jump_reviews(lesson, joins):
             if key in {join['id'] for join in joins} and isinstance(reason, str) and reason.strip()}
 
 
+def combined_feedback(user_feedback, prior_feedback):
+    user = str(user_feedback).strip() if user_feedback is not None else ''
+    prior = str(prior_feedback).strip() if prior_feedback is not None else ''
+    if user and prior and user != prior:
+        return (f'人工退改要求：\n{user}\n\n'
+                f'上轮校验或视觉审核退改意见（须与人工要求一并满足）：\n{prior}')
+    return user or prior or None
+
+
 def plan_proposal(store, project, lesson, folder, context, job, previous, target, route, progress, work):
     from production_layered_design import lesson_timing
     from production_storyboard_p1 import style_identity
@@ -258,7 +267,8 @@ def plan_proposal(store, project, lesson, folder, context, job, previous, target
         'packaging': [{key:p[key] for key in ('id','source','role','name')} for p in packaging],
         'opening_namebar': context['reusable_namebar'], 'teacher_ending': context['teacher_ending'],
         'namebar_config':context.get('namebar_config'),'namebar_reference':context.get('namebar_reference'),
-        'rules': context['production_rules'], 'feedback': job['options'].get('feedback') or (previous or {}).get('feedback'),
+        'rules': context['production_rules'],
+        'feedback': combined_feedback(job['options'].get('feedback'), (previous or {}).get('feedback')),
     }
     payload['skeletons'] = {key: {k: row.get(k) for k in ('version', 'mode', 'content_type', 'slots', 'applies')}
                             for key, row in frame_map['skeletons'].items()}
@@ -530,8 +540,12 @@ def execute(service, job, project, lesson, work, progress):
     folder = Path(prep['folder'])
     context = read(folder / 'lesson-context.json')
     rejected = folder / 'storyboard-rejected.json'
-    if rejected.is_file() and target is None:
-        prior = {**read(rejected), 'folder':folder}
+    if rejected.is_file():
+        rejected_data = read(rejected)
+        if target is None:
+            prior = {**rejected_data, 'folder': folder}
+        elif prior and str(rejected_data.get('feedback') or '').strip():
+            prior = {**prior, 'feedback': rejected_data['feedback']}
     run_count = len(list(work.glob('attempt-*')))
     work = work / f'attempt-{run_count + 1:02d}'
     work.mkdir()
@@ -553,6 +567,8 @@ def execute(service, job, project, lesson, work, progress):
     except ValueError as exc:
         if target is None:
             write(rejected, {'plan': plan, 'draft': draft, 'feedback': str(exc), 'stage': 'check_before_images'})
+        else:
+            write(rejected, {'feedback': str(exc), 'stage': 'check_before_images'})
         raise
     receipts = attach_images(store, locked, draft, folder, prior, progress)
     write(folder / 'draft.json', draft)
@@ -562,6 +578,8 @@ def execute(service, job, project, lesson, work, progress):
     except ValueError as exc:
         if target is None:
             write(rejected, {'plan': plan, 'draft': draft, 'feedback': rejection_feedback(exc, folder), 'stage': 'render_session'})
+        else:
+            write(rejected, {'feedback': rejection_feedback(exc, folder), 'stage': 'render_session'})
         raise
     manifest = read(folder / 'manifest.json')
     progress('storyboard_review', '正在审核实际渲染和同课配图风格')

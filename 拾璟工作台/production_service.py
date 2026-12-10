@@ -1,5 +1,6 @@
 """Unified local course production API. Approvals always bind to current content."""
 import copy,json,math,re,threading,time,uuid
+from io import BytesIO
 from contextlib import suppress
 from pathlib import Path
 from core import ROOT,within
@@ -12,6 +13,7 @@ from production_workflow import (audio_confirmed,current_artifact,main_audio_rea
     materials_ready,record_audio_confirmation,require_main_audio,reset_sample,reset_transcript,
     rough_audio_current,state as workflow_state)
 from atomic_json import read as read_json
+from PIL import Image
 
 class ProductionService:
     def __init__(self,workbench,decisions,semantics,directory=None):
@@ -496,7 +498,8 @@ class ProductionService:
             if op not in {'pause','resume','cancel'}:raise ValueError('队列操作无效')
             if j.get('superseded_by'):raise ValueError('这条任务已被新版替代')
             if op=='pause':j['status']='paused'
-            elif op=='cancel':j['status']='cancelled'
+            elif op=='cancel':
+                j['status']='cancelled'
             else:
                 if j['status']=='running':raise ValueError('任务仍在运行')
                 if j.get('kind')=='premiere_produce' and j.get('lesson_id'):
@@ -506,13 +509,72 @@ class ProductionService:
                 if j.get('status')=='needs_fallback_confirm' or (j.get('fallback_reason') and not j.get('allow_fallback')):
                     raise ValueError('请先确认是否使用看图回退')
                 j.update(status='queued',error=None,message='从可恢复步骤继续',stage_progress=None,finished=None)
-            write_json(file,j);self._start();return j
+            write_json(file,j)
+            if op=='cancel' and j.get('kind')=='storyboard' and j.get('lesson_id'):
+                def clear_rework(current):
+                    lesson=self.store.lesson(current,j['lesson_id'])
+                    if (lesson.get('storyboard_rework') or {}).get('job_id')==j['id']:
+                        lesson.pop('storyboard_rework',None)
+                self.store.mutate(pid,'cancel_storyboard_rework',clear_rework)
+            self._start();return j
 
     def has_active_job(self,pid,lid=None):
         def targets(row):
             return row.get('project_id')==pid and (lid is None or row.get('lesson_id')==lid)
         return targets(self.running_job or {}) or any(targets(job) and job['status'] in
             {'queued','running','waiting_resource'} for job in self.jobs())
+
+    def upload_layer_image(self, pid, lid, scene_id, layer_id, name, data,
+                           expected_revision=None, expected_signature=None):
+        from course_fonts import using_project_font
+        from production_layered_design import STILLS, apply_edit, is_packaging_source, sync_storyboard_manual_edit
+
+        with self.lock, self.store.lock:
+            project=self.store.load(pid)
+            require_active_project(project)
+            if not isinstance(data,bytes) or not 1<=len(data)<=20*1024*1024:
+                raise ValueError('配图大小须为 1 至 20 MB')
+            if not isinstance(name,str) or not name or name in {'.','..'} or '/' in name or '\\' in name:
+                raise ValueError('配图文件名无效')
+            suffix=Path(name).suffix.lower()
+            if suffix not in STILLS:
+                raise ValueError('只支持静态图片格式')
+            try:
+                with Image.open(BytesIO(data)) as image:
+                    if image.width*image.height>1920*1080*8:
+                        raise ValueError('配图像素过大')
+                    image.verify()
+            except (OSError,Image.DecompressionBombError) as exc:
+                raise ValueError('配图文件无效') from exc
+            self.store.lesson(project,lid)
+            if not isinstance(lid,str) or Path(lid).name!=lid or '/' in lid or '\\' in lid:
+                raise ValueError('课节编号无效')
+            folder=self.store.folder(pid)/'manual-layer-images'/lid
+            folder.mkdir(parents=True,exist_ok=True)
+            path=folder/f'{uid()}{suffix}'
+            path.write_bytes(data)
+            try:
+                def change(d):
+                    l=self.store.lesson(d,lid)
+                    s=next((row for row in l['scenes'] if row['id']==scene_id),None)
+                    if not s or s['plan'].get('mode')!='layered':
+                        raise ValueError('请选择可编辑分镜')
+                    if l.get('storyboard_rework'):
+                        raise ValueError('当前有退改重算任务，请先取消退改或等待新版回传后再手动调整')
+                    if s.get('locked') or expected_signature!=scene_signature(s):
+                        raise ValueError('画面已锁定或发生更新，请刷新后重试')
+                    layer=next((row for row in s['plan']['layers'] if row['id']==layer_id),None)
+                    if not layer or layer.get('kind')!='image' or is_packaging_source(layer.get('source')):
+                        raise ValueError('只能替换内容配图')
+                    l.setdefault('manual_layer_images',[]).append({'path':str(path),'label':name})
+                    apply_edit(self.store,d,l,s,{'layer_id':layer_id,'patch':{'image_path':str(path)},
+                                                   'expected_signature':expected_signature})
+                    sync_storyboard_manual_edit(l,s,'手动替换配图')
+                with using_project_font(project):
+                    return self.store.mutate(pid,'upload_layer_image',change,expected_revision)
+            except Exception:
+                path.unlink(missing_ok=True)
+                raise
 
     def action(self,p):
         from course_fonts import using_project_font
@@ -799,6 +861,25 @@ class ProductionService:
                 l.update(storyboard_rework={'job_id':job['id'],'scene_id':options['scene_id'],'description':feedback})
                 self.store.save(d,'rework_storyboard',expected=d['revision'])
                 return job
+        if action=='cancel_storyboard_rework':
+            with self.lock,self.store.lock:
+                d=self.store.load(pid)
+                if p.get('expected_revision') is not None and p['expected_revision']!=d['revision']:
+                    raise ValueError('课节已更新，请刷新后再取消退改')
+                l=self.store.lesson(d,lid)
+                rework=l.pop('storyboard_rework',None)
+                if rework:
+                    job_id=rework.get('job_id')
+                    if isinstance(job_id,str) and re.fullmatch(r'[0-9a-f]+',job_id):
+                        file=self.jobdir/(job_id+'.json')
+                        if file.is_file():
+                            job=read_json(file)
+                            if (job.get('project_id')==pid and job.get('lesson_id')==lid
+                                    and job.get('kind')=='storyboard' and job.get('status') not in {'done','cancelled'}):
+                                job['status']='cancelled'
+                                write_json(file,job)
+                    return self.store.save(d,'cancel_storyboard_rework',expected=d['revision'])
+                return d
         if action=='prepare_codex_workspace':
             from production_layered_design import prepare_codex_workspace
             with self.lock,self.store.lock:
@@ -1141,8 +1222,9 @@ class ProductionService:
             elif action in {'edit','edit_layer','approve_scene','lock','unlock','undo','restore_history','natural','relayout_scene','confirm_skill_layout'}:
                 s=next((s for s in l['scenes'] if s['id']==p['scene_id']),None)
                 if not s:raise ValueError('分镜不存在')
-                if s['plan'].get('storyboard_p1') and action in {'edit_layer','undo','restore_history'}:
-                    raise ValueError('这版分镜绑定了配图和时间轴证据，请在逐幕审核中提交退改重算')
+                if (action in {'edit_layer','undo','restore_history'} and s['plan'].get('mode')=='layered'
+                        and l.get('storyboard_rework')):
+                    raise ValueError('当前有退改重算任务，请先取消退改或等待新版回传后再手动调整')
                 if (action in {'approve_scene','lock','relayout_scene'} or action=='natural' and 'expected_signature' in p) and p.get('expected_signature')!=scene_signature(s):raise ValueError('当前画面已有变化，请刷新并查看最新画面')
                 if action=='unlock':s['locked']=False;return
                 if s.get('locked') and action!='lock':raise ValueError('该画面已锁定，请先解锁')
@@ -1151,8 +1233,9 @@ class ProductionService:
                     s['locked']=True;return
                 if action=='edit_layer':
                     if s['plan'].get('mode')!='layered':raise ValueError('这张画面不是自由图层稿')
-                    from production_layered_design import apply_edit
+                    from production_layered_design import apply_edit,sync_storyboard_manual_edit
                     apply_edit(self.store,d,l,s,p)
+                    sync_storyboard_manual_edit(l,s)
                     return
                 layered=s['plan'].get('mode')=='layered'
                 if layered and action not in {'undo','restore_history','approve_scene'}:
@@ -1172,9 +1255,10 @@ class ProductionService:
                     previous=s['history'][-1];history=s['history'];edit_log=list(s.get('edit_log') or [])
                     s.clear();s.update(copy.deepcopy(previous));s['history']=history[:-1];s['edit_log']=edit_log[:-1];s['approval']=None
                     if layered:
-                        from production_layered_design import refresh_layer_previews
+                        from production_layered_design import refresh_layer_previews,sync_storyboard_manual_edit
                         refresh_layer_previews(self.store,d,l,[s])
                         l['design_approval']=None
+                        sync_storyboard_manual_edit(l,s,'撤销图层修改')
                         return
                     if s['plan'].get('namebar',{}).get('video') or d['shared'].get('namebar',{}).get('motion'):
                         from production_render import _namebar
@@ -1194,9 +1278,10 @@ class ProductionService:
                     if index==len(hist):return
                     target=copy.deepcopy(hist[index])
                     if layered:
-                        from production_layered_design import commit_layer_edit,refresh_layer_previews
+                        from production_layered_design import commit_layer_edit,refresh_layer_previews,sync_storyboard_manual_edit
                         commit_layer_edit(d,l,s,target['plan']['layers'],'恢复旧版图层')
                         refresh_layer_previews(self.store,d,l,[s])
+                        sync_storyboard_manual_edit(l,s,'恢复旧版图层')
                         return
                     new_hist=hist[:index];new_log=list(s.get('edit_log') or [])[:index]
                     s.clear();s.update(target);s['history']=new_hist;s['edit_log']=new_log;s['approval']=None;l['design_approval']=None

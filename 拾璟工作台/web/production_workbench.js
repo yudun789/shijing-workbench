@@ -277,6 +277,12 @@ function workbenchMount(){
   else button.disabled=false;
  });
  document.querySelector('[data-storyboard-queue]')?.addEventListener('click',()=>flowGo('queue'));
+ document.querySelectorAll('[data-cancel-storyboard-rework]').forEach(button=>button.onclick=async()=>{
+  if(!confirm('取消本次退改？当前设计稿将恢复审核和手动调整。'))return;
+  button.disabled=true;
+  if(await act('cancel_storyboard_rework',{expected_revision:project().revision}))toast('本次退改已取消');
+  else button.disabled=false;
+ });
  $('review-back')?.addEventListener('click',workbenchOverview);
  document.querySelectorAll('[data-review-scene]').forEach(b=>b.onclick=()=>workbenchOpen(b.dataset.reviewScene));
  const jump=delta=>{const all=lesson().scenes,index=all.findIndex(s=>s.id===sid),s=all[index+delta];if(s)workbenchOpen(s.id)};

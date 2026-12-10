@@ -19,7 +19,8 @@ function storyboardCourseTools(l){
  <div><strong>${visual.status==='no_images'?'本课无配图':`同课配图审核通过 · ${visual.items.length} 张`}</strong>
  <p>${esc(visual.note)}</p></div><div class="actions">
  <button type="button" data-storyboard-rework="" ${disabled?'disabled':''}>整课退改重算</button>
- ${job?'<button type="button" data-storyboard-queue>查看重算任务</button>':''}</div>
+  ${job?'<button type="button" data-storyboard-queue>查看重算任务</button>':''}
+  ${l.storyboard_rework?'<button type="button" data-cancel-storyboard-rework>取消本次退改</button>':''}</div>
  ${job?`<p role="status">${esc(job.error||job.message||'等待重算')}</p>`:''}</section>`;
 }
 function storyboardProofImage(record,label){
@@ -42,17 +43,22 @@ function storyboardWorkspace(s){
  <div class="review-skip"><button id="review-prev" type="button">上一画面</button><button id="review-next" type="button">下一画面</button></div></div>
  <div class="storyboard-workspace">
  <section class="storyboard-view" aria-label="当前分镜">
- <div class="canvas">${plan.composition_preview?.path_url?`<img class="storyboard-canvas-image" src="${esc(plan.composition_preview.path_url)}" alt="${esc(plan.scene.title)}设计稿">`:s.preview_svg}</div>
+  <div id="layered-canvas" class="canvas" aria-label="可编辑分镜画布">${s.preview_svg}</div>
+  <p class="muted storyboard-edit-help">点击图层选中；拖动画面中的图层可调整位置。</p>
  ${reviewTranscriptPanel(s)}
  ${proof.mid_changes.map(change=>`<article class="panel storyboard-event"><h3>幕内变化 · 第 ${change.frame} 帧</h3>
  <p>${esc(change.description)} · ${esc(change.trigger)}</p>
  <div class="storyboard-pair">${storyboardProofImage(change.state_images.before,'变化前')}${storyboardProofImage(change.state_images.after,'变化后')}</div></article>`).join('')}
  </section>
  <aside class="panel storyboard-inspector" aria-label="分镜审核与依据">
+  <section class="storyboard-manual-editor" aria-label="手动微调"><h3>手动微调</h3>
+  <label>选择图层<select id="layer-picker" ${s.locked||lessonState.storyboard_rework?'disabled':''}>${plan.layers.map(layer=>`<option value="${layer.id}">${esc(layerName(layer))}</option>`).reverse().join('')}</select></label>
+  <div id="layer-fields"></div><button type="button" id="layer-undo" ${s.locked||lessonState.storyboard_rework||!s.history?.length?'disabled':''}>撤销上一步</button></section>
  <h3>审核当前画面</h3>
  <div class="actions">
  <button type="button" class="primary" data-approve-storyboard ${canApprove?'':'disabled'}>${s.review_current?'画面已通过':'通过当前画面'}</button>
- ${review?`<button type="button" data-storyboard-rework="${esc(s.id)}" ${canRework?'':'disabled'}>退改这张画面</button>`:''}</div>
+  ${review?`<button type="button" data-storyboard-rework="${esc(s.id)}" ${canRework?'':'disabled'}>退改这张画面</button>`:''}
+  ${lessonState.storyboard_rework?'<button type="button" data-cancel-storyboard-rework>取消本次退改</button>':''}</div>
  ${lessonState.storyboard_rework?'<p role="status">新版正在重算，当前稿保留作对照。</p>':''}
  ${reviewIssues(s)?`<ul class="issues">${reviewBlockers(s).map(reason=>`<li>${esc(reason)}</li>`).join('')}</ul>`:''}
  <details open><summary>版式和配图依据</summary>
@@ -69,7 +75,7 @@ function storyboardWorkspace(s){
  <details ${inside.length?'open':''}><summary>粗剪跳帧核对${inside.length?' · '+inside.length+' 处':''}</summary>
  ${inside.length?inside.map(j=>`<p><strong>第 ${j.frame} 帧（${j.at.toFixed(3)} 秒）</strong> · ${esc(method[j.method]||(j.status==='continuous'?'相邻画面连续':'待核'))}</p>
  <p>${esc(j.exception||j.observation||'')}</p><div class="storyboard-pair">${storyboardProofImage(j.source_frames.before,'原片接点前')}${storyboardProofImage(j.source_frames.after,'原片接点后')}</div>`).join(''):'<p class="muted">本幕无已登记删剪接点。</p>'}</details>
- </aside></div>${reviewSceneStrip()}`;
+  </aside></div>${reviewHistoryPanel(s)}${reviewSceneStrip()}`;
 }
 
 function designRuleRecord(l){
@@ -89,10 +95,18 @@ function designRuleRecord(l){
   :'<p class="muted">设计回传后显示规则核对结果。</p>'}</details>`;
 }
 
+function isPackagingSource(source){
+ return ['background','full','side','namebar','teacher_namebar'].includes(String(source||'').split(':')[0]);
+}
 function layerName(layer){
  if(layer.kind==='person')return layer.frame?'讲师出镜框':'讲师原片';
  if(layer.kind==='text')return ({title:'标题',body:'正文',label:'小标题',package:'包装文字'}[layer.role]||'文字')+' · '+layer.text.split('\n')[0].slice(0,21);
- if(layer.kind==='image')return ({background:'人物背景',full:'全屏底板',side:'侧板装饰',namebar:'公共人名条',teacher_namebar:'老师专属人名条'}[layer.source]||'配图 · '+layer.source);
+  if(layer.kind==='image'){
+   const source=String(layer.source||''),role=source.split(':')[0];
+   if(isPackagingSource(source))return ({background:'人物背景',full:'全屏底板',side:'侧板装饰',namebar:'公共人名条',teacher_namebar:'老师专属人名条'}[role]||'包装图')+(source.includes(':')?' · '+source.split(':').slice(1).join(':'):'');
+   if(role==='illustration')return '分镜配图 · '+(source.split(':').slice(1).join(':').split(/[\\/]/).pop()||'插画');
+   return '配图 · '+(source||'内容图片');
+  }
  return '装饰';
 }
 
@@ -128,7 +142,10 @@ function wireLayers(){
  let moving=null;
  const frame=(x,y)=>new DOMPoint(x,y).matrixTransform(svg.getScreenCTM().inverse());
  const readNumbers=['x','y','w','h'];
- const disabled=s.locked?'disabled':'';
+  const locked=s.locked||!!lesson().storyboard_rework;
+  const disabled=locked?'disabled':'';
+  picker.disabled=locked;
+  if($('layer-undo'))$('layer-undo').disabled=locked||!s.history?.length;
 
  function choose(id){
   selectedLayer=layers.find(layer=>layer.id===id);
@@ -141,17 +158,38 @@ function wireLayers(){
   const text=l.kind==='text'?'<label>文字<textarea id="layer-text" rows="3" '+disabled+'>'+esc(l.text)+'</textarea></label><div class="fields">'+number('size','字号')+
    '<label>文字对齐<select id="layer-align" '+disabled+'>'+[['left','左齐'],['center','居中'],['right','右齐']].map(([key,name])=>'<option value="'+key+'" '+(l.align===key?'selected':'')+'>'+name+'</option>').join('')+'</select></label></div>':'';
   const color=l.kind==='text'||l.kind==='rect'?'<label>颜色<input id="layer-color" type="color" '+disabled+' value="'+l.color+'"></label>':'';
-  const choices=l.kind==='image'&&(l.source.startsWith('ppt:')||l.source==='figure')?lesson().layered_image_choices||[]:[];
+   const contentImage=l.kind==='image'&&!isPackagingSource(l.source);
+   const choices=contentImage?lesson().layered_image_choices||[]:[];
   const image=choices.length?'<label>替换配图<select id="layer-image" '+disabled+'><option value="">保持当前配图</option>'+choices.map(option=>'<option value="'+esc(option.path)+'">'+esc(option.label)+'</option>').join('')+'</select></label>':'';
+   const upload=contentImage?'<div class="layer-image-upload"><button type="button" id="layer-image-upload" '+disabled+'>上传本地配图替换</button><input type="file" id="layer-image-file" accept=".png,.jpg,.jpeg,.webp,.bmp" hidden></div>':'';
   const cue=['text','image'].includes(l.kind)?'<label>本幕出场时间（秒）<input id="layer-reveal" type="number" min="0" step="any" '+disabled+' value="'+(l.reveal_at??'')+'" placeholder="自动"></label>':'';
   const frame=l.frame;
   const portrait=frame?'<label>出镜框形状<select id="layer-frame-shape" '+disabled+'>'+[['ellipse','圆形或椭圆'],['rounded','圆角框'],['rect','方框']].map(([key,label])=>'<option value="'+key+'" '+(frame.shape===key?'selected':'')+'>'+label+'</option>').join('')+'</select></label>'+ 
    '<div class="fields"><label>底色<input id="layer-frame-fill" type="color" '+disabled+' value="'+esc(frame.fill)+'"></label><label>描边<input id="layer-frame-stroke" type="color" '+disabled+' value="'+esc(frame.stroke)+'"></label><label>边线宽度<input id="layer-frame-width" type="number" min="0" '+disabled+' value="'+frame.stroke_width+'"></label></div>'+ 
    '<details><summary>调整讲师取景</summary><label><input id="layer-frame-center" type="checkbox" '+disabled+' '+(frame.auto_center!==false?'checked':'')+'>讲师自动水平居中</label><div class="fields">'+['取景横向','取景纵向','取景宽','取景高'].map((label,i)=>'<label>'+label+'<input id="layer-frame-crop-'+i+'" type="number" min="0" '+disabled+' value="'+frame.crop[i]+'"></label>').join('')+'</div></details>':'';
-  fields.innerHTML=text+color+image+geometry+portrait+cue+'<div class="actions"><button id="layer-save" '+disabled+'>保存图层</button></div>';
+   fields.innerHTML=text+color+image+upload+geometry+portrait+cue+'<div class="actions"><button id="layer-save" '+disabled+'>保存图层</button></div>';
+   if($('layer-image-upload')){
+    const uploadButton=$('layer-image-upload'),fileInput=$('layer-image-file');
+    uploadButton.onclick=()=>fileInput.click();
+    fileInput.onchange=async()=>{
+     const file=fileInput.files?.[0];if(!file)return;
+     try{
+      if(file.size<1||file.size>20*1024*1024)return toast('配图大小须为 1 至 20 MB');
+      uploadButton.disabled=true;
+      const query=new URLSearchParams({project_id:pid,lesson_id:lid,scene_id:s.id,layer_id:String(l.id),name:file.name,
+       expected_revision:String(project().revision),expected_signature:s.review_signature});
+      const response=await fetch('/api/production-layer-image?'+query,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file});
+      const result=await response.json();
+      if(!response.ok)throw Error(result.error||'配图上传失败');
+      layerPicks.set(s.id,l.id);
+      await refresh();toast('本地配图已替换');
+     }catch(error){toast(error.message);uploadButton.disabled=false}
+     finally{fileInput.value=''}
+    };
+   }
   const centerControl=$('layer-frame-center');
   if(centerControl){
-   const syncCenter=()=>{$('layer-frame-crop-0').disabled=s.locked||centerControl.checked};
+    const syncCenter=()=>{$('layer-frame-crop-0').disabled=locked||centerControl.checked};
    centerControl.onchange=syncCenter;
    syncCenter();
   }
@@ -183,7 +221,7 @@ function wireLayers(){
   const group=event.target.closest('g[data-layer-id]');
   if(!group)return;
   choose(Number(group.dataset.layerId));
-  if(s.locked||event.button!==0)return;
+   if(locked||event.button!==0)return;
   moving={group,origin:frame(event.clientX,event.clientY),dx:0,dy:0};
   svg.setPointerCapture(event.pointerId);
  });
@@ -203,9 +241,9 @@ function wireLayers(){
  };
  svg.addEventListener('pointerup',stop);
  svg.addEventListener('pointercancel',stop);
- $('layer-undo').onclick=()=>act('undo',{scene_id:s.id,expected_revision:project().revision});
- $('layer-approve').onclick=()=>act('approve_scene',{scene_id:s.id,expected_revision:project().revision,expected_signature:s.review_signature});
- $('layer-copy-session').onclick=async()=>{
+  if($('layer-undo'))$('layer-undo').onclick=()=>act('undo',{scene_id:s.id,expected_revision:project().revision});
+  if($('layer-approve'))$('layer-approve').onclick=()=>act('approve_scene',{scene_id:s.id,expected_revision:project().revision,expected_signature:s.review_signature});
+  if($('layer-copy-session'))$('layer-copy-session').onclick=async()=>{
   const data=lesson().layered_design;
   if(!data?.folder)return;
   await navigator.clipboard.writeText(data.folder);
