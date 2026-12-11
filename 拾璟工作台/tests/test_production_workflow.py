@@ -15,6 +15,14 @@ from production_workflow import REQUIRED_MATERIALS,state
 from test_project_layout_rules import fixture
 
 
+class ProductionNavigationTests(unittest.TestCase):
+    def test_legacy_rule_library_link_is_absent(self):
+        html=(Path(__file__).resolve().parents[1]/'web'/'production.html').read_text(encoding='utf-8')
+        self.assertNotIn('参考与规则库',html)
+        self.assertIn('id="open-agent-settings"',html)
+        self.assertIn('data-tab="project_rules"',html)
+
+
 class GuidedProductionTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]/'核验记录')
