@@ -235,6 +235,8 @@ def compatible_sample_edge(edges,group,edge):
     opposite=edges.get((group,'tail' if edge=='head' else 'head'))
     if donor and opposite and donor[1]==opposite[1] and donor[0].findtext('.//MatchName')==opposite[0].findtext('.//MatchName'):
         return donor
+    if group=='picture' and ('picture','head') not in edges and ('picture','tail') not in edges:
+        return edges.get(('graphic',edge))
     return None
 
 
@@ -831,6 +833,26 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
                                        'clip':ref(link),'components':ids})
                 continue
             if 'layer_id' not in row:
+                if row.get('board_role')=='side' and reference and not row.get('native_frame_backing'):
+                    item=objects[ref(link)]
+                    timing=item.find('ClipTrackItem/TrackItem')
+                    start,end=int(timing.findtext('Start','0')),int(timing.findtext('End'))
+                    for edge in ('head','tail'):
+                        donor=compatible_sample_edge(reference_edges,'side',edge)
+                        if donor:
+                            template,frames=donor
+                            placed=graphics.transition(item,edge,start,end,template,reference_sources,frames)
+                            if placed:
+                                transitions.append(placed)
+                                direct=('side',edge) in reference_edges
+                                counts['sample_transitions' if direct else 'borrowed_transitions']+=1
+                                counts['transition_evidence'].append({
+                                    'scene':row.get('scene_id') or 'board','layer':row.get('layer_id','board:side'),
+                                    'edge':edge,'source':'pr_project' if direct else 'fallback',
+                                    'reason':'侧板同端样片直接观测' if direct else '侧板对侧效果和时长一致，借用人名条同端样例',
+                                    'group':'side','output_id':placed[1],'donor_id':template.get('ObjectID'),
+                                    'match_name':template.findtext('.//MatchName'),
+                                    'requested_output_frames':frames,'written_frames':min(frames,(end-start)//(2*FRAME))})
                 continue
             sid=row['scene_id']
             layer=layers[sid][row['layer_id']]
@@ -909,7 +931,7 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
                                   case_source=case['source'],case_frames=case['source_frames'])
                     if written.get('transition'):
                         transitions.append(written['transition'])
-            if reference and (not animation or group=='namebar' and not actions):
+            if reference and not actions:
                 for edge in ('head','tail'):
                     specific=((reference.get('namebar_reference') or {}).get('entry_motion' if edge=='head' else 'exit_motion') or {}) if group=='namebar' else {}
                     donor=compatible_sample_edge(reference_edges,group,edge)
@@ -925,7 +947,7 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
                             observed=next((r for r in reference_report if r['selected'] and r['transition_id']==template.get('ObjectID')), {})
                             counts['transition_evidence'].append({
                                 'scene':sid,'layer':layer['id'],'edge':edge,'source':'pr_project' if direct else 'fallback',
-                                'reason':'本组直接观测' if direct else '对侧效果和时长一致，借用其他组同端样例',
+                                'reason':'本组同端样片直接观测' if direct else ('样片没有独立图片转场，回退复用同端图形转场' if group=='picture' else '对侧效果和时长一致，借用其他组同端样例'),
                                 'group':group,'observation':observed,'output_id':link[1],
                                 'donor_id':template.get('ObjectID'),'match_name':template.findtext('.//MatchName'),
                                 'requested_output_frames':frames,'written_frames':min(frames,(end-start)//(2*FRAME))})
@@ -1073,13 +1095,15 @@ def verify_unframed_presenters(path,lesson,timeline,*,fps=None):
             if len(by_name)!=len(native):
                 raise ValueError('讲师片段存在重复的原生效果组件')
             if not row.get('enabled',True):
-                if timing.findtext('Enabled','true')!='false' or ULTRA_KEY in by_name:
+                if clip.findtext('ClipTrackItem/IsMuted','false')!='true' or ULTRA_KEY in by_name:
                     raise ValueError('不出镜讲师片段的隐藏状态或超级键组件不符')
                 continue
+            if clip.findtext('ClipTrackItem/IsMuted','false')=='true':
+                raise ValueError('出镜讲师片段被错误静音')
             segments=row.get('presenter_segments')
             if not segments:
                 continue
-            if (int(timing.findtext('Start','0')),int(timing.findtext('End','0')))!=(row['start']*frame,row['end']*frame) or timing.findtext('Enabled','true')=='false':
+            if (int(timing.findtext('Start','0')),int(timing.findtext('End','0')))!=(row['start']*frame,row['end']*frame):
                 raise ValueError('无框讲师入出场时间或启用状态不符')
             part=media_clip(objects,clip)
             if (int(part.findtext('InPoint','-1')),int(part.findtext('OutPoint','-1')))!=(row['in']*frame,row['out']*frame):

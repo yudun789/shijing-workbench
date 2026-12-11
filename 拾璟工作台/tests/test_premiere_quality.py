@@ -149,6 +149,14 @@ class PremiereQualityTests(unittest.TestCase):
         tail.find('MatchName').text='different.wipe'
         self.assertIsNone(compatible_sample_edge(edges,'graphic','tail'))
 
+    def test_picture_borrows_graphic_only_without_picture_observations(self):
+        from xml.etree import ElementTree as ET
+        item=ET.fromstring('<VideoTransitionTrackItem><MatchName>sample.wipe</MatchName></VideoTransitionTrackItem>')
+        edges={('graphic','head'):(item,12),('graphic','tail'):(item,12)}
+        self.assertIs(compatible_sample_edge(edges,'picture','head')[0],item)
+        edges[('picture','head')]=(item,8)
+        self.assertIsNone(compatible_sample_edge(edges,'picture','tail'))
+
     def test_stage_reflects_current_design_and_published_asset(self):
         lesson, scene = lesson_fixture()
         project = {'style_version':1,'output':{}}

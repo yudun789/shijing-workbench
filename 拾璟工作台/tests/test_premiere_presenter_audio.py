@@ -287,10 +287,20 @@ class PresenterAudioTests(unittest.TestCase):
         self.assertEqual(len(rows),1)
         self.assertEqual(rows[0]['key']['color'],'0x12AB34')
         self.assertEqual(rows[0]['segments'][0]['layer'],'P1')
+        root=read_project(path)
+        muted=[node for node in root.findall('VideoClipTrackItem')
+               if node.findtext('ClipTrackItem/IsMuted')=='true']
+        self.assertTrue(muted)
+        self.assertTrue(all(node.find('ClipTrackItem/TrackItem/Enabled') is None for node in muted))
+        objects=index(root)
+        visible=next(node for node in root.findall('VideoClipTrackItem') if any(
+            objects[ref(link)].findtext('MatchName')=='AE.ADBE Ultra Key'
+            for link in objects[ref(node.find(CHAIN))].findall('ComponentChain/Components/Component')))
+        self.assertNotEqual(visible.findtext('ClipTrackItem/IsMuted'),'true')
 
     def test_unframed_presenter_fault_injection(self):
         lesson,plan=self.presenter_case()
-        for change in ('color','start','end','in','out','remove_key','hidden_key','default_opacity'):
+        for change in ('color','start','end','in','out','remove_key','hidden_key','hidden_unmute','muted_visible','default_opacity'):
             with self.subTest(change=change):
                 path=self.folder/(change+'.prproj')
                 NativeTimeline(self.donor).write(path,plan)
@@ -317,11 +327,16 @@ class PresenterAudioTests(unittest.TestCase):
                 elif change=='default_opacity':
                     chain=objects[ref(target.find(CHAIN))]
                     ET.SubElement(chain,'DefaultOpacity').text='100'
+                elif change=='muted_visible':
+                    ET.SubElement(target.find('ClipTrackItem'),'IsMuted').text='true'
                 else:
-                    hidden=next(node for node in root.findall('VideoClipTrackItem') if node.findtext('ClipTrackItem/TrackItem/Enabled')=='false')
-                    chain=objects[ref(hidden.find(CHAIN))]
-                    key=next(node for node in root.findall('VideoFilterComponent') if node.findtext('MatchName')=='AE.ADBE Ultra Key')
-                    ET.SubElement(chain.find('ComponentChain/Components'),'Component',Index='0',ObjectRef=key.get('ObjectID'))
+                    hidden=next(node for node in root.findall('VideoClipTrackItem') if node.findtext('ClipTrackItem/IsMuted')=='true')
+                    if change=='hidden_unmute':
+                        hidden.find('ClipTrackItem').remove(hidden.find('ClipTrackItem/IsMuted'))
+                    else:
+                        chain=objects[ref(hidden.find(CHAIN))]
+                        key=next(node for node in root.findall('VideoFilterComponent') if node.findtext('MatchName')=='AE.ADBE Ultra Key')
+                        ET.SubElement(chain.find('ComponentChain/Components'),'Component',Index='0',ObjectRef=key.get('ObjectID'))
                 write_project(path,root)
                 with self.assertRaises(ValueError):
                     verify_unframed_presenters(path,lesson,plan,fps=30)
@@ -373,6 +388,72 @@ class PresenterAudioTests(unittest.TestCase):
         self.assertEqual(len(report['unframed_presenters']),1)
         self.assertEqual(report['unframed_presenters'][0]['key']['color'],'0x12AB34')
         self.assertTrue(Path(artifact['path']).is_file())
+
+    def test_produce_offline_attaches_movie_when_prepared_media_exists(self):
+        lesson,plan=self.presenter_case()
+        source=Path(plan['files'][0]['path'])
+        lesson['assets']={'main_video':{'path':str(source)}}
+        lesson['selected_audio']={'path':str(self.source('voice.wav'))}
+        lesson['kept_spans']=[{'source_start':0,'output_start':0,'output_end':3}]
+        lesson['design_approval']={'signature':current_design_signature(lesson)}
+        project={'id':'fixture','style_version':1,'output':{'fps':30,'fps_confirmed':True},
+                 'shared':{'sample_project':{'path':str(self.donor),'fingerprint':fingerprint(self.donor)}}}
+        service=SimpleNamespace(store=SimpleNamespace(owned_path=lambda _id,path:Path(path)),jobs=lambda:[])
+        work=self.folder/'with-movie'
+        work.mkdir()
+        (work/'图层').mkdir()
+        expected={'path':str(work/'课节-V1.mp4'),'sha256':'abc','duration':3.0}
+        with patch('production_animation_cases.resolve_plan',return_value=(None,{})),\
+             patch('production_premiere.build_timeline',return_value=(work,plan)),\
+             patch('production_premiere_compatibility.inspect',return_value={'status':'ok','templates':{}}),\
+             patch('production_offline_movie.render_offline_movie',return_value=expected) as renderer:
+            artifact=produce_offline(service,project,lesson,work,lambda *_:None)
+        renderer.assert_called_once()
+        self.assertEqual(artifact['movie'],expected)
+        report=json.loads(Path(artifact['structure_report']['path']).read_text(encoding='utf-8'))
+        self.assertEqual(report['movie'],expected)
+
+    def test_produce_without_animation_plan_writes_sample_edges_on_all_groups(self):
+        from production_premiere_layers import MOTION_TEMPLATE
+
+        lesson,plan=self.presenter_case()
+        source=self.source('board.mp4')
+        layer_defs=[
+            {'id':'side','kind':'image','source':'side','path':str(source),'x':0,'y':0,'w':600,'h':900,'opacity':1},
+            {'id':'graphic','kind':'rect','x':100,'y':100,'w':200,'h':80,'color':'#ffffff','opacity':1},
+            {'id':'picture','kind':'image','source':'illustration','path':str(source),'x':200,'y':200,'w':200,'h':200,'opacity':1},
+            {'id':'bar','kind':'image','source':'namebar','path':str(source),'x':200,'y':900,'w':300,'h':60,'opacity':1},
+        ]
+        lesson['scenes'][0]['plan']['layers'].extend(layer_defs)
+        lesson['design_approval']={'signature':current_design_signature(lesson)}
+        for layer in layer_defs:
+            key=layer['id']
+            plan['files'].append({'id':key,'name':source.name,'path':str(source),'durationFrames':90,
+                                  'video':{'w':64,'h':36,'fps':30}})
+            row={'fileId':key,'name':'S1 '+key,'start':0,'end':90,'in':0,'out':90,
+                 'scene_id':'S1','layer_id':key}
+            if key=='side':
+                row.pop('scene_id');row.pop('layer_id');row['board_role']='side'
+            plan['video'].append({'name':key,'clips':[row]})
+        donor_root=read_project(MOTION_TEMPLATE)
+        donors=index(donor_root)
+        edges={(group,edge):(donors[donor_root.get('overlay_'+edge)],8)
+               for group in ('graphic','side','namebar') for edge in ('head','tail')}
+        project={'id':'fixture','style_version':1,'output':{'fps':30,'fps_confirmed':True},
+                 'shared':{'sample_project':{'path':str(self.donor),'fingerprint':fingerprint(self.donor)}}}
+        service=SimpleNamespace(store=SimpleNamespace(owned_path=lambda _id,path:Path(path)),jobs=lambda:[])
+        work=self.folder/'edges-output';work.mkdir()
+        with patch('production_animation_cases.resolve_plan',return_value=(None,{})),\
+             patch('production_premiere.build_timeline',return_value=(work,plan)),\
+             patch('production_premiere_compatibility.inspect',return_value={'status':'ok','templates':{}}),\
+             patch('production_premiere_layers.sample_motion',return_value=(donors,edges,[])):
+            artifact=produce_offline(service,project,lesson,work,lambda *_:None)
+        report=json.loads(Path(artifact['structure_report']['path']).read_text(encoding='utf-8'))
+        self.assertGreater(report['sample_transitions']+report['borrowed_transitions'],0)
+        groups={row['group'] for row in report['transition_evidence']}
+        self.assertTrue({'graphic','side','picture','namebar'}<=groups)
+        self.assertTrue(any(row['group']=='picture' and row['source']=='fallback'
+                            for row in report['transition_evidence']))
 
     def test_offline_samples_median_and_writes_keying_report(self):
         lesson,plan=self.presenter_case()

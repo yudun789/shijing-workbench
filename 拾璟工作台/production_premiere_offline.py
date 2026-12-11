@@ -524,11 +524,13 @@ class NativeTimeline:
         item=copy.deepcopy(donor)
         for field_name in ('HeadTransition','TailTransition','Link'):
             clear(item,'ClipTrackItem/'+field_name)
+        clear(item,'ClipTrackItem/IsMuted')
+        clear(item,'ClipTrackItem/TrackItem/Enabled')
         timing=item.find('ClipTrackItem/TrackItem')
         field(timing,'Start',row['start']*self.frame)
         field(timing,'End',row['end']*self.frame)
         if not row.get('enabled',True):
-            field(timing,'Enabled','false')
+            field(item.find('ClipTrackItem'),'IsMuted','true')
         if kind=='Audio':
             field(item,'ID',uuid_text())
         else:
@@ -868,7 +870,7 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None):
                         if row['status']=='blocked')
         raise ValueError(f'Premiere 母版离线兼容检查未通过：{failed}')
     plan,cases=resolve_plan(service.store,project,lesson,fps=target_fps)
-    animation=(plan,cases) if plan else ({'entries':[]}, {})
+    animation=(plan,cases) if plan else None
     versions=[row['pr_project']['path'] for row in lesson.get('premiere_revisions',[]) if row.get('pr_project')]
     for row in service.jobs():
         if (row['kind'],row['project_id'],row.get('lesson_id'))==('premiere_produce',project['id'],lesson['id']):
@@ -978,6 +980,20 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None):
     report_path=work/f'课节-V{version}-工程回读.json'
     write(report_path,report)
     pending.replace(filename)
+    media_assets=lesson.get('assets') or {}
+    main_path=((media_assets.get('main_video') or {}).get('path'))
+    audio_path=((lesson.get('selected_audio') or {}).get('path'))
+    has_prepared=(Path(folder)/'图层').is_dir() or any((Path(folder)/name).is_file()
+                                                        for name in ('正机位-未抠像.mp4','讲师完整收音.wav'))
+    movie=None
+    if (lesson.get('kept_spans') and main_path and audio_path and
+            Path(main_path).is_file() and Path(audio_path).is_file() and has_prepared):
+        from production_offline_movie import render_offline_movie
+        keying=sampled_keying or lesson.get('keying') or project.get('keying') or {}
+        movie=render_offline_movie(service,project,lesson,timeline,keying,folder,work,progress,
+                                   version=version,fps=target_fps)
+        report['movie']=movie
+        write(report_path,report)
     requirements=[{**dep,'case_id':item['case_id'],'scene_id':item['scene_id'],'layer_id':item['layer_id'],
                    'phase':item['phase'],'status':'unknown','reason':'待人工打开目标宿主核对'}
                   for item in report.get('animation_entries',[]) if item.get('case_id')
@@ -985,6 +1001,7 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None):
     return {'id':uid(),'kind':'premiere_project','path':str(filename),'fps':target_fps,
             'pr_project':{'path':str(filename),'sha256':report['project_sha256'],'version':version},
             'subtitle_file':{'path':str(folder/'字幕.srt')},'structure_report':{'path':str(report_path)},
+            **({'movie':movie} if movie else {}),
             'created':now(),'design_signature':signature,'input_version':lesson['input_version'],
             'style_version':project['style_version'],'output_signature':digest(project['output']),
             'host_review':{'status':'pending','dependencies':requirements}}
