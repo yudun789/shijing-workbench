@@ -4,6 +4,12 @@
 #layered-canvas [data-layer-id]:active{cursor:grabbing}
 #layer-fields{margin:12px 0}
 #layer-fields>label,#layer-picker{display:block;width:100%;margin-bottom:8px}
+.layer-selection-tools{display:grid;gap:8px;padding:10px;margin:10px 0;border:1px solid #d7e2f0;border-radius:8px;background:#f8fbff}
+.layer-selection-heading{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.layer-selection-heading strong{margin-right:auto}.layer-selection-heading button{font-size:12px}
+.layer-selection-tools details{margin:0!important;padding:0!important;border:0!important}.layer-multi-list{display:grid;gap:3px;max-height:170px;overflow:auto;margin-top:7px}
+.layer-multi-list label{font-size:12px;line-height:1.35}.layer-align-tools{display:grid;gap:5px}.layer-align-tools>span{font-size:12px;font-weight:650;color:#53647d}
+.layer-align-tools .align-icon-row{display:flex;flex-wrap:wrap;gap:4px}.layer-align-tools .align-icon-btn{width:32px;height:30px;display:inline-grid;place-items:center;padding:5px;border:1px solid #b9c8db;border-radius:5px;background:#fff;color:#284c79;cursor:pointer}
+.layer-align-tools .align-icon-btn svg{width:18px;height:18px}.layer-align-tools .align-icon-btn[aria-pressed=true]{background:#dceaff;border-color:#4974b5}.layer-align-tools .align-icon-btn:disabled{opacity:.4;cursor:not-allowed}
 .layer-session-location{display:grid;gap:8px;min-width:0}
 .layer-session-location code{white-space:normal;overflow-wrap:anywhere}
 .layer-session-actions{display:flex;flex-wrap:wrap;gap:8px}

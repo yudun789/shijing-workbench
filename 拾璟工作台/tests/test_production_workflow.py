@@ -1,5 +1,6 @@
-import struct,tempfile,unittest,wave
+import io,struct,tempfile,unittest,wave
 from pathlib import Path
+from urllib.parse import quote
 from planning_fixtures import write_approved_fixture
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -333,6 +334,67 @@ class GuidedProductionTests(unittest.TestCase):
         self.assertTrue(all(c['enabled'] for c in lesson['cuts']))
         self.assertTrue(lesson['cut_reviewed'])
         self.assertNotEqual(lesson['input_version'],self.l['input_version'])
+
+    def test_batch_manual_cut_maps_all_ranges_and_increments_input_once(self):
+        from production_workflow import rough_audio_signature
+        self.l.update(cuts=[{'id':'old','start':5,'end':10,'enabled':True}],cut_reviewed=True)
+        signature=rough_audio_signature(self.l)
+        self.l['rough_audio']={'path':self.asset['path'],'signature':signature}
+        saved=self.service.store.save(self.d,'fixture')
+        version=self.l['input_version']
+        with patch.object(self.service,'queue') as queued,patch('production_media.probe',return_value={'duration':20}):
+            saved=self.call('add_manual_cut',ranges=[{'start':1,'end':2},{'start':4,'end':7},
+                {'start':4,'end':7}],timebase='rough',preview_signature=signature,
+                expected_revision=saved['revision'],apply_immediately=True)
+        lesson=saved['lessons'][0]
+        self.assertEqual([(c['start'],c['end']) for c in lesson['cuts']],[(5,10),(1,2),(4,5),(10,12)])
+        self.assertEqual(lesson['input_version'],version+1)
+        self.assertTrue(lesson['rough_audio_required'])
+        queued.assert_called_once_with(self.d['id'],self.l['id'],'rough_audio')
+
+    def test_media_download_headers_and_json_report(self):
+        import app
+        from types import SimpleNamespace
+        project_file=self.folder/'课节-V1.prproj';project_file.write_bytes(b'premiere')
+        report=self.folder/'工程回读.json';report.write_text('{}',encoding='utf-8')
+        self.d['lessons'][0]['artifacts']=[{'kind':'premiere_project','path':str(project_file),
+                                         'structure_report':{'path':str(report)}}]
+        self.service.store.save(self.d,'fixture')
+        with patch.object(app,'DecisionService'),patch.object(app,'ExecutionReview'),patch.object(app,'SemanticService'),\
+             patch.object(app,'ProductionService',return_value=self.service):
+            handler_class=app.make_handler(SimpleNamespace(),18744)
+        def headers(path):
+            handler=handler_class.__new__(handler_class)
+            handler.path=path;handler.command='HEAD';handler.headers={'Host':'127.0.0.1:18744'}
+            handler.wfile=io.BytesIO();result={}
+            handler.send_response=lambda status:result.update(status=status)
+            handler.send_header=lambda key,value:result.update({key:value})
+            handler.end_headers=lambda:None
+            handler.do_GET()
+            return result
+        prefix=f'/api/production-media/{self.d["id"]}/'
+        name='测试课节_v1.prproj'
+        project_headers=headers(prefix+digest(str(project_file))[:16]+'?download='+quote(name))
+        self.assertEqual(project_headers['status'],200)
+        self.assertIn("filename*=UTF-8''"+quote(name),project_headers['Content-Disposition'])
+        self.assertEqual(project_headers['Content-Type'],'application/octet-stream')
+        self.assertIn('attachment;',headers(prefix+digest(str(project_file))[:16])['Content-Disposition'])
+        report_headers=headers(prefix+digest(str(report))[:16]+'?download='+quote('工程回读.json'))
+        self.assertEqual(report_headers['status'],200)
+        self.assertIn(quote('工程回读.json'),report_headers['Content-Disposition'])
+
+    def test_layered_output_keeps_existing_premiere_after_design_edit(self):
+        self.d['workflow_version']=2
+        self.l['layered_design']={'id':'test-design'}
+        self.l['design_approval']=None
+        self.assertFalse(self.steps()['output']['open'])
+        project_file=self.folder/'课节-V1.prproj';project_file.write_bytes(b'premiere')
+        self.l['artifacts']=[{'id':'v1','kind':'premiere_project','path':str(project_file)}]
+        output=self.steps()['output']
+        self.assertTrue(output['open'])
+        self.assertIn('可查看历史版本',output['status'])
+        saved=self.service.store.save(self.d,'fixture')
+        self.assertEqual(self.service.media(saved['id'],digest(str(project_file))[:16]),project_file.resolve())
 
     def test_rough_video_uses_synchronized_audio_and_maps_marks_across_join(self):
         from core import MEDIA_BIN

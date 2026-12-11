@@ -1612,11 +1612,21 @@ def commit_layer_edit(project,lesson,scene,layers,label):
 def apply_edit(store,project,lesson,scene,payload):
     if scene.get('locked') or payload.get('expected_signature')!=scene_signature(scene):
         raise ValueError('画面已锁定或发生更新，请刷新后重试')
-    layers=patched_layers(store,project,lesson,scene,[{'id':payload.get('layer_id'),'patch':payload.get('patch')}])
+    if 'operations' in payload:
+        operations=payload['operations']
+        if not isinstance(operations,list) or not 1<=len(operations)<=40:
+            raise ValueError('图层批量修改须包含 1 至 40 项')
+        label=payload.get('label') or '批量修改可编辑图层'
+        if not isinstance(label,str) or len(label)>80:
+            raise ValueError('图层修改标签无效')
+    else:
+        operations=[{'id':payload.get('layer_id'),'patch':payload.get('patch')}]
+        label='修改可编辑图层'
+    layers=patched_layers(store,project,lesson,scene,operations)
     added=added_layer_issues(project,scene,layers)
     if added:
         raise ValueError('；'.join(added))
-    commit_layer_edit(project,lesson,scene,layers,'修改可编辑图层')
+    commit_layer_edit(project,lesson,scene,layers,label)
     refresh_layer_previews(store,project,lesson,[scene])
 
 

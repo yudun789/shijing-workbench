@@ -168,7 +168,7 @@ class ProductionService:
                     break
         if key not in paths:raise ValueError('素材未登记到项目')
         path=self.store.owned_path(pid,paths[key])
-        if path.suffix.lower() not in {'.png','.jpg','.jpeg','.webp','.bmp','.mp4','.mov','.mkv','.avi','.webm','.m4v','.mxf','.wav','.mp3','.m4a','.aac','.flac','.ogg','.wma','.srt','.vtt','.ttf','.otf','.zip','.svg','.xml','.mogrt','.aep','.prproj','.txt'}:raise ValueError('该文件不通过媒体入口提供')
+        if path.suffix.lower() not in {'.png','.jpg','.jpeg','.webp','.bmp','.mp4','.mov','.mkv','.avi','.webm','.m4v','.mxf','.wav','.mp3','.m4a','.aac','.flac','.ogg','.wma','.srt','.vtt','.ttf','.otf','.zip','.svg','.xml','.mogrt','.aep','.prproj','.txt','.json'}:raise ValueError('该文件不通过媒体入口提供')
         return path
 
     def rough_waveform(self,pid,lid,signature):
@@ -1098,10 +1098,15 @@ class ProductionService:
                 from production_media import probe
                 main=self.store.owned_path(pid,l['assets']['main_video']['path'])
                 duration=probe(main)['duration']
-                start,end=p.get('start'),p.get('end')
-                if any(type(v) not in (int,float) or not math.isfinite(v) for v in (start,end)) or not 0<=start<end:
-                    raise ValueError('终点须晚于起点，请重新标记')
+                ranges=p.get('ranges') if 'ranges' in p else [{'start':p.get('start'),'end':p.get('end')}]
+                if not isinstance(ranges,list) or not 1<=len(ranges)<=100 or any(not isinstance(r,dict) for r in ranges):
+                    raise ValueError('请选择 1 至 100 段有效删剪区间')
+                for r in ranges:
+                    start,end=r.get('start'),r.get('end')
+                    if any(type(v) not in (int,float) or not math.isfinite(v) for v in (start,end)) or not 0<=start<end or round(end*30)<=round(start*30):
+                        raise ValueError('终点须晚于起点至少一帧，请重新标记')
                 timebase=p.get('timebase','source')
+                spans=[]
                 if timebase=='rough':
                     from production_render import rounded_kept_spans
                     preview=l.get('rough_audio') or {}
@@ -1111,24 +1116,31 @@ class ProductionService:
                         video=l.get('rough_video') or {}
                         if video.get('signature')!=preview['signature'] or not Path(video.get('path','')).is_file():
                             raise ValueError('粗剪视频已更新，请刷新后再标记')
-                    in_frame,out_frame=round(start*30),round(end*30)
-                    cursor=0
-                    spans=[]
-                    for a,b in rounded_kept_spans(duration,l['cuts']):
-                        a,b=round(a*30),round(b*30)
-                        lo,hi=max(cursor,in_frame),min(cursor+b-a,out_frame)
-                        if hi>lo:spans.append(((a+lo-cursor)/30,(a+hi-cursor)/30))
-                        cursor+=b-a
-                    if out_frame>cursor or not spans:
-                        raise ValueError('请选择粗剪音轨内至少一帧的区间')
+                    kept=rounded_kept_spans(duration,l['cuts'])
+                    for r in ranges:
+                        in_frame,out_frame=round(r['start']*30),round(r['end']*30)
+                        cursor=0;mapped=[]
+                        for a,b in kept:
+                            a,b=round(a*30),round(b*30)
+                            lo,hi=max(cursor,in_frame),min(cursor+b-a,out_frame)
+                            if hi>lo:mapped.append(((a+lo-cursor)/30,(a+hi-cursor)/30))
+                            cursor+=b-a
+                        if out_frame>cursor or not mapped:
+                            raise ValueError('请选择粗剪音轨内至少一帧的区间')
+                        spans.extend(mapped)
                 elif timebase=='source':
-                    if end>duration or end-start<1/30:
-                        raise ValueError('请标记原片内至少一帧的有效区间')
-                    spans=[(start,end)]
+                    for r in ranges:
+                        start,end=r['start'],r['end']
+                        if end>duration or end-start<1/30:
+                            raise ValueError('请标记原片内至少一帧的有效区间')
+                        spans.append((start,end))
                 else:raise ValueError('未知的删剪时间基准')
                 rows=l.setdefault('manual_cut_suggestions',[])
                 known=[*rows,*l['cuts'],*(l.get('cut_candidates') or [])]
-                additions=[(a,b) for a,b in spans if not any(abs(c['start']-a)<.001 and abs(c['end']-b)<.001 for c in known)]
+                additions=[]
+                for a,b in spans:
+                    if not any(abs(c['start']-a)<.001 and abs(c['end']-b)<.001 for c in known) and not any(abs(x-a)<.001 and abs(y-b)<.001 for x,y in additions):
+                        additions.append((a,b))
                 if not additions:raise ValueError('这段区间已在删剪清单里')
                 reason=('从粗剪视频标记' if p.get('preview_kind')=='video' else '从粗剪试听标记') if timebase=='rough' else '手动标记'
                 if p.get('apply_immediately') is True and timebase=='rough':
@@ -1235,7 +1247,7 @@ class ProductionService:
                     if s['plan'].get('mode')!='layered':raise ValueError('这张画面不是自由图层稿')
                     from production_layered_design import apply_edit,sync_storyboard_manual_edit
                     apply_edit(self.store,d,l,s,p)
-                    sync_storyboard_manual_edit(l,s)
+                    sync_storyboard_manual_edit(l,s,p.get('label') if isinstance(p.get('label'),str) else '修改可编辑图层')
                     return
                 layered=s['plan'].get('mode')=='layered'
                 if layered and action not in {'undo','restore_history','approve_scene'}:

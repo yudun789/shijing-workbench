@@ -212,6 +212,28 @@ class LayeredDesignTests(unittest.TestCase):
         self.lesson=self.project['lessons'][0]
         return self.lesson['scenes'][0]
 
+    def test_batch_layer_edit_is_atomic_and_one_undo_step(self):
+        scene=self.storyboard_manual_fixture()
+        before=scene_signature(scene)
+        operations=[{'id':1,'patch':{'x':120}},{'id':2,'patch':{'opacity':.9}}]
+        with patch('production_layered_design.refresh_layer_previews'),patch('production_layered_design.added_layer_issues',return_value=[]):
+            edited=self.action('edit_layer',scene_id=scene['id'],operations=operations,
+                               label='整体微调',expected_signature=before)
+            lesson=edited['lessons'][0];changed=lesson['scenes'][0]
+            self.assertEqual([layer['x'] for layer in changed['plan']['layers']],[120,0])
+            self.assertEqual(changed['plan']['layers'][1]['opacity'],.9)
+            self.assertEqual(len(changed['history']),1)
+            self.assertEqual(changed['edit_log'][-1]['label'],'整体微调')
+            self.assertEqual(lesson['layered_design']['storyboard_review']['design_signature'],current_design_signature(lesson))
+            self.assertEqual(lesson['layered_design']['storyboard_review']['manual_edits']['count'],1)
+            undone=self.action('undo',scene_id=scene['id'],expected_revision=edited['revision'])
+        restored=undone['lessons'][0]['scenes'][0]
+        self.assertEqual([layer['x'] for layer in restored['plan']['layers']],[100,0])
+        self.assertEqual(restored['plan']['layers'][1]['opacity'],1)
+        self.assertEqual(len(restored['history']),0)
+        with self.assertRaisesRegex(ValueError,'1 至 40 项'):
+            self.action('edit_layer',scene_id=scene['id'],operations=[],expected_signature=scene_signature(restored))
+
     def test_storyboard_manual_edits_and_upload_preserve_library_digest(self):
         scene=self.storyboard_manual_fixture()
         self.assertFalse(is_packaging_source('illustration:original.png'))

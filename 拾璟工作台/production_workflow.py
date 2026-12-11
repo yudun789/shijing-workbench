@@ -268,9 +268,14 @@ def state(project,lesson,blocked_scene_ids=()):
         else:
             design['action']=(next_action('下一步 · 制作样片','goto','output') if design_ok else
                               next_action('查看待审核画面','review') if pending else next_action('确认整课并进入样片制作','approve_design'))
-    output={'open':design_ok,'status':'已出成片' if full else '样片已通过' if approved else '待审核样片' if sample else '待制作样片' if design_ok else '待设计稿通过',
+    premiere_history=[a for a in (lesson.get('artifacts') or []) if a.get('kind') in {'premiere_project','premiere_video'} and Path(a.get('path') or '').is_file()]
+    output={'open':bool(design_ok or layered and premiere_history),'status':'已出成片' if full else '样片已通过' if approved else '待审核样片' if sample else '待制作样片' if design_ok else '待设计稿通过',
             'sample_id':sample['id'] if sample else None,'sample_approved':approved}
-    if design_ok and layered:
+    if not design_ok and layered and premiere_history:
+        output.update(status=f'可查看历史版本（{len(premiere_history)} 版）',
+                      hint='当前设计稿有未确认改动；历史 Premiere 工程和成片仍可查看与下载，确认整课设计稿后可生成新版。',
+                      action=next_action('返回确认新版设计稿','goto','design'))
+    elif design_ok and layered:
         native=current_artifact(project,lesson,'premiere_project')
         produced=current_artifact(project,lesson,'premiere_video')
         if produced and not Path(produced['path']).is_file():

@@ -8,6 +8,10 @@
 .cut-playhead::after{content:"";position:absolute;inset:0 auto 0 calc(50% - 1px);width:2px;background:#23354b;pointer-events:none}
 .cut-selection,.cut-boundary{position:absolute;pointer-events:none;inset-block:0}
 .cut-selection{background:#9c590b30;outline:1px solid #8b5108;z-index:2}
+.cut-selection.cut-staged{background:#d9393d55;outline:1px solid #c5222d;z-index:2}
+.staged-manual-cuts:not(:empty){padding:10px 12px;margin:8px 0;border:1px solid #e4b3b3;border-radius:7px;background:#fff7f7}
+.staged-cut-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.staged-manual-cuts ol{margin:8px 0 0;padding-left:24px}.staged-manual-cuts li{padding:3px 0}.staged-manual-cuts li button{margin-left:10px}
 .cut-boundary{width:3px;background:#8b5108;z-index:3;transform:translateX(-50%)}
 .cut-seek{display:flex;align-items:end;gap:8px;margin:10px 0 6px}
 .cut-seek[hidden],.cut-track [hidden]{display:none}

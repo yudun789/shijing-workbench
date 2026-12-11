@@ -200,13 +200,22 @@ function audioPreparation(){const d=project(),l=lesson();
  return `<section class="panel" id="workflow-audio"><h2>选择主收音</h2>${l.selected_audio?`<p>当前：${esc(l.selected_audio.path)} · 流 ${l.selected_audio.stream_index} · ${esc(l.selected_audio.channel)}</p>`:'<p class="muted">尚未选择</p>'}${trackMarkup(current?[current]:[])}${l.selected_audio&&others.length?`<details><summary>其他试听音轨（${others.length} 条）</summary>${trackMarkup(others)}</details>`:trackMarkup(others)}<div class="actions">${buttons(['auditions','sync'])}</div><div class="fields"><label>音频相对视频偏移（秒）<input id="av-offset" type="number" step="0.001" value="${l.av_offset}"></label><div><p class="muted">正数表示：视频时刻加偏移后读取音频。分析结果需实际试听核对。</p><button id="confirm-sync">${l.sync_confirmed?'更新同步确认':'我已核对同步'}</button></div></div></section>${legacy?`<details><summary>手动调整人物抠像与构图</summary><section class="panel"><div class="fields"><label>抠像方式<select id="key-method"><option value="colorkey">按颜色</option><option value="chromakey" ${keying?.method==='chromakey'?'selected':''}>按色度</option></select></label><label>裁去绿幕外布边（可空）<input id="key-crop" placeholder="x,y,宽,高" value="${esc(keying?.crop?.join(',')||'')}"></label><label>绿幕颜色<input id="key-color" value="${esc(keying?.color||'')}"></label><label>色键范围<input id="key-similarity" type="number" step="0.01" value="${keying?.similarity??.07}"></label><label>边缘柔化<input id="key-blend" type="number" step="0.01" value="${keying?.blend??.02}"></label><label>人物大小倍数<input id="key-scale" type="number" step="0.05" value="${keying?.scale??1}"></label><label>人物水平偏移<input id="key-x" type="number" value="${keying?.x||0}"></label><label>人物垂直偏移<input id="key-y" type="number" value="${keying?.y||0}"></label></div><div class="actions"><button id="save-keying">保存构图参数</button>${buttons(['key_preview','defects','compose'])}</div>${l.key_preview?`<div class="canvas"><svg viewBox="0 0 1920 1080"><image href="${l.key_preview.background.path_url}" width="1920" height="1080"/><image id="teacher-drag" href="${l.key_preview.foreground.path_url}" x="${l.key_preview.x}" y="${l.key_preview.y}" width="${l.key_preview.w}" height="${l.key_preview.h}"/></svg></div><p class="muted">拖动人物预览后保存构图参数，重新合成后生效。</p>`:''}</section></details>`:''}`}
 function cuts(){const l=lesson();return `${recordingPreparation()}${audioPreparation()}<section class="panel"><h2>口播与文稿</h2><p class="muted">以实际口播为准。智能粗剪只是建议，最终删剪以时间轴上的选择为准；原视频保留。</p><div class="actions">${l.workflow?.steps.cuts.action?.value==='prepare_editing'?'<button type="button" class="primary" id="prepare-editing">一键处理口播、文稿与删剪</button>':''}</div><p>逐字数据：${l.words.length} 项 · ${l.transcript?esc(l.transcript.source):'尚未转写'}</p><details><summary>查看本课口播文字</summary><p>${l.words.map((w,i)=>`<button class="word-edit" data-word-index="${i}" title="${w.start.toFixed(2)}秒 点击校订识别文字">${esc(w.display||w.text)}</button>`).join('')}</p></details><details><summary>文稿差异 ${(l.script_differences||[]).length} 处</summary><div class="table-scroll"><table><tr><th>位置</th><th>实际口播</th><th>文稿</th></tr>${(l.script_differences||[]).map(v=>`<tr><td>${v.start.toFixed(1)}秒</td><td>${esc(v.spoken)}</td><td>${esc(v.script)}</td></tr>`).join('')}</table></div></details></section><section class="panel cut-editor"><h2 id="workflow-cuts">粗剪时间轴</h2>${roughAudioPanel(l)}${cutTimelineMarkup(l,'source')}<details id="cut-review-list"><summary>删剪区间 · ${(l.cuts||[]).length+(cutSuggestions(l)||[]).length} 项</summary>${cutReviewTable(l)}</details>${(l.defect_candidates||[]).map(r=>`<div class="artifact"><p>人物画面 ${r.source_start.toFixed(2)}—${r.source_end.toFixed(2)}秒 · ${esc(r.reason)} · ${r.reviewed?'已核对':'待核对'}</p><div class="actions"><button data-seek-source="${Math.max(0,r.source_start-1)}">播放附近</button><button data-defect="${r.id}" data-choice="cover">在知识点处用全屏覆盖</button><button data-defect="${r.id}" data-choice="ignore">这是正常动作 忽略</button></div></div>`).join('')}<div class="actions"><button id="confirm-cuts" ${l.main_audio_ready&&(l.cut_reviewed||Array.isArray(l.cut_candidates)||l.manual_cut_suggestions?.length)?'':'disabled'}>${l.cut_reviewed?'重新应用删剪':'应用删剪并更新剪后画面'}</button></div><p class="muted">${l.cut_reviewed?'当前删剪已应用；可继续在上方剪后时间轴标记并删除。':'核对智能建议，可取消误删；剪后画面生成后还能继续剪。'}</p></section>`}
 function design(){const l=lesson(),s=scene();return `${designSkillsNotice()}${productionAINotice()}${productionAIReviewPanel()}<div class="actions">${buttons(['design','semantic'])}<button data-open-project-rules>项目规则与批量预览</button><button id="regenerate-scene">仅重新排版本段</button></div>${l.design_generation?`<div class="notice">最近生成：${new Date(l.design_generation.at*1000).toLocaleString()} · 已重算 ${l.design_generation.refreshed_scenes.length} 段 · 段前标记 ${l.design_generation.marker_count} 处${l.design_generation.locked_skipped.length?' · 锁定保留 '+l.design_generation.locked_skipped.join('、'):''}。人工修改优先保留，其余画面按当前规则生成。</div>`:''}<p class="muted">在画面上选择正文或图片并拖动；双击文字可直接改字，按 Ctrl＋Enter 保存。精修可改对齐与字号；Ctrl＋Z 撤销，修改记录可点回某一步。标题仍保持模板样式。每次调整自动保存，仅本段重新待审。</p>${s?`<div class="design-grid"><div class="scene-list">${l.scenes.map(x=>`<button class="scene-row ${x.id===sid?'active':''}" data-scene="${x.id}">${esc(x.plan.scene.title)}<small>${x.id} · ${x.locked?'已锁定':x.review_current?'当前版本通过':'待审核'}</small></button>`).join('')}</div><div><div id="design-canvas" class="canvas">${s.preview_svg}</div><div class="canvas-label"><span>${s.plan.scene.start.toFixed(1)}—${s.plan.scene.end.toFixed(1)}秒</span><span>1920×1080 · ${esc(s.plan.mode_label)}</span></div>${backgroundSelectionPanel()}<p class="muted">本段段前标记：${(s.plan.layout?.nodes||[]).filter(n=>n.marker).length} 处 · ${s.plan.rule_application?.refreshed?'已按当前规则重算':'已有版本'} · 字号沿用已确认基准</p><details><summary>查看本段采用的规则</summary><ul>${(s.plan.rule_trace||[]).map(r=>`<li>${esc(r.id)} ${esc(r.title)}：${esc(r.reason)}</li>`).join('')}</ul></details><div class="issues">${(s.review_blockers||s.plan.blockers).map(esc).join('<br>')}</div><div class="actions"><button data-mode="presenter">仅讲师</button><button data-mode="side">人物＋侧板</button><button data-mode="full">全屏</button><button id="confirm-content">我已核对本段内容</button><button id="approve-scene" class="primary">本段通过</button><button id="undo-scene">撤销本段上次修改</button><button id="lock-scene">${s.locked?'解锁':'锁定'}</button></div>${sceneDesignSkills()}${textEditorPanel()}<section class="panel property"><h3>画面内调整</h3><p id="object-label" class="muted">选择画面中的文字或图片</p><div class="fields"><label>横向位置<input id="object-x" type="number"></label><label>纵向位置<input id="object-y" type="number"></label><label>文字框/图片宽度<input id="object-w" type="number"></label><label>图片高度<input id="object-h" type="number"></label><label>本段出现时机（秒）<input id="object-time" type="number" step="0.033"></label></div><label>正文内容<textarea id="object-text" rows="3"></textarea></label><div class="actions"><button id="apply-object">保存选中对象</button></div><label>用一句话修改<input id="instruction" placeholder="例如：正文字间距大一点／选中的段落左对齐／段间距增加8像素"></label><div class="actions"><button id="apply-instruction">应用描述中的修改</button><button id="record-instruction">麦克风描述修改</button><span id="voice-instruction-state" class="muted"></span></div></section><details><summary>从已提供的PPT或素材库选图</summary><div class="figure-library">${(l.media_library||[]).map((m,i)=>`<button data-library-figure="${i}"><img loading="lazy" src="${m.path_url}" alt=""><small>${esc(m.label)}</small></button>`).join('')||'请先读取文稿/PPT及素材库'}</div></details><details><summary>本段实际口播与判断依据</summary><p>${esc(l.words.filter(w=>s.plan.scene.start<=w.start&&w.start<s.plan.scene.end).map(w=>w.display||w.text).join(''))}</p><p>${esc((s.semantic?.result?.analysis?.task_summary)||'基础文字线索或既有项目人工修改')}</p></details></div></div>`:'<div class="empty">先读取文稿/PPT、完成剪辑与人物合成，再生成设计稿。导入现有两节课时可复用已通过的粗剪。</div>'}`}
+function safeDownloadName(lessonName,version,ext,suffix=''){
+ const base=String(lessonName||'课节').replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g,'－').replace(/\s+/g,' ').trim()||'课节';
+ return `${base}_v${version}${suffix}.${ext}`;
+}
+function downloadHref(url,filename){return `${url}${url.includes('?')?'&':'?'}download=${encodeURIComponent(filename)}`}
 function premiereProjectOutput(l,current){
- const projects=l.artifacts.filter(a=>a.kind==='premiere_project').slice().reverse();
+ const projects=l.artifacts.filter(a=>a.kind==='premiere_project').slice().sort((a,b)=>(b.pr_project?.version||0)-(a.pr_project?.version||0));
  if(!projects.length)return '';
  const states={pending:'待人工验收',passed:'人工验收通过',failed:'人工验收未通过'};
  const checks={media:'媒体链接已核对',editability:'文字、原生形状和遮罩可编辑',animation:'动画和切点已核对'};
- return '<section class="panel"><h2>Premiere 工程与人工验收</h2>'+projects.map(a=>{
-  const review=a.host_review,dependencies=review.dependencies;
+ const awaiting=!l.design_approval;
+ return '<section class="panel"><h2>Premiere 工程与人工验收</h2>'+(awaiting?'<p class="notice">当前设计稿有未确认改动。以下历史工程仍可查看与下载；确认整课设计稿后可生成新版。</p>':'')+projects.map(a=>{
+  const review=a.host_review||{},dependencies=review.dependencies||[],version=a.pr_project.version;
+  const filename=ext=>safeDownloadName(l.name,version,ext);
+  const reportName=safeDownloadName(l.name,version,'json','-工程回读');
+  const tag=a.id===current?'当前版本':'历史版本（对应旧版设计稿）';
   const form=a.id!==current?'':'<form data-project-host-review="'+esc(a.id)+'">'+
    '<fieldset><legend>人工核验</legend>'+Object.entries(checks).map(([key,label])=>
    '<label class="checkline"><input type="checkbox" name="'+key+'" '+(review.checks?.[key]?'checked':'')+'> '+esc(label)+'</label>').join('')+
@@ -219,24 +228,31 @@ function premiereProjectOutput(l,current){
    '<div class="actions"><button name="decision" value="passed">登记验收通过</button>'+
    '<button name="decision" value="failed">登记验收未通过</button></div></fieldset></form>';
   return '<div class="artifact" id="workflow-artifact-'+esc(a.id)+'"><strong>工程 V'+
-   esc(a.pr_project.version)+' · '+esc(a.fps||30)+' fps · '+esc(states[review.status])+'</strong><p>'+esc(a.pr_project.path)+'</p>'+
-   '<div class="actions"><a href="'+esc(a.path_url)+'" download>下载 .prproj</a>'+
-   '<a href="'+esc(a.structure_report.path_url)+'" download>下载工程回读报告</a>'+
-   '<a href="'+esc(a.subtitle_file.path_url)+'" download>下载字幕</a></div>'+form+'</div>';
+   esc(version)+' · '+esc(a.fps||30)+' fps · '+esc(states[review.status]||'待人工验收')+'</strong><p class="muted">'+tag+'</p><p>'+esc(a.pr_project.path)+'</p>'+
+   (a.movie?.path_url?'<video controls preload="none" src="'+esc(a.movie.path_url)+'"></video>':'')+
+   '<div class="actions"><a href="'+esc(downloadHref(a.path_url,filename('prproj')))+'" download="'+esc(filename('prproj'))+'">下载 .prproj</a>'+
+   (a.movie?.path_url?'<a href="'+esc(downloadHref(a.movie.path_url,filename('mp4')))+'" download="'+esc(filename('mp4'))+'">下载成片 MP4</a>':'')+
+   (a.structure_report?.path_url?'<a href="'+esc(downloadHref(a.structure_report.path_url,reportName))+'" download="'+esc(reportName)+'">下载工程回读报告</a>':'')+
+   (a.subtitle_file?.path_url?'<a href="'+esc(downloadHref(a.subtitle_file.path_url,filename('srt')))+'" download="'+esc(filename('srt'))+'">下载字幕</a>':'')+'</div>'+form+'</div>';
  }).join('')+'</section>';
 }
 function premiereOutput(l){
  const current=l.workflow?.steps.output.current_artifact_id;
  const videos=l.artifacts.filter(a=>a.kind==='premiere_video').slice().sort((a,b)=>
-  Number(b.id===current)-Number(a.id===current)||(b.created??0)-(a.created??0));
- if(l.layered_design)return '<section class="panel"><h2>Premiere 工程帧率</h2><div class="fields"><label>fps<select id="premiere-fps">'+(![25,30].includes(project().output?.fps)?'<option value="" disabled selected>请选择 25 或 30 fps</option>':'')+'<option value="25" '+(project().output?.fps===25?'selected':'')+'>25 fps</option><option value="30" '+(project().output?.fps===30?'selected':'')+'>30 fps</option></select></label></div><div class="actions"><button id="save-premiere-fps">保存并确认</button><span>'+(project().output?.fps_confirmed?'已确认 '+esc(project().output?.fps)+' fps':'待确认')+'</span></div></section>'+premiereProjectOutput(l,current)+(videos.length?'<section class="panel"><h2>历史成片与 Premiere 工程</h2>'+videos.map((a,index)=>
+  (b.pr_project?.version??b.version??0)-(a.pr_project?.version??a.version??0)||(b.created??0)-(a.created??0));
+ if(l.layered_design)return '<section class="panel"><h2>Premiere 工程帧率</h2><div class="fields"><label>fps<select id="premiere-fps">'+(![25,30].includes(project().output?.fps)?'<option value="" disabled selected>请选择 25 或 30 fps</option>':'')+'<option value="25" '+(project().output?.fps===25?'selected':'')+'>25 fps</option><option value="30" '+(project().output?.fps===30?'selected':'')+'>30 fps</option></select></label></div><div class="actions"><button id="save-premiere-fps">保存并确认</button><span>'+(project().output?.fps_confirmed?'已确认 '+esc(project().output?.fps)+' fps':'待确认')+'</span></div></section>'+premiereProjectOutput(l,current)+(videos.length?'<section class="panel"><h2>历史成片与 Premiere 工程</h2>'+videos.map((a,index)=>{
+  const version=a.pr_project?.version??a.version??index+1;
+  const name=(ext,suffix='')=>safeDownloadName(l.name,version,ext,suffix);
+  return (
   '<div class="artifact" id="workflow-artifact-'+esc(a.id)+'"><strong>'+
-  (a.id===current?'当前成片 · ':index===0?'最近发布 · ':'历史版本 · ')+new Date(a.created*1000).toLocaleString()+
+  (a.id===current?'当前版本 · ':'历史版本（对应旧版设计稿） · ')+new Date(a.created*1000).toLocaleString()+
   '</strong><video controls preload="none" src="'+esc(a.path_url)+'"></video><div class="actions">'+
-  '<a href="'+esc(a.path_url)+'" download="成片.mp4">下载成片</a>'+
-  '<a href="'+esc(a.pr_project.path_url)+'" download="'+esc(a.pr_project.path?.split(/[\\/]/).at(-1)||'课节.prproj')+'">'+(a.native_graphics?.text_layers?'下载可编辑 PR 工程':'下载 PR 工程')+'</a>'+
-  '<a href="'+esc(a.subtitle_file.path_url)+'" download="字幕.srt">下载字幕</a></div>'+
-  (a.id===current&&a.native_graphics?.text_layers?'<p class="muted">在 PR 打开工程，播放头停在文字已出现的位置。按 T，在节目监视器里点文字即可编辑。</p>':'')+'</div>').join('')+'</section>'+premiereFeedbackMarkup(l,current):'');
+  '<a href="'+esc(downloadHref(a.path_url,name('mp4')))+'" download="'+esc(name('mp4'))+'">下载成片</a>'+
+  (a.pr_project?.path_url?'<a href="'+esc(downloadHref(a.pr_project.path_url,name('prproj')))+'" download="'+esc(name('prproj'))+'">'+(a.native_graphics?.text_layers?'下载可编辑 PR 工程':'下载 PR 工程')+'</a>':'')+
+  (a.structure_report?.path_url?'<a href="'+esc(downloadHref(a.structure_report.path_url,name('json','-工程回读')))+'" download="'+esc(name('json','-工程回读'))+'">下载工程回读报告</a>':'')+
+  (a.subtitle_file?.path_url?'<a href="'+esc(downloadHref(a.subtitle_file.path_url,name('srt')))+'" download="'+esc(name('srt'))+'">下载字幕</a>':'')+'</div>'+
+  (a.id===current&&a.native_graphics?.text_layers?'<p class="muted">在 PR 打开工程，播放头停在文字已出现的位置。按 T，在节目监视器里点文字即可编辑。</p>':'')+'</div>');
+ }).join('')+'</section>'+premiereFeedbackMarkup(l,current):'');
  const packages=l.artifacts.filter(a=>a.kind==='nle_project'&&a.premiere_finishing).slice().reverse();
  return packages.length?`<section class="panel"><h2>本课 Premiere 时间线</h2>${packages.map(a=>`<div class="artifact" id="workflow-artifact-${esc(a.id)}"><strong>${new Date(a.created*1000).toLocaleString()}</strong><div class="actions"><a href="${esc(a.path_url)}" download>下载时间线包</a></div></div>`).join('')}<p class="muted">解压后在 Premiere 导入 Premiere.xml。对正机位轨应用 Ultra Key，再调整人物位置、缩放和裁切。</p></section>`:'';
 }
@@ -405,7 +421,7 @@ function roughAudioPanel(l){
  const video=l.rough_video?.path_url;
  const videoJob=state.jobs.find(j=>j.project_id===pid&&j.lesson_id===lid&&j.kind==='rough_video'&&j.input_version===l.input_version);
  const videoBusy=videoJob&&['queued','running'].includes(videoJob.status);
- const videoControls=video?`<video id="rough-video-player" controls playsinline preload="metadata" src="${esc(video)}"></video><div class="cut-mark-actions"><button type="button" id="mark-video-start">标记删剪起点</button><button type="button" id="mark-video-end">标记删剪终点</button><button type="button" id="add-video-cut" disabled>剪掉所选区间</button><span id="manual-video-status" role="status" class="muted" hidden></span></div>`:
+ const videoControls=video?`<video id="rough-video-player" controls playsinline preload="metadata" src="${esc(video)}"></video><div class="cut-mark-actions"><button type="button" id="mark-video-start">标记删剪起点</button><button type="button" id="mark-video-end">标记删剪终点</button><button type="button" id="stage-video-cut" disabled>加入待删清单</button><button type="button" id="add-video-cut" disabled>剪掉所选区间</button><span id="manual-video-status" role="status" class="muted" hidden></span></div>`:
   `${sourceCutPlayer(l)}${videoBusy?`<p role="status">${esc(videoJob.message||'正在生成剪后画面')}</p>`:videoJob?.error?`<p class="issues">${esc(videoJob.error)} <button type="button" data-task="rough_video">重试生成剪后画面</button></p>`:ready?'<p class="muted">正在准备剪后画面；当前显示原片。</p>':''}`;
  return `<div id="workflow-rough-audio" class="cut-editor-main"><div class="cut-editor-preview">${videoControls}</div>${ready?`<audio id="rough-audio-player" ${video?'':'controls'} preload="metadata" src="${esc(ready)}"></audio><div class="cut-editor-controls"><label>播放速度 <select id="rough-audio-rate">${[0.75,1,1.25,1.5,1.75,2].map(rate=>`<option value="${rate}" ${rate===1?'selected':''}>${rate}×</option>`).join('')}</select></label>${next}</div>`:busy?`<p role="status">${esc(statuses[job.status])} · ${esc(job.message)}</p>`:`${job?.error?`<p class="issues">${esc(job.error)}</p>`:''}${l.cut_reviewed?`<button type="button" data-task="rough_audio" ${l.main_audio_ready?'':'disabled'}>生成剪后音轨</button>`:'<p class="muted">在下方核对智能删剪建议，应用后生成剪后音轨和画面。</p>'}`}${cutTimelineMarkup(l,'output')}</div>`;
 }
@@ -468,13 +484,27 @@ async function downloadDesignHistory(button){
 function sourceCutPlayer(l){
  return `${l.assets.main_video?`<video id="cut-source-video" controls playsinline preload="metadata" src="${esc(l.assets.main_video.path_url)}"></video><p class="muted">回看原片，核对建议删剪的区间。</p>${l.selected_audio?`<audio id="cut-source-audio" preload="none" src="${l.selected_audio.preview?.path_url||(l.selected_audio.channel==='stereo'&&l.selected_audio.path.toLowerCase().endsWith('.wav')?l.selected_audio.path_url:'')}"></audio>`:''}`:''}`;
 }
-function wireManualCut(){
- wireCutMarks('rough-audio-player','mark-cut-start','mark-cut-end','add-manual-cut','manual-cut-status');
- wireCutMarks('rough-video-player','mark-video-start','mark-video-end','add-video-cut','manual-video-status');
+const stagedCutSets=new Map();
+let stagedCuts=[];
+function renderStagedCuts(){
+ const slot=$('staged-manual-cuts'),track=document.querySelector('.output-track'),duration=lesson()?.rough_audio?.duration;
+ if(slot)slot.innerHTML=stagedCuts.length?`<div class="staged-cut-heading"><strong>待删清单 · ${stagedCuts.length} 段</strong><button type="button" data-clear-staged>清空待删</button></div><ol>${stagedCuts.map((r,i)=>`<li>${preciseCutTime(r.start)} — ${preciseCutTime(r.end)} <button type="button" data-remove-staged="${i}">移除</button></li>`).join('')}</ol>`:'';
+ if(slot){slot.querySelector('[data-clear-staged]')?.addEventListener('click',()=>{stagedCuts.length=0;renderStagedCuts()});slot.querySelectorAll('[data-remove-staged]').forEach(button=>button.onclick=()=>{stagedCuts.splice(Number(button.dataset.removeStaged),1);renderStagedCuts()})}
+ if(track&&duration>0){track.querySelectorAll('.cut-staged').forEach(node=>node.remove());stagedCuts.forEach(r=>{const node=document.createElement('span');node.className='cut-selection cut-staged';node.style.left=100*r.start/duration+'%';node.style.width=100*(r.end-r.start)/duration+'%';track.append(node)})}
+ for(const id of ['add-manual-cut','add-video-cut']){const button=$(id);if(button){button.textContent=stagedCuts.length?`一次性删剪（${stagedCuts.length} 段）`:'剪掉所选区间';button.disabled=!stagedCuts.length&&button.dataset.valid!=='true'}}
 }
-function wireCutMarks(playerId,startId,endId,saveId,statusId){
+function wireManualCut(){
+ const preview=lesson()?.rough_audio;
+ stagedCuts=stagedCutSets.get(`${pid}:${lid}:${preview?.signature}`)||[];
+ stagedCutSets.set(`${pid}:${lid}:${preview?.signature}`,stagedCuts);
+ wireCutMarks('rough-audio-player','mark-cut-start','mark-cut-end','stage-manual-cut','add-manual-cut','manual-cut-status');
+ wireCutMarks('rough-video-player','mark-video-start','mark-video-end','stage-video-cut','add-video-cut','manual-video-status');
+ renderStagedCuts();
+}
+function wireCutMarks(playerId,startId,endId,stageId,saveId,statusId){
  const player=$(playerId),save=$(saveId),status=$(statusId);
  if(!player||!save||!status)return;
+ const stage=$(stageId);
  const video=player.tagName==='VIDEO';
  const preview=lesson().rough_audio;
  const other=$(video?'rough-audio-player':'rough-video-player');
@@ -487,17 +517,34 @@ function wireCutMarks(playerId,startId,endId,saveId,statusId){
   if(edge==='start')start=time;else end=time;
   showRoughCutMarks(start,end,preview.duration);
   const valid=start!==null&&end!==null&&Math.round(end*30)>Math.round(start*30);
-  save.disabled=!valid;
+  save.dataset.valid=String(valid);
+  if(stage)stage.disabled=!valid;
+  renderStagedCuts();
   status.hidden=false;
   status.textContent='起点 '+marker(start)+' · 终点 '+marker(end)+(start!==null&&end!==null&&!valid?'。终点须在起点之后至少一帧。':'');
  }
  $(startId).onclick=()=>mark('start');
  $(endId).onclick=()=>mark('end');
+ if(stage)stage.onclick=()=>{
+  if(start===null||end===null||Math.round(end*30)<=Math.round(start*30))return;
+  const range={start,end};
+  if(stagedCuts.length>=100)return toast('待删清单最多 100 段');
+  if(!stagedCuts.some(r=>Math.round(r.start*30)===Math.round(start*30)&&Math.round(r.end*30)===Math.round(end*30)))stagedCuts.push(range);
+  stagedCuts.sort((a,b)=>a.start-b.start||a.end-b.end);
+  start=end=null;save.dataset.valid='false';stage.disabled=true;
+  showRoughCutMarks(null,null,preview.duration);
+  status.textContent='已加入待删清单，可继续标记下一段';
+  renderStagedCuts();
+ };
  save.onclick=async()=>{
+  const staged=stagedCuts;
+  const ranges=stagedCuts.slice();
+  if(start!==null&&end!==null&&Math.round(end*30)>Math.round(start*30)&&!ranges.some(r=>Math.round(r.start*30)===Math.round(start*30)&&Math.round(r.end*30)===Math.round(end*30)))ranges.push({start,end});
+  if(!ranges.length)return;
   save.disabled=true;
-  if(await act('add_manual_cut',{start,end,timebase:'rough',preview_kind:video?'video':'audio',preview_signature:preview.signature,expected_revision:project().revision,apply_immediately:true})){
-   toast('所选区间已剪掉，正在更新剪后画面和音轨');
-  }else save.disabled=false;
+  if(await act('add_manual_cut',{ranges,timebase:'rough',preview_kind:video?'video':'audio',preview_signature:preview.signature,expected_revision:project().revision,apply_immediately:true})){
+   staged.length=0;stagedCuts.length=0;renderStagedCuts();toast(`已一次性删剪 ${ranges.length} 段，正在更新剪后画面和音轨`);
+  }else renderStagedCuts();
  };
 }
 

@@ -6,7 +6,7 @@ import os
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 from core import Workbench, ROOT, within
 from decision_service import DecisionService
 from execution_review import ExecutionReview
@@ -35,7 +35,7 @@ def make_handler(workbench, port):
             body=json.dumps(value,ensure_ascii=False).encode('utf-8')
             self.send_response(status);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Content-Length',str(len(body)));self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(body)
 
-        def file(self,path,video=False):
+        def file(self,path,video=False,download_name=None):
             if not path.is_file():
                 self.send_error(404);return
             size=path.stat().st_size;begin=0;end=size-1;status=200
@@ -51,7 +51,12 @@ def make_handler(workbench, port):
                 if begin>=size or begin>end:
                     self.send_response(416);self.send_header('Content-Range',f'bytes */{size}');self.send_header('Content-Length','0');self.end_headers();return
                 status=206
-            self.send_response(status);self.send_header('Content-Type',mimetypes.guess_type(path.name)[0] or 'application/octet-stream');self.send_header('Content-Length',str(end-begin+1));self.send_header('Accept-Ranges','bytes');self.send_header('Cache-Control','no-store' if video else 'max-age=60');self.send_header('X-Content-Type-Options','nosniff')
+            attachment=download_name is not None or path.suffix.lower()=='.prproj'
+            self.send_response(status);self.send_header('Content-Type','application/octet-stream' if path.suffix.lower()=='.prproj' else mimetypes.guess_type(path.name)[0] or 'application/octet-stream');self.send_header('Content-Length',str(end-begin+1));self.send_header('Accept-Ranges','bytes');self.send_header('Cache-Control','no-store' if video else 'max-age=60');self.send_header('X-Content-Type-Options','nosniff')
+            if attachment:
+                name=re.sub(r'[\\/\x00-\x1f\x7f]', '－', str(download_name if download_name is not None else path.name)).strip(' .－') or path.name
+                ascii_name=re.sub(r'[^A-Za-z0-9._ -]', '_', name).strip(' .') or 'download'+path.suffix.lower()
+                self.send_header('Content-Disposition',f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(name,safe="")}')
             if status==206:self.send_header('Content-Range',f'bytes {begin}-{end}/{size}')
             self.end_headers()
             if self.command=='HEAD':return
@@ -84,7 +89,7 @@ def make_handler(workbench, port):
                 if path.startswith('/api/production-media/'):
                     parts=path.split('/')
                     if len(parts)!=5:raise ValueError('项目素材地址无效')
-                    return self.file(production.media(parts[3],parts[4]),True)
+                    return self.file(production.media(parts[3],parts[4]),True,params.get('download',[None])[0])
                 if path=='/api/evidence':return self.reply(workbench.evidence(params.get('source',[''])[0] or None))
                 if path=='/api/decision-scenes':return self.reply(decisions.public_scenes())
                 if path=='/api/decision-examples':return self.reply(decisions.examples())

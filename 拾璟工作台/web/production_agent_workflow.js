@@ -27,6 +27,7 @@ function cutSeekControl(axis,manual=false){
   <button type="submit">定位</button>
   ${manual?`<button type="button" id="mark-cut-start">标记起点</button>
   <button type="button" id="mark-cut-end">标记终点</button>
+  <button type="button" id="stage-manual-cut" disabled>加入待删清单</button>
   <button type="button" id="add-manual-cut" disabled>剪掉所选区间</button>`:''}</form>`;
 }
 function cutPlayhead(axis){
@@ -47,6 +48,7 @@ function cutTimelineMarkup(l,axis){
   <div class="cut-track output-track"><span class="cut-selection" data-cut-selection hidden></span><span class="cut-boundary" data-cut-mark-start hidden></span><span class="cut-boundary" data-cut-mark-end hidden></span>${joins}${cutPlayhead('output')}</div>
   </div></div>
   ${cutSeekControl('output',ready&&!l.rough_video?.path_url)}
+  <div id="staged-manual-cuts" class="staged-manual-cuts" aria-live="polite"></div>
   ${l.rough_video?.path_url?'<p class="muted">在音波轨道空白处拖动可选中区间，再点“剪掉所选区间”；接点可直接定位。</p>':''}
   <p id="manual-cut-status" class="muted" role="status" hidden></p>
   <p data-cut-timeline-status="output" role="status" class="muted"></p></section>`;
