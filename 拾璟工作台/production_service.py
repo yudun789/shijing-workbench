@@ -11,9 +11,107 @@ from production_store import (ProjectStore,uid,now,scene_signature,current_desig
 from production_media import fingerprint
 from production_workflow import (audio_confirmed,current_artifact,main_audio_ready,material_checklist,
     materials_ready,record_audio_confirmation,require_main_audio,reset_sample,reset_transcript,
-    rough_audio_current,state as workflow_state)
+    rough_audio_current,rough_audio_signature,state as workflow_state)
 from atomic_json import read as read_json
 from PIL import Image
+
+class JobStopped(ValueError):
+    """A paused, cancelled or replaced execution no longer owns the job."""
+
+
+ROUGH_KINDS={'rough_audio','rough_video'}
+
+
+def same_rough_input(job,lesson):
+    return (job.get('input_version')==lesson['input_version'] and
+            job.get('rough_signature')==rough_audio_signature(lesson))
+
+
+CUT_LISTS=('cuts','cut_candidates','manual_cut_suggestions')
+
+
+def cut_snapshot(lesson):
+    return {key:lesson[key] for key in CUT_LISTS if key in lesson}
+
+
+def update_cut_version(lesson):
+    if any(s.get('locked') for s in lesson['scenes']):
+        raise ValueError('删剪变更影响锁定画面，请先解锁')
+    lesson.update(input_version=lesson['input_version']+1,rough_audio_required=True,
+                  composition=None,source_srt=None,design_approval=None)
+    reset_sample(lesson)
+
+
+def apply_cut_batch(lesson,groups,duration,reason):
+    from production_render import rounded_kept_spans
+    before=copy.deepcopy(cut_snapshot(lesson))
+    initial=rounded_kept_spans(duration,lesson['cuts'])
+    batch_id=uid()
+    counts=dict(added_count=0,enabled_count=0,duplicate_skipped_count=0,merged_count=0)
+    pending=[c for key in CUT_LISTS[1:] for c in lesson.get(key) or [] if not c.get('reviewed')]
+    for group in groups:
+        outcomes=set()
+        for a,b in group:
+            cuts=lesson['cuts']
+            # An output selection can map to several disjoint source intervals.
+            if not any(start<b and end>a for start,end in rounded_kept_spans(duration,cuts)):
+                continue
+            def matches(c):
+                return abs(c['start']-a)<.001 and abs(c['end']-b)<.001
+            disabled=next((c for c in cuts if not c.get('enabled') and matches(c)),None)
+            suggestions=[c for c in pending if not c.get('reviewed') and matches(c)]
+            for row in suggestions:row.update(reviewed=True,batch_id=batch_id)
+            merged=[]
+            # Expand to the entire connected component, including older overlapping cuts.
+            while True:
+                overlaps=[c for c in cuts if c.get('enabled') and c['start']<b and c['end']>a]
+                if not overlaps:break
+                for row in overlaps:
+                    cuts.remove(row)
+                    a=min(a,row['start'])
+                    b=max(b,row['end'])
+                merged.extend(overlaps)
+            if disabled:
+                row=disabled
+            else:
+                row={**(suggestions[0] if suggestions else {'reason':reason,'source':'manual'}),'id':uid()}
+                cuts.append(row)
+            row.update(start=a,end=b,enabled=True,reviewed=True,status='user_selected',batch_id=batch_id)
+            outcomes.add('enabled' if disabled or suggestions else 'merged' if merged else 'added')
+        outcome=next((key for key in ('enabled','merged','added') if key in outcomes),'duplicate_skipped')
+        counts[outcome+'_count']+=1
+    kept=rounded_kept_spans(duration,lesson['cuts'])
+    if not kept:raise ValueError('删剪后没有可试听的内容')
+    changed=before!=cut_snapshot(lesson)
+    if changed:
+        update_cut_version(lesson)
+        lesson['cut_batch_undo']={'batch_id':batch_id,'before':before,'cut_reviewed':lesson.get('cut_reviewed',False),
+                                  'after_digest':digest(cut_snapshot(lesson)),'input_version':lesson['input_version']}
+        lesson['cut_reviewed']=True
+    def seconds(spans):
+        return sum(end-start for start,end in spans)
+    def affected(scene):
+        timing=scene['plan']['scene']
+        spans=timing.get('source_kept_spans') or [{'source_start':timing['start'],'source_end':timing['end']}]
+        return any(max(s['source_start'],start,a)<min(s['source_end'],end,b)
+                   for s in spans for start,end in initial for group in groups for a,b in group)
+    lesson['last_cut_receipt']=dict(batch_id=batch_id,input_version=lesson['input_version'],selected_count=len(groups),
+        **counts,net_deleted_seconds=round(seconds(initial)-seconds(kept),6),expected_body_duration=round(seconds(kept),6),
+        join_count=len(kept)-1,affected_scene_ids=[s['id'] for s in lesson['scenes'] if affected(s)],
+        preview_signature=rough_audio_signature(lesson),can_undo=changed)
+
+
+def undo_cut_batch(lesson,batch_id):
+    undo=lesson.get('cut_batch_undo')
+    if (not undo or undo['batch_id']!=batch_id or undo['input_version']!=lesson['input_version']
+            or undo['after_digest']!=digest(cut_snapshot(lesson))):
+        raise ValueError('该批删剪已撤销或清单已变化，请刷新后核对')
+    update_cut_version(lesson)
+    for key in CUT_LISTS:lesson.pop(key,None)
+    lesson.update(undo['before'],cut_reviewed=undo['cut_reviewed'])
+    lesson.pop('cut_batch_undo')
+    lesson.pop('last_cut_receipt',None)
+
 
 class ProductionService:
     def __init__(self,workbench,decisions,semantics,directory=None):
@@ -27,8 +125,29 @@ class ProductionService:
         self.store.online_ai_config(migrate=True)
         for path in self.jobdir.glob('*.json'):
             j=read_json(path)
-            if j['status']=='running':j.update(status='interrupted',message='上次进程中断，可从已完成步骤恢复');write_json(path,j)
+            if j['status']=='running':
+                self._transition(j,'interrupted',message='上次进程中断，可从已完成步骤恢复')
+            elif j['status']=='cancelling':
+                self._transition(j,'cancelled',message='已取消',finished=now())
         self._start()
+
+    def _transition(self,j,status,**changes):
+        j.update(status=status,state_version=j.get('state_version',0)+1,**changes)
+        write_json(self.jobdir/(j['id']+'.json'),j)
+
+    def require_live(self,j):
+        # Caller holds the service lock through the write (including project commits).
+        live=read_json(self.jobdir/(j['id']+'.json'))
+        if (live.get('run_id')!=j.get('run_id') or live.get('state_version')!=j.get('state_version')
+                or live['status'] not in {'queued','running'} or live['status']!=j['status']):
+            raise JobStopped('任务已暂停、取消或被替代，已完成步骤保留')
+        return live
+
+    def save_progress(self,j):
+        with self.lock:
+            self.require_live(j)
+            write_json(self.jobdir/(j['id']+'.json'),j)
+
     def jobs(self):
         rows=sorted((read_json(p) for p in self.jobdir.glob('*.json')),key=lambda j:j['created'],reverse=True)
         from queue_context import project_context
@@ -98,6 +217,7 @@ class ProductionService:
                     try:self.require_generation(d,l,scoped=scoped)
                     except ValueError as exc:l[field]=str(exc)
                     else:l[field]=None
+                l['rough_signature']=rough_audio_signature(l)
                 if not rough_audio_current(l):l.pop('rough_audio',None)
                 video=l.get('rough_video') or {}
                 if not l.get('rough_audio') or video.get('signature')!=l['rough_audio']['signature'] or not Path(video.get('path','')).is_file():
@@ -328,8 +448,16 @@ class ProductionService:
             if kind=='export_pr':raise ValueError('本机Adobe原生文字模板导出尚未跑通，已后移；请使用本地可编辑工程或PR/剪映时间线包')
             editing={'prepare_editing','audio_preview','transcribe','documents','cuts'}
             same=lambda existing: existing==kind or (existing in editing and kind in editing and 'prepare_editing' in (existing,kind))
-            if any(j['project_id']==pid and j.get('lesson_id')==lid and same(j['kind']) and j['status'] in {'queued','running'} for j in self.jobs()):raise ValueError('同类任务已在排队或运行')
             job_id=uid()
+            stale=[]
+            for existing in self.jobs():
+                if (existing['project_id']!=pid or existing.get('lesson_id')!=lid or
+                        existing['status'] not in {'queued','running'}):
+                    continue
+                if kind in ROUGH_KINDS and existing['kind'] in ROUGH_KINDS and not same_rough_input(existing,lesson):
+                    if existing['status']=='queued':stale.append(existing)
+                elif same(existing['kind']):
+                    raise ValueError('同类任务已在排队或运行')
             from project_layout_rules import generation_signature
             from production_agent_flow import style_signature
             if kind=='voice_instruction':
@@ -342,7 +470,7 @@ class ProductionService:
             j={'id':job_id,'project_id':pid,'lesson_id':lid,'kind':kind,'options':options or {},'input_version':lesson['input_version'] if lesson else None,
                'design_signature':current_design_signature(lesson) if lesson else None,'style_signature':style_signature(d),
                'output_signature':digest(d['output']),'project_rules_signature':generation_signature(d),
-               'status':'queued','phase':'waiting','message':'等待执行','created':now(),'checkpoints':{},'error':None}
+               'run_id':uid(),'state_version':1,'status':'queued','phase':'waiting','message':'等待执行','created':now(),'checkpoints':{},'error':None}
             if kind=='premiere_produce':j['target_fps']=target_fps
             from queue_context import project_context
             j.update(project_context(d,lid))
@@ -361,7 +489,12 @@ class ProductionService:
             if kind in {'design','semantic'} and getattr(self,'design_skill_runtime',False) and not active(d):
                 from design_skill_contract import policy
                 j['design_skill_policy_hash']=policy()['hash']
-            write_json(self.jobdir/(j['id']+'.json'),j);self._start();return j
+            if kind in ROUGH_KINDS:j['rough_signature']=rough_audio_signature(lesson)
+            write_json(self.jobdir/(j['id']+'.json'),j)
+            for old in stale:
+                self._transition(old,'superseded',superseded_by=job_id,message='已由新版粗剪替代',finished=now())
+            self._start()
+            return j
     def _start(self):
         with self.lock:
             if self.worker and self.worker.is_alive():return
@@ -374,16 +507,22 @@ class ProductionService:
                 if not jobs:
                     self.worker=None
                     return
-                j=jobs[0];j.update(status='running',started=now(),stage_progress=None);write_json(self.jobdir/(j['id']+'.json'),j)
+                j=jobs[0]
+                self.require_live(j)
+                self._transition(j,'running',run_id=uid(),started=now(),stage_progress=None)
                 self.running_job=j
             try:
                 execute_job(self,j)
-                live=read_json(self.jobdir/(j['id']+'.json'))
-                if live['status'] not in {'paused','cancelled'}:j.update(status='done',message=('生成完成，画面审核未通过' if j.get('review_result',{}).get('approved') is False else '完成'),finished=now(),scene_id=None,scene_title=None);write_json(self.jobdir/(j['id']+'.json'),j)
+                with self.lock:
+                    self.require_live(j)
+                    message='生成完成，画面审核未通过' if j.get('review_result',{}).get('approved') is False else '完成'
+                    self._transition(j,'done',message=message,finished=now(),scene_id=None,scene_title=None)
+            except JobStopped:
+                pass
             except Exception as e:
                 from local_agent import FallbackConfirmRequired
-                live=read_json(self.jobdir/(j['id']+'.json'))
-                if live['status'] not in {'paused','cancelled'}:
+                with self.lock,suppress(JobStopped):
+                    self.require_live(j)
                     if isinstance(e,FallbackConfirmRequired):
                         j.update(status='needs_fallback_confirm',error=str(e),message=str(e),fallback_reason=e.reason,
                                  fallback_prompt=str(e),allow_fallback=False,fallback_declined=False,finished=now())
@@ -398,7 +537,7 @@ class ProductionService:
                         guidance=storyboard_failure_guidance(e,has_design)
                         j.update(raw_error=str(e),failure_guidance=guidance,error=guidance['summary'],
                                  message=guidance['summary'],fallback_prompt=guidance['summary'])
-                    write_json(self.jobdir/(j['id']+'.json'),j)
+                    self._transition(j,j['status'])
                     if j.get('kind') in {'design','design_preflight','semantic','local_instruction','storyboard'} and j.get('lesson_id'):
                         from production_design_history import record_failure
                         with suppress(ValueError,OSError,KeyError):
@@ -406,9 +545,38 @@ class ProductionService:
             finally:
                 with self.lock:
                     self.running_job=None
+                    live=read_json(self.jobdir/(j['id']+'.json'))
+                    if live.get('run_id')==j['run_id'] and live['status']=='cancelling':
+                        self._transition(live,'cancelled',message='已取消',finished=now())
+                    if j['kind'] in ROUGH_KINDS:
+                        with suppress(ValueError,KeyError,OSError):
+                            self._complete_rough_queue(j['project_id'],j['lesson_id'])
+
+    def _complete_rough_queue(self,pid,lid,*,requested=False):
+        lesson=self.store.lesson(self.store.load(pid),lid)
+        if not lesson.get('cut_reviewed'):return
+        jobs=[j for j in self.jobs() if j['project_id']==pid and j.get('lesson_id')==lid and j['kind'] in ROUGH_KINDS]
+        kind='rough_audio'
+        if rough_audio_current(lesson):
+            video=lesson.get('rough_video') or {}
+            if video.get('signature')==rough_audio_signature(lesson) and Path(video.get('path','')).is_file():return
+            if not video and not any(j['kind']=='rough_video' for j in jobs):return
+            kind='rough_video'
+        # Never turn cancellation, pause or a failed render into an automatic retry loop.
+        current=[j for j in jobs if j['kind']==kind and same_rough_input(j,lesson)]
+        if any(j['status'] in {'queued','running'} for j in current):return
+        if current and not requested:
+            if current[0]['status']!='done' or current[0].get('options',{}).get('auto_fill'):return
+            self.queue(pid,lid,kind,{'auto_fill':True})
+            return
+        self.queue(pid,lid,kind)
+
     def progress(self,j,phase,message):
-        live=read_json(self.jobdir/(j['id']+'.json'))
-        if live['status'] in {'paused','cancelled'}:raise ValueError('任务已暂停或取消，已完成步骤保留')
+        with getattr(self,'lock',self.store.lock):
+            self.require_live(j)
+            self._write_progress(j,phase,message)
+
+    def _write_progress(self,j,phase,message):
         from queue_context import project_context,scene_progress,task_progress
         if 'scene_titles' not in j:j.update(project_context(self.store.load(j['project_id']),j.get('lesson_id')))
         current=scene_progress(message,j['scene_titles'])
@@ -492,9 +660,9 @@ class ProductionService:
                 options['allow_fallback']=True
                 j.update(status='queued',allow_fallback=True,fallback_declined=False,options=options,
                          error=None,message='已确认使用看图回退，重新执行',stage_progress=None,finished=None)
-                write_json(file,j);self._start();return j
+                self._transition(j,'queued',run_id=uid());self._start();return j
             j.update(status='failed',allow_fallback=False,fallback_declined=True,message='暂不使用看图回退',error=j.get('fallback_prompt') or j.get('error'))
-            write_json(file,j);return j
+            self._transition(j,'failed');return j
         if action=='job':
             file=self.jobdir/(str(p['job_id'])+'.json');j=json.loads(within(file,self.jobdir).read_text(encoding='utf-8'))
             if j['project_id']!=pid:raise ValueError('任务不属于当前项目')
@@ -502,19 +670,33 @@ class ProductionService:
             op=p['operation']
             if op not in {'pause','resume','cancel'}:raise ValueError('队列操作无效')
             if j.get('superseded_by'):raise ValueError('这条任务已被新版替代')
-            if op=='pause':j['status']='paused'
+            if any(key in p and p[key]!=j.get(key) for key in ('run_id','state_version')):
+                raise JobStopped('任务已更新，请刷新队列')
+            if j['status'] in {'done','cancelling','superseded','cancelled'}:
+                raise JobStopped('当前任务状态不支持此操作')
+            if op=='pause':
+                if j['status'] not in {'queued','running'}:raise JobStopped('任务未在排队或运行')
+                j.update(status='paused',message='已暂停')
             elif op=='cancel':
-                j['status']='cancelled'
+                if j['status']=='running':j.update(status='cancelling',message='正在取消')
+                else:j.update(status='cancelled',message='已取消',finished=now())
             else:
-                if j['status']=='running':raise ValueError('任务仍在运行')
+                if j['status'] in {'running','queued'}:raise ValueError('任务仍在运行或排队')
+                if j.get('kind') in ROUGH_KINDS:
+                    lesson=self.store.lesson(d,j['lesson_id'])
+                    if not same_rough_input(j,lesson):raise ValueError('粗剪任务已过期，请重新排队')
+                    if any(other['project_id']==pid and other.get('lesson_id')==j['lesson_id'] and
+                           other['kind']==j['kind'] and other['status'] in {'queued','running'} and
+                           same_rough_input(other,lesson) for other in self.jobs()):
+                        raise ValueError('同类任务已在排队或运行')
                 if j.get('kind')=='premiere_produce' and j.get('lesson_id'):
                     from production_premiere_feedback import current
                     if current(self.store.lesson(d,j['lesson_id'])):
                         raise ValueError('请先交付或结束本课已有的 Premiere 修改')
                 if j.get('status')=='needs_fallback_confirm' or (j.get('fallback_reason') and not j.get('allow_fallback')):
                     raise ValueError('请先确认是否使用看图回退')
-                j.update(status='queued',error=None,message='从可恢复步骤继续',stage_progress=None,finished=None)
-            write_json(file,j)
+                j.update(status='queued',run_id=uid(),error=None,message='从可恢复步骤继续',stage_progress=None,finished=None)
+            self._transition(j,j['status'])
             if op=='cancel' and j.get('kind')=='storyboard' and j.get('lesson_id'):
                 def clear_rework(current):
                     lesson=self.store.lesson(current,j['lesson_id'])
@@ -527,7 +709,7 @@ class ProductionService:
         def targets(row):
             return row.get('project_id')==pid and (lid is None or row.get('lesson_id')==lid)
         return targets(self.running_job or {}) or any(targets(job) and job['status'] in
-            {'queued','running','waiting_resource'} for job in self.jobs())
+            {'queued','running','cancelling','waiting_resource'} for job in self.jobs())
 
     def upload_layer_image(self, pid, lid, scene_id, layer_id, name, data,
                            expected_revision=None, expected_signature=None):
@@ -881,8 +1063,8 @@ class ProductionService:
                             job=read_json(file)
                             if (job.get('project_id')==pid and job.get('lesson_id')==lid
                                     and job.get('kind')=='storyboard' and job.get('status') not in {'done','cancelled'}):
-                                job['status']='cancelled'
-                                write_json(file,job)
+                                if job['status']=='running':self._transition(job,'cancelling',message='正在取消')
+                                elif job['status']!='cancelling':self._transition(job,'cancelled',finished=now(),message='已取消')
                     return self.store.save(d,'cancel_storyboard_rework',expected=d['revision'])
                 return d
         if action=='prepare_codex_workspace':
@@ -1111,7 +1293,7 @@ class ProductionService:
                     if any(type(v) not in (int,float) or not math.isfinite(v) for v in (start,end)) or not 0<=start<end or round(end*30)<=round(start*30):
                         raise ValueError('终点须晚于起点至少一帧，请重新标记')
                 timebase=p.get('timebase','source')
-                spans=[]
+                groups=[]
                 if timebase=='rough':
                     from production_render import rounded_kept_spans
                     preview=l.get('rough_audio') or {}
@@ -1132,38 +1314,31 @@ class ProductionService:
                             cursor+=b-a
                         if out_frame>cursor or not mapped:
                             raise ValueError('请选择粗剪音轨内至少一帧的区间')
-                        spans.extend(mapped)
+                        groups.append(mapped)
                 elif timebase=='source':
                     for r in ranges:
                         start,end=r['start'],r['end']
                         if end>duration or end-start<1/30:
                             raise ValueError('请标记原片内至少一帧的有效区间')
-                        spans.append((start,end))
+                        groups.append([(start,end)])
                 else:raise ValueError('未知的删剪时间基准')
-                rows=l.setdefault('manual_cut_suggestions',[])
-                known=[*rows,*l['cuts'],*(l.get('cut_candidates') or [])]
-                additions=[]
-                for a,b in spans:
-                    if not any(abs(c['start']-a)<.001 and abs(c['end']-b)<.001 for c in known) and not any(abs(x-a)<.001 and abs(y-b)<.001 for x,y in additions):
-                        additions.append((a,b))
-                if not additions:raise ValueError('这段区间已在删剪清单里')
                 reason=('从粗剪视频标记' if p.get('preview_kind')=='video' else '从粗剪试听标记') if timebase=='rough' else '手动标记'
-                if p.get('apply_immediately') is True and timebase=='rough':
-                    from production_media import kept_spans
-                    kept_spans(duration,[*l['cuts'],*({'start':a,'end':b,'enabled':True} for a,b in additions)])
-                    if any(s.get('locked') for s in l['scenes']):
-                        raise ValueError('删剪变更影响锁定画面，请先解锁')
-                    l['cuts'].extend({'id':uid(),'start':a,'end':b,'reason':reason,
-                                      'source':'manual','enabled':True,'reviewed':True,'status':'user_selected'}
-                                     for a,b in additions)
-                    l['input_version']+=1
-                    l['cut_reviewed']=True
-                    l['rough_audio_required']=True
-                    l['composition']=None;l['source_srt']=None;l['design_approval']=None
-                    reset_sample(l)
+                if p.get('apply_immediately') is True:
+                    require_main_audio(l)
+                    apply_cut_batch(l,groups,duration,reason)
                 else:
-                    rows.extend({'id':uid(),'start':a,'end':b,'reason':reason,
-                                 'source':'manual','enabled':False,'reviewed':False} for a,b in additions)
+                    rows=l.setdefault('manual_cut_suggestions',[])
+                    known=[*rows,*l['cuts'],*(l.get('cut_candidates') or [])]
+                    additions=[]
+                    for group in groups:
+                        for a,b in group:
+                            if any(abs(c['start']-a)<.001 and abs(c['end']-b)<.001 for c in known+additions):continue
+                            additions.append({'id':uid(),'start':a,'end':b,'reason':reason,
+                                              'source':'manual','enabled':False,'reviewed':False})
+                    if not additions:raise ValueError('这段区间已在删剪清单里')
+                    rows.extend(additions)
+            elif action=='undo_cut_batch':
+                undo_cut_batch(l,p.get('batch_id'))
             elif action=='cut':
                 if any(s.get('locked') for s in l['scenes']):raise ValueError('撤销或改变删剪影响已锁定画面，请先解锁')
                 ids=p.get('cut_ids',[p.get('cut_id')])
@@ -1265,7 +1440,11 @@ class ProductionService:
                     from production_storyboard_job import require_current
                     require_current(self.store,d,l,scene_id=s['id'])
                     from production_pipeline import validate_scene
-                    issues=validate_scene(d,s,explain_image=True)
+                    if layered:
+                        from production_layered_design import validate_scene_deterministic
+                        issues=validate_scene_deterministic(d,l,s)
+                    else:
+                        issues=validate_scene(d,s,explain_image=True)
                     if issues:raise ValueError('；'.join(issues))
                     if layered:
                         from production_layered_design import refresh_layer_previews
@@ -1274,6 +1453,9 @@ class ProductionService:
                 if action=='undo':
                     if not s.get('history'):raise ValueError('没有可撤销的记录')
                     previous=s['history'][-1];history=s['history'];edit_log=list(s.get('edit_log') or [])
+                    if layered:
+                        from production_layered_design import check_layer_restore
+                        check_layer_restore(d,l,s,previous)
                     s.clear();s.update(copy.deepcopy(previous));s['history']=history[:-1];s['edit_log']=edit_log[:-1];s['approval']=None
                     if layered:
                         from production_layered_design import refresh_layer_previews,sync_storyboard_manual_edit
@@ -1299,8 +1481,12 @@ class ProductionService:
                     if index==len(hist):return
                     target=copy.deepcopy(hist[index])
                     if layered:
-                        from production_layered_design import commit_layer_edit,refresh_layer_previews,sync_storyboard_manual_edit
-                        commit_layer_edit(d,l,s,target['plan']['layers'],'恢复旧版图层')
+                        from production_layered_design import check_layer_restore,refresh_layer_previews,sync_storyboard_manual_edit
+                        check_layer_restore(d,l,s,target)
+                        hist.append(copy.deepcopy({k:v for k,v in s.items() if k not in ('history','edit_log')}))
+                        s.setdefault('edit_log',[]).append({'at':now(),'label':'恢复旧版图层'})
+                        s['plan']=target['plan']
+                        s['approval']=l['design_approval']=None
                         refresh_layer_previews(self.store,d,l,[s])
                         sync_storyboard_manual_edit(self.store,d,l,s,'恢复旧版图层')
                         return
@@ -1376,6 +1562,9 @@ class ProductionService:
                 for w in l.get('source_words',[]):
                     if abs(w['start']-word.get('source_start',word['start']))<.001 and w['text']==word['text']:w['display']=value
                 l['source_srt']=None;l['design_approval']=None;l['input_version']+=1
+                if (l.get('documents') or {}).get('script'):
+                    from production_pipeline import recompute_script_differences
+                    recompute_script_differences(l)
                 for s in affected:s['approval']=None
             elif action=='defect_review':
                 row=next(r for r in l.get('defect_candidates',[]) if r['id']==p['candidate_id']);row.update(reviewed=True,enabled=p.get('choice')=='cover')
@@ -1521,8 +1710,7 @@ class ProductionService:
                 with suppress(ValueError,OSError,KeyError):
                     record_failure(self.store,pid,lid,'review_design_check_failed',error)
             raise
-        if (action=='cuts_confirm' or action=='add_manual_cut' and p.get('apply_immediately') is True) and not rough_audio_current(self.store.lesson(result,lid)):
+        if action in {'cuts_confirm','undo_cut_batch'} or action=='add_manual_cut' and p.get('apply_immediately') is True:
             with self.lock:
-                active=any(j['kind']=='rough_audio' and j['project_id']==pid and j.get('lesson_id')==lid and j['status'] in ('queued','running') for j in self.jobs())
-                if not active:self.queue(pid,lid,'rough_audio')
+                self._complete_rough_queue(pid,lid,requested=True)
         return result

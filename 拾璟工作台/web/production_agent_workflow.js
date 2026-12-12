@@ -53,6 +53,18 @@ function cutTimelineMarkup(l,axis){
   <p id="manual-cut-status" class="muted" role="status" hidden></p>
   <p data-cut-timeline-status="output" role="status" class="muted"></p></section>`;
 }
+function currentRoughJob(l,kind){
+ return state.jobs.find(j=>j.project_id===pid&&j.lesson_id===l.id&&j.kind===kind&&
+  j.input_version===l.input_version&&j.rough_signature===l.rough_signature);
+}
+function roughJobStatus(l){
+ return [['rough_audio','试听'],['rough_video','粗剪视频']].map(([kind,label])=>{
+  const job=currentRoughJob(l,kind);
+  const ready=l[kind]?.path_url;
+  const status=job&&job.status!=='done'?statuses[job.status]:ready?'已完成':'待生成';
+  return `${label} ${status}${job?.error?'（'+job.error+'）':''}`;
+ }).join(' · ');
+}
 let clearRoughViewport=()=>{};
 function wireCutTimeline(){
  clearRoughViewport();
@@ -70,8 +82,8 @@ function wireCutTimeline(){
   player.addEventListener('ratechange',()=>{audio.playbackRate=player.playbackRate});
  }
  if(agentWorkflow()&&l.cut_reviewed&&l.rough_audio?.signature&&!l.rough_video?.path_url){
-  const existing=state.jobs.find(j=>j.project_id===pid&&j.lesson_id===lid&&j.kind==='rough_video'&&j.input_version===l.input_version);
-  const key='rough-video-'+pid+'-'+lid+'-'+l.rough_audio.signature;
+  const existing=currentRoughJob(l,'rough_video');
+  const key='rough-video-'+pid+'-'+lid+'-'+l.input_version+'-'+l.rough_audio.signature;
   if(!existing&&!sessionStorage.getItem(key)){
    sessionStorage.setItem(key,'queued');
    setTimeout(()=>act('task',{kind:'rough_video',options:{}}).then(result=>{if(!result)sessionStorage.removeItem(key)}),0);

@@ -58,6 +58,7 @@ def reset_sample(lesson):
     lesson['sample_reset_at']=now()
 
 def reset_transcript(lesson):
+    lesson.update(script_differences=[],script_diff_basis=None,script_diff_dirty=True)
     lesson.update(transcript=None,source_words=[],words=[],source_srt=None,composition=None,cut_reviewed=False,design_approval=None)
     lesson.pop('cut_candidates',None)
     lesson.pop('manual_cut_suggestions',None)

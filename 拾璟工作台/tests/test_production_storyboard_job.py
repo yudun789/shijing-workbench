@@ -877,3 +877,188 @@ class VisualBindingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'S0.*图层 1.*SHA-256'):
             require_current(self.store,self.project,self.lesson)
         self.act('approve_scene',1)
+
+
+class ProtectionTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        with patch.object(ProductionService, '_start'):
+            self.service = ProductionService(None, None, None, self.root/'data')
+        self.store = self.service.store
+        self.project = fixture()
+        self.lesson = self.project['lessons'][0]
+        self.lesson.update(assets={}, scenes=[])
+        for index in range(2):
+            sid = f'lesson-L{index+1:02d}'
+            text = dict(kind='text', id=1, text='人工精修', x=120, y=220, w=340, h=80,
+                        role='body', color='#111111', size=32, opacity=.85, reveal_at=.2)
+            plan = dict(mode='layered', layers=[text], scene=dict(title=sid, start=index,
+                        end=index+1, points=[text['text']]))
+            self.lesson['scenes'].append(dict(id=sid, plan=plan, history=[], edit_log=[], locked=False))
+
+    def test_t05_live_revision_retains_human_work_and_blocks_drift(self):
+        from PIL import Image
+        from decision_engine import digest
+        from production_layered_design import basis, library_digest, packaging_digest, publish, session_root
+        from production_media import fingerprint, sha
+        from production_store import scene_signature
+        from production_storyboard_job import prior_version, visual_bindings
+        from production_storyboard_visual import VERSION
+
+        folder = session_root(self.store, 'abc', 'lesson')/'revision01'
+        (folder/'previews').mkdir(parents=True)
+        retained, target = self.lesson['scenes']
+        old = self.root/'original'
+        old.mkdir()
+        write(old/'storyboard-plan.json', {'scenes':[{'start_frame':0}, {'start_frame':30}]})
+        write(old/'draft.json', {'scenes':[{'start':i, 'layers':[]} for i in range(2)]})
+        figure = old/'edited.png'
+        Image.new('RGB', (480, 300), 'white').save(figure)
+        retained['plan']['layers'].append(dict(id=2, kind='image', source='illustration:fig.png',
+            path=str(figure), fingerprint=fingerprint(figure), x=600, y=100, w=480, h=300, opacity=1))
+        retained['history'].append(copy.deepcopy(retained))
+        retained['edit_log'].append({'label':'人工微调'})
+        for scene in self.lesson['scenes']:
+            preview = folder/'previews'/(scene['id']+'.png')
+            preview.write_bytes(figure.read_bytes())
+            scene['plan'].update(composition_preview=dict(path=str(preview),fingerprint=fingerprint(preview)),
+                storyboard_p1={'rendered_preview':dict(path=str(preview),sha256=sha(preview))})
+            scene['approval'] = scene_signature(scene)
+        item = dict(scene_ids=[retained['id']], path=str(figure), sha256=sha(figure), accepted=True)
+        visual = {'items':[item], 'status':'passed'}
+        self.lesson['layered_design'] = {'folder':str(old),'storyboard_review':{'visual':visual}}
+        binding = visual_bindings(self.store, self.project, self.lesson)[0]
+        binding.update(status='human_approved',manual_override={'accepted_sha256':sha(figure),'note':'人工复核'})
+        self.project = self.store.save(self.project,'fixture')
+        self.lesson = self.project['lessons'][0]
+        prior = prior_version(self.lesson)
+        proposed = copy.deepcopy(prior['draft'])
+        proposed['scenes'][0]['layers'] = []
+        proposed['scenes'][1]['layers'][0]['x'] = 330
+        _, draft = scope_revision(copy.deepcopy(prior['plan']), proposed, prior, 1)
+        self.assertEqual(draft['scenes'][0]['layers'], retained['plan']['layers'])
+        scenes = copy.deepcopy(self.lesson['scenes'])
+        scenes[1]['plan']['layers'] = draft['scenes'][1]['layers']
+        saved = dict(id=folder.name, project_id='abc', lesson_id='lesson', storyboard_job='job',
+                     storyboard_p1=True, basis=basis(self.project,self.lesson), according_to_ppt=False,
+                     sample_refs_digest=digest(None), fonts_digest=digest(None),
+                     library_digest=library_digest(self.project,self.lesson),
+                     packaging_digest=packaging_digest(self.project,self.lesson))
+        proof = dict(status='passed', plan_digest='locked', draft_digest=digest(draft),
+                     visual_contract={'version':VERSION}, scene_checks=[], jump_cut_coverage=[], multi_image_decisions=[])
+        manifest = dict(session=saved, scenes=scenes, storyboard_p1=proof)
+        manifest['digest'] = digest(manifest)
+        write(folder/'manifest.json', manifest)
+        write(folder/'session.json', saved)
+        write(folder/'draft.json', draft)
+        write(folder/'lesson-context.json', {'assets':{}})
+        write(folder/'review.json', dict(approved=True, manifest_digest=manifest['digest'],
+                                         scene_ids=[s['id'] for s in scenes]))
+        write(folder/'storyboard-agent.json', dict(job='job', manifest_digest=manifest['digest'],
+              visual=dict(status='passed', items=[item], bindings=[])))
+        signatures = {retained['id']:scene_signature(retained)}
+        def submit():
+            publish(self.store,self.project,self.lesson,folder.name,background_job='job',
+                    target_scene_id=target['id'],retained_signatures=signatures)
+        with patch('production_layered_design.lesson_timing',return_value={'duration':2}), \
+             patch('production_layered_design.session_image_plan',return_value={'digest':'locked'}):
+            def move(d,x):
+                d['lessons'][0]['scenes'][0]['plan']['layers'][0]['x'] = x
+            self.store.mutate('abc','drift',lambda d:move(d,222))
+            with self.assertRaisesRegex(ValueError,'非目标幕'):
+                submit()
+            self.assertEqual(self.store.load('abc')['lessons'][0]['scenes'][0]['plan']['layers'][0]['x'],222)
+            self.store.mutate('abc','restore',lambda d:move(d,120))
+            submit()
+            project = self.store.load('abc')
+            lesson = project['lessons'][0]
+            self.assertEqual(lesson['scenes'][0],retained)
+            self.assertEqual(lesson['scenes'][1]['plan']['layers'][0]['x'],330)
+            self.assertEqual(lesson['scenes'][1]['history'][-1]['plan'],target['plan'])
+            self.assertIsNone(lesson['scenes'][1]['approval'])
+            self.assertIsNone(lesson['design_approval'])
+            self.assertEqual(visual_bindings(self.store,project,lesson),[binding])
+            for sid in (None,retained['id'],target['id']):
+                require_current(self.store,project,lesson,sid)
+
+    def test_bug14_edit_undo_restore_and_approval(self):
+        from production_store import scene_signature
+        scene = self.lesson['scenes'][0]
+        invalid = copy.deepcopy(scene)
+        invalid['plan']['layers'][0]['x'] = 1700
+        scene['history'].append(invalid)
+        self.store.save(self.project,'fixture')
+        def act(action, **args):
+            current = self.store.load('abc')['lessons'][0]['scenes'][0]
+            return self.service.action(dict(project_id='abc', lesson_id='lesson', scene_id=scene['id'],
+                                       action=action, expected_signature=scene_signature(current), **args))
+        with patch('production_layered_design.refresh_layer_previews'):
+            for action, kwargs in [('undo',{}),('restore_history',{'index':0}),
+                                   ('edit_layer',{'layer_id':1,'patch':{'x':1700}})]:
+                with self.assertRaisesRegex(ValueError,'画布'):
+                    act(action,**kwargs)
+            act('edit_layer',layer_id=1,patch={'x':180})
+            restored = act('undo')['lessons'][0]['scenes'][0]
+            self.assertEqual(scene_signature(restored),scene_signature(scene))
+            self.assertEqual(act('approve_scene')['lessons'][0]['scenes'][0]['approval'],scene_signature(scene))
+            self.store.mutate('abc','inject',lambda d:d['lessons'][0]['scenes'].__setitem__(0,invalid))
+            with self.assertRaisesRegex(ValueError,'画布'):
+                act('approve_scene')
+
+    def test_bug14_capacity_occlusion_anchor_and_jump(self):
+        from PIL import Image
+        from production_layered_design import added_layer_issues, validate_scene_deterministic
+        scene = self.lesson['scenes'][0]
+        plan = scene['plan']
+        image = self.root/'full.png'
+        Image.new('RGB',(640,360),'white').save(image)
+        layers = plan['layers']
+        layers.insert(0,dict(id=2,kind='image',source='full',path=str(image),x=0,y=0,w=1920,h=1080,opacity=1))
+        layers.append(dict(id=3,kind='image',source='illustration:fig.png',path=str(image),
+                           x=600,y=200,w=320,h=180,opacity=1,reveal_at=.2))
+        plan['storyboard_p1'] = {'planning':{'images':[dict(layer_id=3,anchor_frame=12,origin='generated')],
+                                            'ratio_targets':{'full/1':{'range':[1,3]}}}}
+        self.lesson['layered_design'] = {'storyboard_review':{'jump_cut_coverage':[
+            {'frame':10,'method':'full_screen_cover','status':'confirmed'}]}}
+        self.assertEqual(validate_scene_deterministic(self.project,self.lesson,scene),[])
+        for index, patch_data, expected in [(2,{'w':160},'可见宽'),(2,{'w':480},'宽高比'),
+                (2,{'x':130},'遮挡'),(2,{'reveal_at':.6},'未显示'),(0,{'opacity':.5},'跳帧'),
+                (1,{'w':100},'图文比')]:
+            changed = copy.deepcopy(layers)
+            changed[index].update(patch_data)
+            self.assertIn(expected,' '.join(added_layer_issues(self.project,scene,changed,self.lesson)))
+        layers[2]['w'] = 160
+        changed = copy.deepcopy(layers)
+        changed[1]['color'] = '#333333'
+        self.assertEqual(added_layer_issues(self.project,scene,changed,self.lesson),[])
+
+    def test_bug14_rendered_dark_area_and_headroom(self):
+        from PIL import Image, ImageDraw
+        from production_layered_design import validate_scene_deterministic
+        scene = self.lesson['scenes'][0]
+        ref, person, source = (self.root/name for name in ('ref.png','person.png','alpha.png'))
+        Image.new('RGB',(1920,1080),'white').save(ref)
+        alpha = Image.new('L',(1920,1080))
+        ImageDraw.Draw(alpha).ellipse((880,100,1040,280),fill=255)
+        alpha.save(source)
+        poster = Image.new('RGB',alpha.size,'gray')
+        poster.putalpha(alpha)
+        poster.save(person)
+        base = dict(x=0,y=0,w=1920,h=1080,opacity=1)
+        scene['plan'].update(visual_mode='full_presenter',sample_ref='ref',layers=[
+            dict(base,id=1,kind='image',source='full',path=str(ref)),
+            dict(base,id=2,kind='rect',color='#000000',radius=0),
+            dict(base,id=3,kind='person',source='person',path=str(person),source_alpha=str(source))],
+            storyboard_p1={'visual_audit':[{'kind':'skin','profile':{'reference':{'path':str(ref)},
+                            'sample_id':'ref','sample_second':0}}]})
+        self.lesson['layered_design'] = {'folder':str(self.root)}
+        layers = scene['plan']['layers']
+        layers[1]['h'] = 8
+        self.assertEqual(validate_scene_deterministic(self.project,self.lesson,scene),[])
+        layers[1]['h'] = 600
+        layers[2]['y'] = -90
+        problems = ' '.join(validate_scene_deterministic(self.project,self.lesson,scene))
+        self.assertIn('深底',problems)
+        self.assertIn('头顶',problems)

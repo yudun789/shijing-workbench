@@ -826,7 +826,7 @@ def validate_layers(project,layers):
         if layer['kind']!='text':
             continue
         x,y,w,h=(layer[k] for k in ('x','y','w','h'))
-        if x+w>1920.01 or y+h>1080.01:
+        if x<0 or y<0 or x+w>1920.01 or y+h>1080.01:
             issues.append(f'「{layer["text"][:22]}」越出画布')
         if layer['role'] in ('body','label') and region.get('confirmed'):
             if x<region['x']-.01 or y<region['y']-.01 or x+w>region['x']+region['w']+.01 or y+h>region['y']+region['h']+.01:
@@ -1021,7 +1021,7 @@ def validate_effective_reveal_order(scenes,words):
 
 
 def build_scenes(project,lesson,timing,draft,assets,folder,make_presenter=presenter_png,context=None,
-                 visual_audit=False):
+                 visual_audit=False,retained_signatures=None):
     from production_media import fingerprint
     rows=draft.get('scenes',[]) if isinstance(draft,dict) else []
     if not isinstance(rows,list) or not 1<=len(rows)<=100 or any(not isinstance(row,dict) for row in rows):
@@ -1058,6 +1058,12 @@ def build_scenes(project,lesson,timing,draft,assets,folder,make_presenter=presen
         if not isinstance(submitted,list) or not 1<=len(submitted)<=40:
             raise ValueError(f'第 {index} 幕缺少可编辑图层')
         sid=f'{lesson["id"]}-L{index:02d}'
+        if sid in (retained_signatures or {}):
+            current=lesson['scenes'][index-1]
+            if scene_signature(current)!=retained_signatures[sid] or submitted!=current['plan']['layers']:
+                raise ValueError('非目标幕已变化，请重新提交单幕退改')
+            scenes.append({'id':sid,'plan':copy.deepcopy(current['plan']),'approval':None,'locked':False,'history':[]})
+            continue
         spans=output_source_spans(start,end,timing['kept_spans'])
         if not spans:
             raise ValueError(f'第 {index} 幕没有对应原片时段')
@@ -1285,7 +1291,7 @@ def lock_session_image_plan(store,folder):
     return plan
 
 
-def render_session(store,folder):
+def render_session(store,folder,*,retained_signatures=None):
     session=read_json(folder/'session.json')
     pid,lid=session['project_id'],session['lesson_id']
     project=store.load(pid)
@@ -1305,7 +1311,8 @@ def render_session(store,folder):
         raise ValueError('请先在本项目的 Codex 会话完成登记后再渲染')
     draft=read_json(folder/'draft.json')
     visual_audit=bool(session.get('storyboard_job'))
-    scenes=build_scenes(project,lesson,timing,draft,assets,folder,context=context,visual_audit=visual_audit)
+    scenes=build_scenes(project,lesson,timing,draft,assets,folder,context=context,visual_audit=visual_audit,
+                        retained_signatures=retained_signatures)
     locked=None
     if session.get('storyboard_p1'):
         locked=session_image_plan(store,project,lesson,timing,folder)
@@ -1318,7 +1325,8 @@ def render_session(store,folder):
         from production_storyboard_p1 import check_rendered
         storyboard=check_rendered(project,scenes,draft['scenes'],locked,draft.get('storyboard_p1'),
                                   lesson['assets']['main_video']['path'],folder,capture_scenes,
-                                  visual_context=context if visual_audit else None)
+                                  visual_context=context if visual_audit else None,
+                                  retained_signatures=retained_signatures)
     from production_usage_report import write_layout_evidence
     write_layout_evidence(folder,scenes)
     if context is not None:
@@ -1339,7 +1347,7 @@ def render_session(store,folder):
     return scenes
 
 
-def publish(store,project,lesson,session_id,background_job=None):
+def publish(store,project,lesson,session_id,background_job=None,*,target_scene_id=None,retained_signatures=None):
     from course_fonts import require_sample_fonts_resolved
     require_sample_fonts_resolved(project)
     from production_media import fingerprint
@@ -1430,6 +1438,12 @@ def publish(store,project,lesson,session_id,background_job=None):
                 or storyboard.get('draft_digest')!=digest(read_json(folder/'draft.json'))):
             raise ValueError('配图或跳帧核对结果已变化，请重新渲染和审核')
         verify_evidence(storyboard,folder,require_visual=bool(saved.get('storyboard_job')))
+    retained={}
+    if target_scene_id:
+        retained={s['id']:s for s in lesson['scenes'] if s['id']!=target_scene_id}
+        if (target_scene_id not in {s['id'] for s in scenes}
+                or [s['id'] for s in scenes]!=[s['id'] for s in lesson['scenes']]):
+            raise ValueError('单幕退改涉及分镜切分，请使用整课退改')
     resources={}
     assets=registered_assets(folder)
     cursor=0
@@ -1439,7 +1453,14 @@ def publish(store,project,lesson,session_id,background_job=None):
         if scene['id']!=f'{lesson["id"]}-L{index:02d}' or plan.get('mode')!='layered' or abs(interval['start']-cursor)>.001 or interval['end']<=cursor:
             raise ValueError('图层设计时间轴不完整')
         cursor=interval['end']
-        for i,layer in enumerate(plan['layers'],1):
+        original=retained.get(scene['id'])
+        if original:
+            if plan['layers']!=original['plan']['layers'] or interval!=original['plan']['scene']:
+                raise ValueError('非目标幕与当前画面不一致，请重新提交')
+            for layer in plan['layers']:
+                if layer.get('path') and fingerprint(store.owned_path(project['id'],layer['path']))!=layer['fingerprint']:
+                    raise ValueError('非目标幕的图层素材发生变更')
+        for i,layer in enumerate([] if original else plan['layers'],1):
             if source_role(layer.get('source'))=='transition':
                 raise ValueError('转场素材在 Premiere 出片时加入，请重新准备课节会话')
             if layer['id']!=i:
@@ -1475,28 +1496,42 @@ def publish(store,project,lesson,session_id,background_job=None):
     if abs(cursor-timing['duration'])>.001:
         raise ValueError('整课设计稿尚未覆盖课节结尾')
     timing['design_rough_signature']=saved['basis']['rough']
-    if rule_work:
-        rule_work['rule_application']['design_signature']=current_design_signature({'scenes':scenes})
 
     def apply(current):
         target=store.lesson(current,lesson['id'])
+        preserved=[]
+        if target_scene_id:
+            signatures={s['id']:scene_signature(s) for s in target['scenes'] if s['id']!=target_scene_id}
+            if signatures!=retained_signatures or [s['id'] for s in target['scenes']]!=[s['id'] for s in scenes]:
+                raise ValueError('非目标幕已变化，请重新提交单幕退改')
+            from production_storyboard_job import visual_bindings, binding_issue
+            for binding in visual_bindings(store,current,target):
+                if binding['scene_id']==target_scene_id:continue
+                if binding['status']=='stale':raise ValueError(binding_issue(binding))
+                preserved.append(binding)
         if saved['basis']!=basis(current,target) or any(s.get('locked') for s in target['scenes']):
             raise ValueError('制作期间课节或项目已更新，本次结果保留在 Codex 会话')
         check_snapshot(store.directory,current,target,saved,rules)
         prior={scene['id']:scene for scene in target['scenes']}
-        for scene in scenes:
+        published=[prior[s['id']] if s['id'] in retained else s for s in scenes]
+        for scene in published:
+            if scene['id'] in retained:continue
+            scene['approval']=None
             old=prior.get(scene['id'])
             if not old or old['plan'].get('mode')!='layered':
                 continue
             same_timing=all(scene['plan']['scene'][k]==old['plan']['scene'][k] for k in ('start','end'))
             if not same_timing:
+                if target_scene_id:raise ValueError('单幕退改涉及时间切分，请使用整课退改')
                 continue
             scene['history']=copy.deepcopy(old.get('history') or [])
             scene['edit_log']=copy.deepcopy(old.get('edit_log') or [])
-            if scene_signature(old)!=scene_signature(scene):
+            if target_scene_id or scene_signature(old)!=scene_signature(scene):
                 scene['history'].append(copy.deepcopy({k:v for k,v in old.items() if k not in {'history','edit_log'}}))
                 scene['edit_log'].append({'at':now(),'label':'发布新一版设计稿'})
-        target.update(timing,scenes=scenes,stage='design_review',design_approval=None,
+        if rule_work:
+            rule_work['rule_application']['design_signature']=current_design_signature({'scenes':published})
+        target.update(timing,scenes=published,stage='design_review',design_approval=None,
                       workflow_design_dirty=None,workflow_refresh_content=False,sample_rules_signature=signature(current),
                       layered_design={'id':session_id,'digest':document['digest'],'sample':source_key(current),'folder':str(folder),
                                       'according_to_ppt':saved['according_to_ppt'],'agent_model':str(review.get('model','本机 Codex'))[:80],
@@ -1509,6 +1544,11 @@ def publish(store,project,lesson,session_id,background_job=None):
                                                             'jump_cut_coverage':storyboard['jump_cut_coverage'],
                                                             'multi_image_decisions':storyboard['multi_image_decisions']}
             from production_storyboard_job import visual_bindings, binding_issue
+            if target_scene_id:
+                visual=target['layered_design']['storyboard_review']['visual']
+                if 'bindings' not in visual:
+                    visual_bindings(store,current,target,scene_id=target_scene_id)
+                visual['bindings']=[b for b in visual['bindings'] if b['scene_id']==target_scene_id]+preserved
             for binding in visual_bindings(store,current,target):
                 if binding['status']=='stale':
                     raise ValueError(binding_issue(binding))
@@ -1606,8 +1646,36 @@ def patched_layers(store,project,lesson,scene,operations):
     return [updated[layer_id] for layer_id in order]
 
 
-def added_layer_issues(project,scene,layers):
-    return sorted(set(validate_layers(project,layers))-set(validate_layers(project,scene['plan']['layers'])))
+def validate_scene_deterministic(project,lesson,scene):
+    from production_storyboard_p1 import check_edit_states
+    plan=scene['plan']
+    issues=validate_layers(project,plan['layers'])
+    if any(layer.get('path') and not Path(layer['path']).is_file() for layer in plan['layers']):
+        return issues+['图层素材已不存在，请重新关联']
+    try:
+        issues.extend(check_edit_states(project,lesson,scene))
+        if plan.get('storyboard_p1'):
+            interval=plan['scene']
+            words=lesson.get('words') or []
+            validate_spoken_order([{'layers':plan['layers'],'title':interval['title']}],
+                                  [interval['start']],interval['end'],words)
+            validate_effective_reveal_order([scene],words)
+    except (ValueError,OSError) as exc:
+        issues.append(str(exc))
+    return list(dict.fromkeys(issues))
+
+
+def added_layer_issues(project,scene,layers,lesson=None,*,restored=None):
+    candidate=restored or {**scene,'plan':{**scene['plan'],'layers':layers}}
+    after=validate_scene_deterministic(project,lesson or {},candidate)
+    if not after:return []
+    before=validate_scene_deterministic(project,lesson or {},scene)
+    return sorted(set(after)-set(before))
+
+
+def check_layer_restore(project,lesson,scene,previous):
+    issues=added_layer_issues(project,scene,previous['plan']['layers'],lesson,restored=previous)
+    if issues:raise ValueError('；'.join(issues))
 
 
 def commit_layer_edit(project,lesson,scene,layers,label):
@@ -1636,7 +1704,7 @@ def apply_edit(store,project,lesson,scene,payload):
         operations=[{'id':payload.get('layer_id'),'patch':payload.get('patch')}]
         label='修改可编辑图层'
     layers=patched_layers(store,project,lesson,scene,operations)
-    added=added_layer_issues(project,scene,layers)
+    added=added_layer_issues(project,scene,layers,lesson)
     if added:
         raise ValueError('；'.join(added))
     commit_layer_edit(project,lesson,scene,layers,label)
@@ -1701,7 +1769,7 @@ def layer_instruction_row(store,project,lesson,scene,options,work,progress,base)
         operations.append({'id':op['id'],'patch':patch})
     candidate=patched_layers(store,project,lesson,scene,operations)
     changed=candidate!=scene['plan']['layers']
-    issues=added_layer_issues(project,scene,candidate)
+    issues=added_layer_issues(project,scene,candidate,lesson)
     return {**base,'status':'ready' if changed and not issues else 'blocked','summary':summary.strip(),
             'new_issues':issues,'after_svg':render_svg({**scene['plan'],'layers':candidate}) if changed else None,
             'layer_ops':operations,'ai':{'source_model':'本机 Agent','call_id':None}}

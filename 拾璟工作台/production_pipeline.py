@@ -231,6 +231,25 @@ def edit_scene(d,s,patch):
         plan['blockers']=recorded_blockers(plan)+plan['layout']['issues']
     plan['blockers']=list(dict.fromkeys(plan['blockers']));s['plan']=plan
 
+def document_fingerprints(lesson):
+    assets=lesson.get('assets',{})
+    return {role:fingerprint(assets[role]['path']) for role in ('script','ppt') if role in assets}
+
+
+def recompute_script_differences(lesson):
+    script=(lesson.get('documents') or {}).get('script')
+    words=lesson.get('source_words',lesson.get('words',[]))
+    audio=lesson.get('selected_audio') or {}
+    if not script or not words:
+        lesson.update(script_differences=[],script_diff_basis=None,script_diff_dirty=bool(script))
+        return
+    basis={'transcript_signature':digest(words),'av_offset':lesson.get('av_offset',0),
+           'audio_path':audio.get('path'),'stream_index':audio.get('stream_index'),'channel':audio.get('channel'),
+           'script_fingerprint':lesson.get('document_fingerprints',{}).get('script') or digest(script.get('text',''))}
+    lesson.update(script_differences=text_differences(words,script.get('text','')),
+                  script_diff_basis=basis,script_diff_dirty=False)
+
+
 def execute_job(service,j):
     from course_fonts import using_project_font
     d=service.store.load(j['project_id'])
@@ -270,6 +289,12 @@ def _execute_job(service,j,d):
     if l and j['kind'] in {'design_preflight','design','semantic','sample','full','export','export_pr','export_nle','premiere_produce'} and current_design_signature(l)!=j['design_signature']:raise ValueError('设计已变化，请用当前版本重新排队')
     if j['kind'] in {'design','semantic','sample','full','compose','export','export_pr','export_nle','premiere_produce'} and not agent_design and style_signature(d)!=j['style_signature']:raise ValueError('风格或字号基准已变化，请重新排队')
     if j['kind'] in {'sample','full','export','export_nle','premiere_produce'} and j.get('output_signature',digest(d['output']))!=digest(d['output']):raise ValueError('输出设置已变化，请重新排队')
+    def check_rough_input(lesson):
+        if kind in {'rough_audio','rough_video'}:
+            from production_workflow import rough_audio_signature
+            if j.get('rough_signature')!=rough_audio_signature(lesson):
+                raise ValueError('删剪依据已更新，请使用新版粗剪')
+    check_rough_input(l)
     def update(fn,event):
         def apply(current):
             if j.get('production_ai_signature') and j['production_ai_signature']!=ai_signature(service.store.with_online_ai(current)):raise ValueError('任务期间在线AI配置改变，结果保留但未覆盖当前项目')
@@ -292,13 +317,16 @@ def _execute_job(service,j,d):
                 if current_design_signature(lesson)!=j['design_signature']:
                     raise ValueError('任务期间画面被修改，结果未加入当前课节')
                 service.check_gate(current,lesson,'export' if kind=='export_pr' else kind)
+            check_rough_input(lesson)
             fn(current,lesson)
-        return service.store.mutate(d['id'],event,apply)
+        with service.lock:
+            service.require_live(j)
+            return service.store.mutate(d['id'],event,apply)
     def progress(phase,message):service.progress(j,phase,message)
     def path_step(label):
         steps=j.setdefault('execution_path',[])
         if label not in steps:steps.append(label)
-        write_json(service.jobdir/(j['id']+'.json'),j)
+        service.save_progress(j)
     def prepare_audio_preview():
         a=l.get('selected_audio')
         if not a:raise ValueError('先选择主收音')
@@ -306,12 +334,24 @@ def _execute_job(service,j,d):
         out=work/'selected-voice.wav';run([MEDIA_BIN/'ffmpeg.exe','-v','error','-y','-i',a['path'],'-map',f'0:{a["stream_index"]}',*filters,'-vn','-ac','2','-ar','48000','-c:a','pcm_s16le',out])
         update(lambda p,x:x['selected_audio'].update(preview={'path':str(out)}),'prepare_selected_track_full_playback')
     def read_documents():
-        docs={role:document(l['assets'][role]['path'],work/role) for role in ('script','ppt') if role in l['assets']}
+        stamps=document_fingerprints(l)
+        signature=digest(stamps)
+        docs={}
+        for role,stamp in stamps.items():
+            if (role in (l.get('documents') or {}) and (signature==l.get('documents_cache_signature')
+                    or stamp==l.get('document_fingerprints',{}).get(role))):
+                docs[role]=l['documents'][role]
+            else:
+                docs[role]=document(stamp['path'],work/role)
         media=[{'path':path,'label':'PPT 第'+str(page['page'])+'页','origin':'provided_ppt'} for page in docs.get('ppt',{}).get('pages',[]) for path in page['images']]
         from production_libraries import lesson_images
         media.extend(lesson_images(l))
-        differences=text_differences(l.get('source_words',l['words']),docs.get('script',{}).get('text','')) if 'script' in docs else []
-        update(lambda p,x:x.update(documents=docs,media_library=media,script_differences=differences,documents_ready=True),'read_script_and_ppt')
+        def adopt_documents(project,lesson):
+            if document_fingerprints(lesson)!=stamps:raise ValueError('解析期间文稿或 PPT 已更新，请重新读取')
+            lesson.update(documents=docs,media_library=media,documents_cache_signature=signature,
+                          document_fingerprints=stamps,documents_ready=True)
+            recompute_script_differences(lesson)
+        update(adopt_documents,'read_script_and_ppt')
     def identify_cuts():
         if not l['words']:raise ValueError('先完成本地转写')
         from production_agent_policy import active
@@ -335,6 +375,10 @@ def _execute_job(service,j,d):
             if any(s.get('locked') for s in x['scenes']):raise ValueError('转写更新影响锁定画面，请先解锁')
             x.update(source_words=words,words=words,source_srt=None,composition=None,design_approval=None,cut_reviewed=False,transcript={'source':'Qwen3-ASR-1.7B+ForcedAligner','review_status':'needs_review'})
             x.pop('cut_candidates',None)
+            if x.get('documents_cache_signature') and x['documents_cache_signature']!=digest(document_fingerprints(x)):
+                x.update(documents_ready=False,script_differences=[],script_diff_basis=None,script_diff_dirty=True)
+            else:
+                recompute_script_differences(x)
             if x['scenes']:x.update(workflow_design_dirty='口播转写已更新',workflow_refresh_content=True)
             for s in x['scenes']:s['approval']=None
         update(adopt_transcript,'local_transcription')
@@ -348,7 +392,9 @@ def _execute_job(service,j,d):
         from production_workflow import documents_ready
         stages=(('audio_preview',lambda: not l['selected_audio'].get('preview')),
                 ('transcribe',lambda: not l.get('composition') and (not l.get('transcript') or not l.get('words'))),
-                ('documents',lambda: not documents_ready(l)),
+                ('documents',lambda: not documents_ready(l) or
+                    bool(l.get('documents_cache_signature') and l['documents_cache_signature']!=digest(document_fingerprints(l))) or
+                    bool(l.get('script_diff_dirty') and l.get('source_words') and 'script' in l['assets'])),
                 ('cuts',lambda: not l.get('composition') and not l.get('cut_reviewed') and l.get('cut_candidates') is None))
         for stage,needed in stages:
             if needed():
@@ -534,7 +580,7 @@ def _execute_job(service,j,d):
                 lesson['design_approval']=None
         update(save_review,'review_and_rework_existing_design')
         j['result']={'review_only':True,'changed_scenes':changed_ids,**j.get('review_result',{})}
-        write_json(service.jobdir/(j['id']+'.json'),j)
+        service.save_progress(j)
     elif kind=='design':
         from project_sample_rules import requires_regeneration
         if requires_regeneration(d,l) and j['options'].get('scene_ids'):

@@ -13,7 +13,7 @@ from local_agent import invoke
 from production_storyboard_p1 import (
     FPS, checked_text, file_sha, source_join_evidence, verify_evidence,
 )
-from production_store import current_design_signature
+from production_store import current_design_signature, scene_signature
 
 
 PLAN = """为这节课制作可编辑分镜。仅用文本消息直接返回单个完整合法 JSON，不要调用任何工具或读写文件。返回 version:1,task:storyboard_plan,plan,draft。
@@ -129,7 +129,18 @@ def prior_version(lesson):
     if not data.get('storyboard_review'):
         return None
     folder = Path(data['folder'])
-    return {'plan': read(folder / 'storyboard-plan.json'), 'draft': read(folder / 'draft.json'), 'folder': folder}
+    plan = read(folder / 'storyboard-plan.json')
+    draft = read(folder / 'draft.json')
+    if len(draft['scenes']) != len(lesson['scenes']) or len(plan['scenes']) != len(lesson['scenes']):
+        raise ValueError('当前分镜数量与规划不一致，请使用整课退改')
+    for row, scene in zip(draft['scenes'], lesson['scenes'], strict=True):
+        current = scene['plan']
+        row.update(start=current['scene']['start'], title=current['scene']['title'],
+                   layers=deepcopy(current['layers']))
+        for key in ('sample_ref', 'visual_mode'):
+            if key in current:
+                row[key] = current[key]
+    return {'plan': plan, 'draft': draft, 'folder': folder}
 
 
 def contact_frames(rows, folder, prefix, columns=3, limit=6):
@@ -276,6 +287,13 @@ def plan_proposal(store, project, lesson, folder, context, job, previous, target
         payload.update(prior={'plan': previous['plan'], 'draft': {key: value for key, value in previous['draft'].items()
                                                                  if key in ('scenes', 'fonts')}},
                        target_index=target)
+        # File locations and runtime receipts stay local.
+        rows = deepcopy(previous['draft']['scenes'])
+        for row in rows:
+            for layer in row.get('layers', []):
+                for key in ('path', 'url', 'fingerprint', 'source_alpha', 'moving_asset'):
+                    layer.pop(key, None)
+        payload['prior']['draft']['scenes'] = rows
     return invoke(store.folder(project['id']), work / '反重力规划', 'storyboard_plan',
                   payload, progress, selection=route, settings_directory=store.directory, adapter_timeout=900)
 
@@ -297,10 +315,15 @@ def scope_revision(plan, draft, previous, index):
         raise ValueError('单幕退改涉及多图组或跳帧处理，请使用整课退改')
     if draft.get('fonts', {}) != previous['draft'].get('fonts', {}):
         raise ValueError('单幕退改涉及整课字体，请使用整课退改')
+    for key in ('plan', 'draft'):
+        current = plan if key == 'plan' else draft
+        rows = current['scenes']
+        current.clear()
+        current.update(deepcopy(previous[key]), scenes=rows)
     return plan, draft
 
 
-def check_before_images(draft, locked, context, timing):
+def check_before_images(draft, locked, context, timing, *, target=None):
     from production_layered_design import (checked_layer, checked_reveal_at, sample_style_rows, selected_fonts,
                                            validate_effective_reveal_order, validate_spoken_order,
                                            verify_opening_namebar, verify_teacher_ending)
@@ -322,6 +345,10 @@ def check_before_images(draft, locked, context, timing):
         end = (locked['scenes'][scene_index]['start_frame'] / FPS
                if scene_index < len(rows) else timing['duration'])
         layers = deepcopy(row['layers'])
+        if target is not None and scene_index - 1 != target:
+            preview_scenes.append({'id': f'preview-{scene_index}', 'plan': {
+                'scene': {'title': row['title'], 'start': starts[-1], 'end': end}, 'layers': layers}})
+            continue
         for image in planned['images']:
             key = image.get('layer_id')
             if type(key) is not int or not 1 <= key <= len(layers) or layers[key - 1].get('kind') != 'image':
@@ -356,7 +383,7 @@ def check_before_images(draft, locked, context, timing):
     validate_effective_reveal_order(preview_scenes, words)
 
 
-def attach_images(store, locked, draft, folder, previous, progress):
+def attach_images(store, locked, draft, folder, previous, progress, *, target=None):
     from production_storyboard_images import generate
     destination = folder / 'illustrations'
     destination.mkdir(exist_ok=True)
@@ -376,6 +403,14 @@ def attach_images(store, locked, draft, folder, previous, progress):
         layers = actual.get('layers')
         if not isinstance(layers, list):
             raise ValueError('分镜草稿须提供可编辑图层')
+        if target is not None and idx - 1 != target:
+            old = previous['draft'].get('storyboard_p1', {}).get('image_receipts', {})
+            for layer in layers:
+                source = layer.get('source')
+                if source in old and old[source].get('image_sha256') == file_sha(layer['path']):
+                    receipts[source] = old[source]
+                    copy2(layer['path'], destination / Path(source.split(':')[-1]).name)
+            continue
         for item in row['images']:
             if item['origin'] != 'generated':
                 continue
@@ -537,6 +572,8 @@ def execute(service, job, project, lesson, work, progress):
     job['execution_path'] = [' · '.join(route[k] for k in ('backend', 'model', 'reasoning_effort'))]
     prior = prior_version(lesson)
     target = next((i for i, s in enumerate(lesson['scenes']) if s['id'] == options.get('scene_id')), None)
+    retained = ({s['id']: scene_signature(s) for i, s in enumerate(lesson['scenes']) if i != target}
+                if target is not None else None)
     prep = prepare(store, project, lesson, according_to_ppt=options['according_to_ppt'],
                    session_id=job['id'], storyboard_job=job['id'])
     folder = Path(prep['folder'])
@@ -565,18 +602,18 @@ def execute(service, job, project, lesson, work, progress):
     write(folder / 'storyboard-agent.json', {'job': job['id'], 'plan_agent': provenance(result)})
     locked = lock_session_image_plan(store, folder)
     try:
-        check_before_images(draft, locked, context, lesson_timing(lesson))
+        check_before_images(draft, locked, context, lesson_timing(lesson), target=target)
     except ValueError as exc:
         if target is None:
             write(rejected, {'plan': plan, 'draft': draft, 'feedback': str(exc), 'stage': 'check_before_images'})
         else:
             write(rejected, {'feedback': str(exc), 'stage': 'check_before_images'})
         raise
-    receipts = attach_images(store, locked, draft, folder, prior, progress)
+    receipts = attach_images(store, locked, draft, folder, prior, progress, target=target)
     write(folder / 'draft.json', draft)
     progress('storyboard_render', '正在渲染并检查每幕容量、图文比例与跳帧')
     try:
-        render_session(store, folder)
+        render_session(store, folder, retained_signatures=retained)
     except ValueError as exc:
         if target is None:
             write(rejected, {'plan': plan, 'draft': draft, 'feedback': rejection_feedback(exc, folder), 'stage': 'render_session'})
@@ -605,7 +642,8 @@ def execute(service, job, project, lesson, work, progress):
     with service.lock, store.lock:
         progress('storyboard_publish', '正在登记新版待审设计稿')
         current = store.load(project['id'])
-        job['result'] = publish(store, current, store.lesson(current, lesson['id']), prep['id'], background_job=job['id'])
+        job['result'] = publish(store, current, store.lesson(current, lesson['id']), prep['id'], background_job=job['id'],
+                                target_scene_id=options.get('scene_id'), retained_signatures=retained)
     job['result']['visual_review'] = visual['status']
     rejected.unlink(missing_ok=True)
 

@@ -504,7 +504,118 @@ def visible_difference(a, b):
         return before.size != after.size or ImageChops.difference(before.convert('RGB'), after.convert('RGB')).getbbox() is not None
 
 
-def check_rendered(project, scenes, raw_rows, locked, submission, video, folder, capture, *, visual_context=None):
+def measure_scene_states(scene, row, changes, planned, issues):
+    sid = scene['id']
+    layers = scene['plan']['layers']
+    start, end = row['start_frame'], row['end_frame']
+    boundaries = {start, *(start + round(layer.get('reveal_at', 0) * FPS) for layer in layers),
+                  *(item['frame'] for item in changes)}
+    state_layers = {frame: state_at(layers, changes, frame, start) for frame in sorted(boundaries) if frame < end}
+    frames = list(state_layers)
+    change_frames = {change['frame'] for change in changes}
+    measurements = []
+    for i, frame in enumerate(frames):
+        value = state_layers[frame]
+        next_frame = frames[i + 1] if i + 1 < len(frames) else None
+        check_ratio = (next_frame is None or next_frame in change_frames
+                       or {layer['id'] for layer in teaching_layers(value)} !=
+                       {layer['id'] for layer in teaching_layers(state_layers[next_frame])})
+        measurements.append(measure_state(row, value, planned, frame, issues, sid, check_ratio=check_ratio))
+    for image in planned.values():
+        anchor_state = state_at(layers, changes, image['anchor_frame'], start)
+        if image['layer_id'] not in {layer['id'] for layer in teaching_layers(anchor_state)}:
+            add_issue(issues, sid, image['anchor_frame'], 'anchor_visibility', '口播提到该教学图时图层未显示',
+                      '让配图在对应口播帧可见')
+    return state_layers, measurements
+
+
+def check_edit_states(project, lesson, scene):
+    """Re-evaluate the visible states without rewriting the approved evidence."""
+    from tempfile import TemporaryDirectory
+    from production_layered_design import capture_scenes, validate_layers
+    from production_storyboard_visual import check_states
+
+    plan = scene['plan']
+    audit = plan.get('storyboard_p1') or {}
+    layers = plan['layers']
+    interval = plan['scene']
+    start, end = (round(interval[key] * FPS) for key in ('start', 'end'))
+    row = {'start_frame': start, 'end_frame': end, 'ratio_targets': {}, **(audit.get('planning') or {})}
+    changes = list(mid_changes(audit.get('mid_changes', []), layers, row))
+    planned = {item['layer_id']: item for item in row.get('images', [])}
+    issues = []
+    states, _ = measure_scene_states(scene, row, changes, planned, issues)
+    problems = []
+    for visible in states.values():
+        problems.extend(validate_layers(project, visible))
+        teaching = teaching_layers(visible)
+        for i, layer in enumerate(visible):
+            if layer['kind'] == 'person' and layer['y'] < 0 and not layer.get('source_alpha'):
+                problems.append(f'图层 {layer["id"]} 讲师头顶越出画布')
+            if layer['kind'] != 'text' and layer not in teaching:
+                continue
+            box = clipped_box(layer) if layer['kind'] == 'text' else content_box(layer, *decoded_image(layer))
+            for above in visible[i + 1:]:
+                if above['kind'] != 'text' and above not in teaching and not (
+                        above['kind'] == 'rect' and above['opacity'] == 1):
+                    continue
+                other = content_box(above, *decoded_image(above)) if above in teaching else clipped_box(above)
+                if overlap(box, other):
+                    problems.append(f'图层 {layer["id"]} 与图层 {above["id"]} 的文字或关键元素遮挡')
+    for key, image in planned.items():
+        at = image['anchor_frame']
+        if not start <= at < end or not anchor_near_speech(at, lesson.get('words')):
+            problems.append(f'图层 {key} 配图锚点没有对应到剪后口播')
+        layer = next((item for item in layers if item['id'] == key), None)
+        if layer and image.get('origin') == 'generated':
+            if not ratio_matches(decoded_image(layer)[0], [layer[k] for k in ('x', 'y', 'w', 'h')]):
+                problems.append(f'图层 {key} 生成图与槽位宽高比不符')
+
+    def covered(frame):
+        for candidate in lesson.get('scenes') or [scene]:
+            source = scene if candidate['id'] == scene['id'] else candidate
+            p = source['plan']
+            a, b = (round(p['scene'][key] * FPS) for key in ('start', 'end'))
+            if a <= frame < b:
+                edits = p.get('storyboard_p1', {}).get('mid_changes', [])
+                return full_cover(state_at(p['layers'], edits, frame, a))
+        return False
+
+    folder = (lesson.get('layered_design') or {}).get('folder')
+    review = (lesson.get('layered_design') or {}).get('storyboard_review') or {}
+    for join in review.get('jump_cut_coverage', []):
+        at = join['frame']
+        if join.get('status') != 'confirmed' or join.get('exception') or not start <= at <= end:
+            continue
+        if covered(at - 1) or covered(at):
+            continue
+        if any(item['frame'] == at for item in changes):
+            views = [{'id': f'jump-{frame}', 'plan': {'scene': {'start': frame / FPS},
+                      'layers': state_at(layers, changes, frame, start)}} for frame in (at - 1, at)]
+            with TemporaryDirectory(dir=folder) as tmp:
+                capture_scenes(project, views, Path(tmp))
+                if visible_difference(*(frame_evidence(v['plan']['composition_preview']['path'], rendered=True)
+                                        for v in views)):
+                    continue
+        problems.append(f'第 {at} 帧已确认跳帧无有效覆盖')
+
+    refs = []
+    for entry in audit.get('visual_audit', []):
+        if entry['kind'] == 'skin':
+            profile = entry['profile']
+            refs.append({'id': profile['sample_id'], 'second': profile['sample_second'],
+                         'mode': 'side' if plan.get('visual_mode') == 'side' else 'full',
+                         'path': profile['reference']['path']})
+    if refs or any(layer.get('source_alpha') for layer in layers):
+        with TemporaryDirectory(dir=folder) as tmp:
+            entries = [(scene, frame, visible) for frame, visible in states.items()]
+            check_states(project, entries, {'sample_frames': refs}, Path(tmp), capture_scenes, issues)
+    return problems + [item['detail'] for item in issues if audit.get('planning') or
+                       item['code'] not in {'ratio_basis', 'main_image', 'mode_capacity'}]
+
+
+def check_rendered(project, scenes, raw_rows, locked, submission, video, folder, capture, *,
+                   visual_context=None, retained_signatures=None):
     if not isinstance(submission, dict) or submission.get('plan_digest') != locked['digest']:
         raise ValueError('先生成配图计划锁定版，并在草稿中绑定该版本')
     receipts = submission.get('image_receipts', {})
@@ -521,6 +632,7 @@ def check_rendered(project, scenes, raw_rows, locked, submission, video, folder,
     pairs = {}
     timeline = {}
     visual_states = []
+    retained_alpha = set()
     states = {}
     for scene, raw, row in zip(scenes, raw_rows, locked['scenes'], strict=True):
         sid = scene['id']
@@ -529,30 +641,33 @@ def check_rendered(project, scenes, raw_rows, locked, submission, video, folder,
         start, end = row['start_frame'], row['end_frame']
         if (round(plan['scene']['start'] * FPS), round(plan['scene']['end'] * FPS), plan.get('visual_mode')) != (start, end, row['visual_mode']):
             raise ValueError(f'{sid} 的实际起止或版式与锁定的配图计划不一致')
-        planned = binds_images(row, layers, receipts, issues, sid)
+        if sid in (retained_signatures or {}):
+            # Render the live, previously reviewed layers. A manual replacement is
+            # bound by its human receipt, never by the old generation prompt.
+            from production_store import scene_signature
+            if scene_signature(scene) != retained_signatures[sid]:
+                raise ValueError('非目标幕与原审核稿不一致')
+            planned = {image['layer_id']: image for image in row['images']}
+        else:
+            planned = binds_images(row, layers, receipts, issues, sid)
         changes = list(mid_changes(raw.get('mid_changes', []), layers, row))
-        boundaries = {start, *(start + round(layer.get('reveal_at', 0) * FPS) for layer in layers),
-                      *(item['frame'] for item in changes)}
-        state_layers = {frame: state_at(layers, changes, frame, start) for frame in sorted(boundaries) if frame < end}
+        state_layers, measurements = measure_scene_states(scene, row, changes, planned, issues)
         timeline.update(state_layers)
         if visual_context is not None:
-            visual_states.extend((scene, frame, layers) for frame,layers in state_layers.items())
-        frames = list(state_layers)
-        change_frames = {change['frame'] for change in changes}
-        measurements = []
-        for i, frame in enumerate(frames):
-            value = state_layers[frame]
-            next_frame = frames[i + 1] if i + 1 < len(frames) else None
-            check_ratio = (next_frame is None or next_frame in change_frames
-                           or {layer['id'] for layer in teaching_layers(value)} !=
-                           {layer['id'] for layer in teaching_layers(state_layers[next_frame])})
-            measurements.append(measure_state(row, value, planned, frame, issues, sid, check_ratio=check_ratio))
+            for frame, visible in state_layers.items():
+                if sid in (retained_signatures or {}):
+                    from shutil import copy2
+                    visible = deepcopy(visible)
+                    for layer in visible:
+                        if layer.get('source_alpha'):
+                            # Evidence verification is intentionally session-local.
+                            dest = folder / 'layers' / f'{sid}-{layer["id"]}.source-alpha.png'
+                            if dest not in retained_alpha:
+                                copy2(layer['source_alpha'], dest)
+                                retained_alpha.add(dest)
+                            layer['source_alpha'] = str(dest)
+                visual_states.append((scene, frame, visible))
         states[start] = measurements
-        for image in planned.values():
-            anchor_state = state_at(layers, changes, image['anchor_frame'], start)
-            if image['layer_id'] not in {layer['id'] for layer in teaching_layers(anchor_state)}:
-                add_issue(issues, sid, image['anchor_frame'], 'anchor_visibility', '口播提到该教学图时图层未显示',
-                          '让配图在对应口播帧可见')
         for change in changes:
             frame = change['frame']
             pair = []
