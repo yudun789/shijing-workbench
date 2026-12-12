@@ -838,6 +838,104 @@ def verify_native_timeline(path,timeline):
     return result
 
 
+def extract_project_dependencies(final_root, report, cases):
+    """Count written XML objects once, enriching them with case and scene evidence."""
+    intrinsic = {'AE.ADBE Motion', 'AE.ADBE Opacity', 'AE.ADBE Volume', 'ADBE Volume',
+                 'AE.ADBE Channel Volume', 'AE.ADBE Panner'}
+    builtins = {'Cross Dissolve', 'AE.ADBE Cross Dissolve New', 'ADBE Cross Dissolve',
+                'Dip to Black', 'AE.ADBE Dip to Black', 'Constant Power', 'Constant Gain',
+                'Exponential Fade', 'ADBE Push', ULTRA_KEY, 'AE.ADBE Text', 'AE.ADBE Shape',
+                'AE.ADBE Graphic Group', 'AE.ADBE AEMask', 'AE.ADBE Vector Motion',
+                'AE.ADBE Gaussian Blur 2', 'AE.ADBE Crop', 'AE.ADBE Lumetri'}
+    evidence = {str(e['output_id']): e for e in report.get('transition_evidence', []) if e.get('output_id')}
+    entries = [e for e in report.get('animation_entries', []) if e.get('case_id')]
+    for entry in entries:
+        for effect in (entry.get('output') or {}).get('effect_objects', []):
+            evidence[str(effect['id'])] = entry
+    objects = index(final_root)
+    # Donor XML can retain unused components. Follow sequence references to
+    # distinguish those from filters and transitions on actual tracks.
+    pending = list(final_root.findall('Sequence'))
+    reachable = set()
+    while pending:
+        node = pending.pop()
+        if node in reachable:
+            continue
+        reachable.add(node)
+        if node.findtext('ClipTrackItem/IsMuted') == 'true':
+            continue
+        pending.extend(objects[key] for _, _, key in references(node) if key in objects)
+    scenes = {}
+    for layer in report.get('layers', []):
+        item = objects.get(str(layer.get('clip')))
+        if item is None or not layer.get('scene'):
+            continue
+        chain = objects.get(ref(item.find(CHAIN))) if item.find(CHAIN) is not None else None
+        for node in (item, chain):
+            if node is not None:
+                for _, _, target in references(node):
+                    scenes.setdefault(target, set()).add(layer['scene'])
+
+    grouped = {}
+    def dependency(kind, name, source):
+        category = 'builtin' if name in builtins or name in intrinsic else 'third_party'
+        return grouped.setdefault((kind, name), {
+            'kind': kind, 'match_name': name, 'category': category, 'source': source,
+            'count': 0, 'scenes': set(), 'requires_host_check': category == 'third_party'})
+
+    tags = {'VideoTransitionTrackItem':'transition', 'AudioTransitionTrackItem':'transition',
+            'VideoFilterComponent':'layer', 'AudioFilterComponent':'layer'}
+    # Transition parameter containers are filters in the XML. Follow component
+    # links only, so a reference to a clip cannot claim its independent effects.
+    pending = [node for node in final_root.iter() if tags.get(node.tag) == 'transition']
+    transition_nodes = set()
+    while pending:
+        node = pending.pop()
+        if node in transition_nodes:
+            continue
+        transition_nodes.add(node)
+        pending.extend(node)
+        target = objects.get(ref(node))
+        if target is not None and (node.tag == 'Component' or target.tag.endswith(('Component', 'ComponentChain'))):
+            pending.append(target)
+
+    for node in final_root.iter():
+        kind = tags.get(node.tag)
+        if kind == 'layer' and node in transition_nodes:
+            continue
+        if not kind or node.findtext('.//Bypass') == 'true' or node.findtext('.//Enabled') == 'false':
+            continue
+        if reachable and identity(node) and node not in reachable:
+            continue
+        name = (node.findtext('.//MatchName') or node.findtext('.//FilterMatchName') or '').strip()
+        if not name or name in intrinsic:
+            continue
+        key = identity(node)
+        detail = evidence.get(key, {})
+        source = 'sample_transition' if kind == 'transition' else 'project_filter'
+        row = dependency(kind, name, 'animation_case' if detail.get('case_id') else source)
+        row['count'] += 1
+        row['scenes'].update(scenes.get(key, ()))
+        if sid := detail.get('scene') or detail.get('scene_id'):
+            row['scenes'].add(sid)
+        if detail.get('source') in {'fallback', 'borrowed_transitions', 'borrowed'}:
+            row['source_type'] = 'fallback' if detail['source']=='fallback' else 'borrowed'
+
+    declared = {}
+    for entry in entries:
+        requirements = [*cases.get(entry['case_id'], {}).get('requires', []), *entry.get('requires', [])]
+        for key in dict.fromkeys((dep['kind'], dep['match_name']) for dep in requirements):
+            declared[key] = declared.get(key, 0)+1
+            row = dependency(*key, 'animation_case')
+            row['requires_host_check'] = True
+            row['count'] = max(row['count'], declared[key])
+            if entry.get('scene_id'):
+                row['scenes'].add(entry['scene_id'])
+    report['project_dependencies'] = [{**row, 'scenes': sorted(row['scenes'])} for row in grouped.values()]
+    return [{**row, 'status':'unknown', 'reason':'待人工打开目标宿主核对'}
+            for row in report['project_dependencies'] if row['requires_host_check']]
+
+
 def produce_offline(service,project,lesson,work,progress,*,fps=None):
     from course_fonts import require_sample_fonts_resolved
     require_sample_fonts_resolved(project)
@@ -977,6 +1075,7 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None):
                   original_sources=original_sources,timeline_readback=timeline_result,
                   compatibility_report={'path':str(compatibility_path),'sha256':sha(compatibility_path)},
                   sequences=final_sequences,**({'offline_keying':sampled_keying} if sampled_keying else {}))
+    requirements=extract_project_dependencies(final_root,report,cases)
     report_path=work/f'课节-V{version}-工程回读.json'
     write(report_path,report)
     pending.replace(filename)
@@ -994,16 +1093,13 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None):
                                    version=version,fps=target_fps)
         report['movie']=movie
         write(report_path,report)
-    requirements=[{**dep,'case_id':item['case_id'],'scene_id':item['scene_id'],'layer_id':item['layer_id'],
-                   'phase':item['phase'],'status':'unknown','reason':'待人工打开目标宿主核对'}
-                  for item in report.get('animation_entries',[]) if item.get('case_id')
-                  for dep in cases[item['case_id']]['requires']]
     return {'id':uid(),'kind':'premiere_project','path':str(filename),'fps':target_fps,
             'pr_project':{'path':str(filename),'sha256':report['project_sha256'],'version':version},
             'subtitle_file':{'path':str(folder/'字幕.srt')},'structure_report':{'path':str(report_path)},
             **({'movie':movie} if movie else {}),
             'created':now(),'design_signature':signature,'input_version':lesson['input_version'],
             'style_version':project['style_version'],'output_signature':digest(project['output']),
+            'project_dependencies':report['project_dependencies'],
             'host_review':{'status':'pending','dependencies':requirements}}
 
 
@@ -1032,8 +1128,9 @@ def record_host_review(store,project,lesson,request):
         raise ValueError('请逐项核验工程中的实际效果与插件')
     dependencies=[]
     for old,new in zip(previous,observations,strict=True):
-        if not isinstance(new,dict) or any(new.get(k)!=old[k] for k in
-                ('kind','match_name','case_id','scene_id','layer_id','phase')):
+        if not isinstance(new,dict) or any(new.get(k)!=old.get(k) for k in
+                ('kind','match_name','category','count','scenes','source','source_type',
+                 'case_id','scene_id','layer_id','phase')):
             raise ValueError('效果清单已变化，请重新打开本版核验表')
         state=new.get('status')
         reason=str(new.get('reason') or '').strip()
@@ -1045,16 +1142,44 @@ def record_host_review(store,project,lesson,request):
     if preview_path and (not preview_path.is_file() or preview_path.suffix.lower() not in {'.mp4','.mov'}):
         raise ValueError('无法复核此工程的人工导出预览')
     if preview_path:
+        from fractions import Fraction
+        from production_offline_movie import measure_audio
+        preview_path=preview_path.resolve()
+        if (not preview_path.is_relative_to(store.folder(project['id']).resolve())
+                or not preview_path.is_relative_to(file.resolve().parent)):
+            raise ValueError('人工导出预览必须放在当前项目本版工程同目录或其子目录')
+        movie=artifact.get('movie') or {}
+        preview_sha=sha(preview_path)
+        if ((movie.get('path') and preview_path==Path(movie['path']).resolve())
+                or preview_sha==movie.get('sha256')):
+            raise ValueError('不可复用离线 MP4 作为 Premiere 人工导出预览')
         metadata=probe(preview_path)
-        if metadata['duration']<=0 or not any(s.get('codec_type')=='video' for s in metadata['streams']):
+        video=next((s for s in metadata['streams'] if s['codec_type']=='video'), None)
+        audio=next((s for s in metadata['streams'] if s['codec_type']=='audio'), None)
+        duration=(video or {}).get('duration')
+        duration=metadata['duration'] if duration in (None,'N/A') else float(duration)
+        if (not video or (video.get('width') or 0)<=0 or (video.get('height') or 0)<=0
+                or metadata['duration']<=0 or duration<=0):
             raise ValueError('人工导出文件没有有效的画面')
+        levels=measure_audio(preview_path)[0] if audio else {}
+        if levels.get('max_volume_db',-100)<=-60:
+            raise ValueError('人工导出预览无有效声音，请在 Premiere 检查音轨后重新导出')
+        try:
+            rate=float(Fraction(video['r_frame_rate']))
+        except (TypeError,ValueError,ZeroDivisionError) as exc:
+            raise ValueError('无法复核人工导出预览帧率') from exc
+        preview_record={'path':str(preview_path),'sha256':preview_sha,'duration':duration,
+                        'width':video['width'],'height':video['height'],'fps':rate,
+                        'audio_codec':audio['codec_name'],'sample_rate':int(audio['sample_rate']),
+                        'channels':audio['channels'],'max_volume_db':levels['max_volume_db'],
+                        'artifact_version':artifact['pr_project']['version'],'project_sha256':digest}
     if status=='passed' and (not all(checks.values()) or preview_path is None
                              or any(row['status']!='installed' for row in dependencies)):
         raise ValueError('通过须有可读的核验短段，且媒体、原生编辑、动画和所需效果均已通过核对')
     record={'status':status,'checked_at':now(),'project_sha256':digest,'checks':checks,
             'dependencies':dependencies,'notes':str(request.get('notes') or '').strip()[:4000]}
     if preview_path:
-        record['preview']={'path':str(preview_path),'sha256':sha(preview_path)}
+        record['preview']=preview_record
     artifact['host_review']=record
     store.save(project,'record_premiere_host_review',expected=project['revision'])
     return record

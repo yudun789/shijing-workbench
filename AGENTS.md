@@ -18,7 +18,7 @@
 
 ## 技术栈
 
-- **工作台**：Python（`拾璟工作台/*.py`），全量测试 `python -B -m unittest discover -s tests -v`（当前基线 691 项：690 通过，1 项按批准跳过）。
+- **工作台**：Python（`拾璟工作台/*.py`），全量测试 `python -B -m unittest discover -s tests -v`（当前基线 704 项：703 通过，1 项按批准跳过）。
 - **桥接与工具**：Node/TypeScript（`tools/premiere-mcp/`）。桥接已退出生产流程，只留源码备查，不得用桥接操作 Harris 的 Premiere。
 - **前端**：原生 HTML/CSS/JavaScript（`拾璟工作台/web/`）。
 - **测试**：Python 用 unittest，Node 用 `.mjs/.cjs` 检查脚本。测试不许改断言凑绿。

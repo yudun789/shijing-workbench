@@ -567,10 +567,19 @@ def is_packaging_source(source):
     return source_role(source) in PACKAGING_SOURCE_ROLES
 
 
-def sync_storyboard_manual_edit(lesson, scene, label='修改可编辑图层'):
+def sync_storyboard_manual_edit(store=None, project=None, lesson=None, scene=None, label='修改可编辑图层'):
+    if scene is None:
+        # Compatibility with sync_storyboard_manual_edit(lesson, scene[, label]).
+        if lesson is not None:
+            label = lesson
+        lesson, scene, store, project = store, project, None, None
     receipt = (lesson.get('layered_design') or {}).get('storyboard_review')
     if receipt is None:
         return
+    from production_storyboard_job import visual_bindings
+    rows = visual_bindings(store, project, lesson, scene_id=scene['id'], label=label)
+    if any(row['status'] == 'stale' for row in rows):
+        scene['approval'] = lesson['design_approval'] = None
     receipt['design_signature'] = current_design_signature(lesson)
     previous = receipt.get('manual_edits') or {}
     receipt['manual_edits'] = {'count': previous.get('count', 0) + 1,
@@ -1499,6 +1508,10 @@ def publish(store,project,lesson,session_id,background_job=None):
             target['layered_design']['storyboard_review']={**automated,'design_signature':current_design_signature(target),
                                                             'jump_cut_coverage':storyboard['jump_cut_coverage'],
                                                             'multi_image_decisions':storyboard['multi_image_decisions']}
+            from production_storyboard_job import visual_bindings, binding_issue
+            for binding in visual_bindings(store,current,target):
+                if binding['status']=='stale':
+                    raise ValueError(binding_issue(binding))
             target.pop('storyboard_rework',None)
         if learning:
             current.setdefault('production_learning',[]).extend(
@@ -1696,6 +1709,13 @@ def layer_instruction_row(store,project,lesson,scene,options,work,progress,base)
 
 def replacements(lesson):
     allowed={}
+    receipt=(lesson.get('layered_design') or {}).get('storyboard_review') or {}
+    visual=receipt.get('visual',{})
+    approved=[item.get('path') for item in visual.get('items',[])]
+    approved.extend((b.get('manual_override') or {}).get('accepted_path') for b in visual.get('bindings',[]))
+    for path in approved:
+        if path and Path(path).suffix.lower() in STILLS and Path(path).is_file():
+            allowed[path]='已审配图 · '+Path(path).name
     for asset in [*(lesson.get('media_library') or []), *(lesson.get('manual_layer_images') or [])]:
         path = asset.get('path')
         if path and Path(path).suffix.lower() in STILLS and Path(path).is_file():

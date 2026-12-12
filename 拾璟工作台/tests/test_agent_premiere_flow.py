@@ -263,3 +263,158 @@ class PremiereAgentFlowTests(unittest.TestCase):
         self.assertEqual(result['kind'],'premiere_video')
         self.assertEqual(result['presenter_clips'],1)
         self.assertEqual((saved/'字幕.srt').read_text(encoding='utf-8'),'字幕')
+
+    def test_t09_written_transition_becomes_pending_host_dependency(self):
+        from atomic_json import read
+        from production_premiere_layers import SECOND, read_project, write_project
+        from production_premiere_offline import produce_offline
+        from production_store import current_design_signature
+        from test_premiere_fps import synthetic_donor, clip
+
+        donor = self.folder/'donor.prproj'
+        synthetic_donor(donor)
+        name = 'AE.AE_Impact_Plateau_Wipe'
+        transition = self.folder/'transition.prproj'
+        write_project(transition,ElementTree.fromstring(f"""<PremiereData>
+          <VideoTransitionTrackItem ObjectID="30"><TransitionTrackItem>
+          <TrackItem><Start>0</Start><End>1</End></TrackItem><Alignment>0</Alignment>
+          <MatchName>{name}</MatchName></TransitionTrackItem>
+          <VideoFilterComponent ObjectRef="31"/></VideoTransitionTrackItem>
+          <VideoFilterComponent ObjectID="31"><MatchName>{name}</MatchName></VideoFilterComponent>
+        </PremiereData>"""))
+        case = {'id':'wipe','kind':'track_transition','source':{'project_file':str(transition)},
+                'source_frames':[],'requires':[],
+                'payload':{'id':'30','duration_ticks':SECOND,'match_name':name}}
+        plan = {'entries':[{'source':'sample_case','case_id':'wipe','scene_id':'A',
+                            'layer_id':1,'phase':'entry','frames':25}]}
+        project = fixture()
+        project['output'].update(fps=25,fps_confirmed=True)
+        project['shared']['sample_project'] = {'path':str(donor),'fingerprint':fingerprint(donor)}
+        lesson = project['lessons'][0]
+        still = self.folder/'still.png'
+        Image.new('RGB',(64,36),'blue').save(still)
+        layer = dict(id=1,kind='image',source='illustration',path=str(still),x=0,y=0,w=64,h=36)
+        lesson.update(layered_design={'id':'draft'},scenes=[{'id':'A','plan':{
+            'mode':'layered','scene':{'start':0,'end':2},'layers':[layer]}}])
+        lesson['design_approval'] = {'signature':current_design_signature(lesson)}
+        movie = self.folder/'source.mp4'
+        run([MEDIA_BIN/'ffmpeg.exe','-v','error','-f','lavfi','-i','color=red:s=64x36:r=25:d=2',
+             '-f','lavfi','-i','sine=duration=2','-ac',2,'-c:v','libx264','-c:a','aac',movie])
+        timeline = {'name':'Main','rate':{'fps':25},'width':1920,'height':1080,'durationFrames':50,
+            'files':[{'id':'still','name':still.name,'path':str(still),'durationFrames':250,
+                      'video':{'w':64,'h':36,'fps':25,'still':True}},
+                     {'id':'movie','name':movie.name,'path':str(movie),'durationFrames':50,
+                      'video':{'w':64,'h':36,'fps':25},'audio':{'channels':2,'sampleRate':44100}}],
+            'video':[{'name':'V1','clips':[clip('nest',0,25)]},
+                     {'name':'V2','clips':[dict(clip('still',0,50),scene_id='A',layer_id=1)]}],
+            'audio':[{'name':'A1','clips':[clip('nest',0,25)]}],'markers':[],
+            'nestedSequences':[{'id':'nest','name':'Nest','durationFrames':25,'width':1920,'height':1080,
+                'video':[{'name':'NV','clips':[clip('movie',0,25)]}],
+                'audio':[{'name':'NA','clips':[clip('movie',0,25)]}],'markers':[]}]}
+        service = SimpleNamespace(store=SimpleNamespace(owned_path=lambda pid,path:Path(path)),jobs=lambda:[])
+        with patch('production_animation_cases.resolve_plan',return_value=(plan,{'wipe':case})), \
+             patch('production_premiere.build_timeline',return_value=(self.folder,timeline)), \
+             patch('production_premiere_compatibility.inspect',return_value={'status':'ok','templates':{}}):
+            artifact = produce_offline(service,project,lesson,self.folder,lambda *_:None)
+        root = read_project(artifact['pr_project']['path'])
+        self.assertEqual(root.findtext('VideoTransitionTrackItem//MatchName'),name)
+        component_id = root.find('VideoTransitionTrackItem/VideoFilterComponent').get('ObjectRef')
+        self.assertEqual(root.findtext(f"VideoFilterComponent[@ObjectID='{component_id}']/MatchName"),name)
+        report = read(artifact['structure_report']['path'])
+        self.assertEqual(artifact['project_dependencies'],report['project_dependencies'])
+        for rows in (artifact['project_dependencies'], artifact['host_review']['dependencies']):
+            self.assertEqual([d['kind'] for d in rows if d['match_name']==name], ['transition'])
+        row = next(d for d in artifact['host_review']['dependencies'] if d['match_name']==name)
+        self.assertEqual((row['kind'],row['category'],row['status']),('transition','third_party','unknown'))
+        self.assertEqual((row['count'],row['scenes']),(1,['A']))
+
+    def test_t10_host_preview_requires_owned_audible_independent_export(self):
+        from production_premiere_offline import record_host_review
+        from production_store import ProjectStore, current_design_signature
+        from production_media import sha
+
+        store = ProjectStore(self.folder/'data')
+        project = fixture()
+        lesson = project['lessons'][0]
+        folder = store.folder(project['id'])/'work'/'version'
+        folder.mkdir(parents=True)
+        pr = folder/'project.prproj'
+        pr.write_bytes(b'isolated project')
+        def make(path, audio):
+            inputs = ['-f','lavfi','-i',audio,'-c:a','aac'] if audio else []
+            run([MEDIA_BIN/'ffmpeg.exe','-v','error','-f','lavfi','-i','color=red:s=64x36:r=25',
+                 *inputs,'-t',.5,'-c:v','libx264',path])
+            return path
+        offline = make(folder/'offline.mp4','sine=frequency=440')
+        clone = folder/'renamed.mp4'
+        clone.write_bytes(offline.read_bytes())
+        dep = dict(kind='transition',match_name='Example',category='third_party',count=2,scenes=['A'])
+        artifact = {'id':'a','kind':'premiere_project','design_signature':current_design_signature(lesson),
+                    'pr_project':{'path':str(pr),'sha256':sha(pr),'version':4},
+                    'movie':{'path':str(offline),'sha256':sha(offline)},'host_review':{'dependencies':[dep]}}
+        lesson['artifacts'].append(artifact)
+        store.save(project,'fixture')
+        request = dict(artifact_id='a',project_sha256=sha(pr),status='passed',
+                       checks=dict(media=True,editability=True,animation=True),
+                       dependencies=[dict(dep,status='installed')])
+        for path,reason in [(make(folder/'silent.mp4','anullsrc'),'无有效声音'),
+                            (make(folder/'mute.mp4',None),'无有效声音'),
+                            (offline,'不可复用'),(clone,'不可复用'),
+                            (make(folder.parent/'other.mp4','sine=frequency=600'),'工程同目录')]:
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError,reason):
+                record_host_review(store,project,lesson,dict(request,preview_path=str(path)))
+        good = make(folder/'preview.mp4','sine=frequency=880')
+        request['preview_path'] = str(good)
+        with self.assertRaisesRegex(ValueError,'清单已变化'):
+            record_host_review(store,project,lesson,dict(request,dependencies=[dict(dep,category='builtin')]))
+        record = record_host_review(store,project,lesson,request)
+        self.assertEqual(record['status'],'passed')
+        preview = record['preview']
+        self.assertEqual((preview['artifact_version'],preview['project_sha256'],preview['sha256']),(4,sha(pr),sha(good)))
+        self.assertGreater(preview['max_volume_db'],-60)
+        self.assertEqual((preview['width'],preview['height'],preview['fps'],preview['audio_codec']),(64,36,25,'aac'))
+
+    def test_dependency_excludes_only_transition_owned_filters(self):
+        from production_premiere_offline import extract_project_dependencies
+        root = ElementTree.fromstring("""<PremiereData>
+          <VideoFilterComponent ObjectID="1"><MatchName>AE.ADBE Cross Dissolve New</MatchName></VideoFilterComponent>
+          <VideoTransitionTrackItem ObjectID="2"><TransitionTrackItem>
+            <MatchName>AE.ADBE Cross Dissolve New</MatchName><Component ObjectRef="1"/>
+          </TransitionTrackItem></VideoTransitionTrackItem>
+          <AudioTransitionTrackItem ObjectID="3"><TransitionTrackItem>
+            <MatchName>Custom Fade</MatchName><Component ObjectRef="4"/>
+          </TransitionTrackItem></AudioTransitionTrackItem>
+          <Component ObjectID="4"><AudioFilterComponent ObjectRef="5"/></Component>
+          <AudioFilterComponent ObjectID="5"><MatchName>Custom Fade</MatchName></AudioFilterComponent>
+          <AudioFilterComponent ObjectID="6"><MatchName>Custom Fade</MatchName></AudioFilterComponent>
+        </PremiereData>""")
+        report = {}
+        host = extract_project_dependencies(root,report,{})
+        expected = [('transition','Custom Fade',1), ('layer','Custom Fade',1)]
+        self.assertCountEqual([(d['kind'],d['match_name'],d['count']) for d in host], expected)
+        self.assertCountEqual([(d['kind'],d['match_name'],d['count']) for d in report['project_dependencies']],
+                              expected + [('transition','AE.ADBE Cross Dissolve New',1)])
+
+    def test_dependency_counts_merge_cases_without_double_counting_xml(self):
+        from production_premiere_offline import extract_project_dependencies
+        root = ElementTree.fromstring("""<PremiereData>
+          <AudioTransitionTrackItem ObjectID="1"><MatchName>Constant Power</MatchName></AudioTransitionTrackItem>
+          <VideoFilterComponent ObjectID="2"><MatchName>AE.ADBE Motion</MatchName></VideoFilterComponent>
+          <VideoFilterComponent ObjectID="3"><MatchName>AE.ADBE Ultra Key</MatchName></VideoFilterComponent>
+          <AudioFilterComponent ObjectID="4"><MatchName>Custom EQ</MatchName></AudioFilterComponent>
+          <VideoTransitionTrackItem ObjectID="5"><MatchName>FilmImpact Wipe</MatchName></VideoTransitionTrackItem>
+          <VideoTransitionTrackItem ObjectID="6"><MatchName>FilmImpact Wipe</MatchName></VideoTransitionTrackItem>
+        </PremiereData>""")
+        report = {'transition_evidence':[dict(output_id='5',scene='B',source='fallback'),
+                                         dict(output_id='6',scene='A',source='pr_project')],
+                  'animation_entries':[dict(case_id='wipe',scene_id='A')]}
+        cases = {'wipe':{'requires':[dict(kind='transition',match_name='FilmImpact Wipe'),
+                                     dict(kind='layer',match_name='Declared only')]}}
+        host = extract_project_dependencies(root,report,cases)
+        rows = {d['match_name']:d for d in report['project_dependencies']}
+        self.assertNotIn('AE.ADBE Motion',rows)
+        self.assertEqual(rows['AE.ADBE Ultra Key']['category'],'builtin')
+        self.assertEqual(rows['Constant Power']['category'],'builtin')
+        self.assertEqual({d['match_name'] for d in host},{'FilmImpact Wipe','Custom EQ','Declared only'})
+        wipe = rows['FilmImpact Wipe']
+        self.assertEqual((wipe['count'],wipe['scenes'],wipe['source_type']),(2,['A','B'],'fallback'))

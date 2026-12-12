@@ -183,8 +183,9 @@ def board_tracks(service, project, scenes, assets, work, offset, media, clip, re
             marker=(scene['id'],layer['id']) if (scene['id'],layer['id']) in animated else None
             if rows and rows[-1]['key']==key and rows[-1]['end']==start and not (marker or rows[-1]['animation']):
                 rows[-1]['end']=end
+                rows[-1]['scene_id']=None
             else:
-                rows.append({'key':key,'start':start,'end':end,'layer':layer,
+                rows.append({'scene_id':scene['id'],'key':key,'start':start,'end':end,'layer':layer,
                              'asset':assets.get((scene['id'],layer['id'])),'animation':marker})
             if moving:
                 durations[identity]=max(durations.get(identity,0),rows[-1]['end']-rows[-1]['start'])
@@ -229,17 +230,21 @@ def board_tracks(service, project, scenes, assets, work, offset, media, clip, re
                     used_names.add(nest_name)
                     nest=register('board-'+digest(identity)[:16],nest_name,length,
                                   [{'name':name,'enabled':True,'clips':repeated}],[],[],alpha=alpha)
-                    nests[identity]=(nest,video['width'],video['height'])
-                asset,sw,sh=nests[identity]
+                    nests[identity]=(nest,video['width'],video['height'],first,end)
+                asset,sw,sh,first,end=nests[identity]
                 x,y,w,h,opacity=transform
                 scale=min(w/sw,h/sh)/min(1920/sw,1080/sh)*100
                 motion={'scale':scale,'center':{'h':(x+w/2)/1920-.5,'v':(y+h/2)/1080-.5}}
-                extra={'sequenceId':asset,'motion':motion,'opacity':opacity}
+                extra={'sequenceId':asset,'motion':motion,'opacity':opacity,
+                       'loop_span':{'first':first,'end':end,'cycle':end-first,
+                                    'origin_frame':frame(offset)+row['start']}}
             else:
                 path=row['asset']
                 if path not in files:
                     files[path]=media(path,still=True,alpha=True)
                 asset=files[path]; extra={}
+            if row['scene_id'] is not None:
+                extra.update(scene_id=row['scene_id'],layer_id=layer['id'])
             if row['animation']:
                 scene_id,layer_id=row['animation']
                 extra.update(scene_id=scene_id,layer_id=layer_id,animation_scene_start=frame(offset)+row['start'])

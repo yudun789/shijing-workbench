@@ -423,10 +423,10 @@ def image_review(answer, expected):
 
 
 def review_render(store, project, folder, context, manifest, route, feedback, progress, work):
-    from production_storyboard_p1 import teaching_layers
     refs = {row['id']: row for row in context['sample_frames']}
     scenes = []
     expected = {}
+    reviewed_slots = {}
     attachments = []
     used_refs = set()
     for scene in manifest['scenes']:
@@ -439,8 +439,9 @@ def review_render(store, project, folder, context, manifest, route, feedback, pr
         if ref not in used_refs:
             attachments.append({'id': ref, 'path': refs[ref]['path']})
             used_refs.add(ref)
-        for layer in teaching_layers(plan['layers']):
+        for layer in _teaching_images(scene):
             identity = file_sha(layer['path'])
+            reviewed_slots[sid, layer['id']] = identity
             existing = next((row for row in expected.values() if row['sha256'] == identity), None)
             if existing:
                 if sid not in existing['scene_ids']:
@@ -458,6 +459,7 @@ def review_render(store, project, folder, context, manifest, route, feedback, pr
     answer = invoke(store.folder(project['id']), work / '反重力审核', 'storyboard_review',
                     payload, progress, selection=route, settings_directory=store.directory, adapter_timeout=900)
     visual = image_review(answer, expected)
+    visual['bindings'] = _baseline_bindings(visual, manifest['scenes'], reviewed_slots)
     write(work / '视觉审核核验.json', visual)
     return answer, visual
 
@@ -608,7 +610,147 @@ def execute(service, job, project, lesson, work, progress):
     rejected.unlink(missing_ok=True)
 
 
-def require_current(store, project, lesson):
+def _teaching_images(scene):
+    from production_layered_design import is_packaging_source
+    return [layer for layer in scene['plan']['layers']
+            if layer['kind'] == 'image' and not is_packaging_source(layer.get('source'))]
+
+
+def _placement(layer):
+    geometry = {key: layer.get(key) for key in ('x', 'y', 'w', 'h')}
+    geometry['opacity'] = layer.get('opacity', 1)
+    return {'geometry': geometry, 'timing': {'reveal_at': layer.get('reveal_at', 0),
+                                            'visible_for': layer.get('visible_for')}}
+
+
+def _baseline_bindings(visual, scenes, reviewed_slots=None):
+    # The model can reorder its answers. Image IDs were assigned in manifest order.
+    items = sorted(visual.get('items', []), key=lambda i: i.get('image_id', ''))
+    bindings = []
+    for scene in scenes:
+        sid = scene['id']
+        slots = [i for i in items if sid in i.get('scene_ids', []) and i.get('accepted', True)]
+        layers = _teaching_images(scene)
+        if len(items) == len(scenes) == len(layers) == 1 and 'scene_ids' not in items[0]:
+            slots = items
+        for layer in layers:
+            path = layer.get('path')
+            item = next((i for i in slots if i.get('layer_id') == layer['id']), None)
+            if reviewed_slots:
+                item = next((i for i in slots if i['sha256'] == reviewed_slots[sid, layer['id']]), None)
+            if not item:
+                item = next((i for i in slots if 'layer_id' not in i and i['path'] == path), None)
+            if not item:
+                item = next((i for i in slots if 'layer_id' not in i), None)
+            if not item:
+                continue
+            if not reviewed_slots:
+                slots.remove(item)
+            bindings.append({'scene_id': sid, 'layer_id': layer['id'], 'source': layer.get('source'),
+                             'approved_path': item['path'], 'approved_sha256': item['sha256'],
+                             'current_path': path, 'current_sha256': item['sha256'], **_placement(layer),
+                             'status': 'approved', 'manual_override': None, 'stale_reason': None})
+    return bindings
+
+
+def visual_bindings(store, project, lesson, *, scene_id=None, label=''):
+    design = lesson.get('layered_design') or {}
+    receipt = design.get('storyboard_review')
+    if not receipt:
+        return []
+    visual = receipt.setdefault('visual', {'items': []})
+    items = visual.get('items', [])
+    # The earliest single-image receipts supplied only a path and digest.
+    unscoped = len(items) == 1 and 'scene_ids' not in items[0] and len(lesson['scenes']) == 1
+    if 'bindings' not in visual or (unscoped and not any(
+            b.get('approved_sha256') or b.get('manual_override') for b in visual['bindings'])):
+        original = None
+        if store and design.get('folder'):
+            try:
+                manifest = read(store.owned_path(project['id'], design['folder']) / 'manifest.json')
+                if manifest.get('digest') == receipt.get('manifest_digest'):
+                    original = manifest.get('scenes')
+            except (OSError, ValueError):
+                pass  # require_current independently enforces the manifest and its digest.
+        if not original and label:
+            # Older sessions can lack manifest scenes. Use the pre-edit layer
+            # placement when available, never its image bytes as approval.
+            original = [(s.get('history') or [s])[-1] if s['id'] == scene_id else s for s in lesson['scenes']]
+        visual['bindings'] = _baseline_bindings(visual, original or lesson['scenes'])
+    bindings = visual['bindings']
+    by_key = {(b['scene_id'], b['layer_id']): b for b in bindings}
+    result = []
+    for scene in lesson['scenes']:
+        sid = scene['id']
+        if scene_id is not None and sid != scene_id:
+            continue
+        for layer in _teaching_images(scene):
+            key = sid, layer['id']
+            binding = by_key.get(key)
+            if binding is None:
+                binding = {'scene_id': sid, 'layer_id': layer['id'], 'source': layer.get('source'),
+                           'approved_path': None, 'approved_sha256': None, 'manual_override': None,
+                           **_placement(layer)}
+                bindings.append(binding)
+            path = layer.get('path')
+            try:
+                actual = file_sha(store.owned_path(project['id'], path) if store else path) if path else None
+            except (OSError, ValueError):
+                actual = None
+            override = binding.get('manual_override') or {}
+            approved = override.get('accepted_sha256') or binding.get('approved_sha256')
+            binding.update(current_path=path, current_sha256=actual)
+            if items and not override and approved and not any(
+                    i.get('sha256') == approved and sid in i.get('scene_ids', [sid])
+                    and i.get('accepted', True) for i in visual.get('items', [])):
+                approved = None
+            reason = None
+            if not approved:
+                reason = '新增教学图片缺少视觉审核记录'
+            elif actual != approved:
+                reason = ((label + '，配图文件变更或缺失') if label else
+                          binding.get('stale_reason') or '配图文件变更或缺失')
+            elif any(binding.get(k) != v for k, v in _placement(layer).items()):
+                reason = '配图槽位或出现时间变更'
+            elif binding.get('status') == 'stale' and not label:
+                reason = binding.get('stale_reason') or '待人工复核'
+            binding.update(status='stale' if reason else 'human_approved' if override else 'approved',
+                           stale_reason=reason)
+            result.append(binding)
+    return result
+
+
+def binding_issue(binding):
+    previous = (binding.get('manual_override') or {}).get('accepted_sha256') or binding['approved_sha256']
+    return (f"分镜 {binding['scene_id']}／图层 {binding['layer_id']} 配图与视觉审核回执不一致，"
+            f"{binding['stale_reason']}（SHA-256 {(previous or '未绑定')[:12]} → "
+            f"{(binding['current_sha256'] or '缺失')[:12]}）")
+
+
+def confirm_visual_change(store, project, lesson, scene, request):
+    from production_store import now, scene_signature
+    if request.get('expected_signature') != scene_signature(scene):
+        raise ValueError('当前画面已有变化，请刷新并查看最新画面')
+    note = request.get('note')
+    if not isinstance(note, str) or not note.strip():
+        raise ValueError('请填写配图核对意见')
+    rows = visual_bindings(store, project, lesson, scene_id=scene['id'])
+    row = next((b for b in rows if b['layer_id'] == request.get('layer_id')), None)
+    if not row or row['status'] != 'stale':
+        raise ValueError('当前图层没有待确认的配图差异')
+    if not row['current_sha256'] or request.get('current_sha256') != row['current_sha256']:
+        raise ValueError('当前配图 SHA-256 已变化，请刷新后重新核对')
+    layer = next(layer for layer in scene['plan']['layers'] if layer['id'] == row['layer_id'])
+    previous = (row['manual_override'] or {}).get('accepted_sha256') or row['approved_sha256']
+    override = {'confirmed_at': now(), 'previous_sha256': previous, 'accepted_sha256': row['current_sha256'],
+                'accepted_path': row['current_path'], 'note': note.strip()}
+    row.update(status='human_approved', manual_override=override, stale_reason=None, **_placement(layer))
+    scene.setdefault('edit_log', []).append({'at': override['confirmed_at'], 'label': '人工确认配图差异',
+                                             'layer_id': layer['id'], 'manual_override': override})
+    scene['approval'] = lesson['design_approval'] = None
+
+
+def require_current(store, project, lesson, scene_id=None):
     from production_design_rules import check_snapshot
     from production_layered_design import checked_context, lesson_timing, session_image_plan
     from production_media import fingerprint
@@ -618,6 +760,14 @@ def require_current(store, project, lesson):
     receipt = design.get('storyboard_review')
     if not receipt:
         return
+    for binding in visual_bindings(store, project, lesson, scene_id=scene_id):
+        if binding['status'] == 'stale':
+            scene = next(s for s in lesson['scenes'] if s['id'] == binding['scene_id'])
+            preview = scene['plan'].get('storyboard_p1', {}).get('rendered_preview', {})
+            issue = binding_issue(binding)
+            if preview.get('path') == binding['current_path'] and preview.get('sha256') != binding['current_sha256']:
+                issue += '，已审核的分镜预览文件变化，请重算设计稿'
+            raise ValueError(issue)
     folder = store.owned_path(project['id'], design['folder'])
     try:
         saved = read(folder / 'session.json')
@@ -637,9 +787,13 @@ def require_current(store, project, lesson):
             raise ValueError('分镜依据或待审版本已修改，请重算设计稿')
         verify_evidence(proof, folder, require_visual=True)
         for image in receipt['visual']['items']:
+            if scene_id is not None and scene_id not in image.get('scene_ids', [scene_id]):
+                continue
             if file_sha(store.owned_path(project['id'], image['path'])) != image['sha256']:
                 raise ValueError('审核时使用的教学图片已变化，请重算设计稿')
         for scene in lesson['scenes']:
+            if scene_id is not None and scene['id'] != scene_id:
+                continue
             png = scene['plan']['storyboard_p1']['rendered_preview']
             if file_sha(store.owned_path(project['id'], png['path'])) != png['sha256']:
                 raise ValueError('已审核的分镜预览文件变化，请重算设计稿')

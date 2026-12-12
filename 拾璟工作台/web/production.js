@@ -216,10 +216,15 @@ function premiereProjectOutput(l,current){
   const filename=ext=>safeDownloadName(l.name,version,ext);
   const reportName=safeDownloadName(l.name,version,'json','-工程回读');
   const tag=a.id===current?'当前版本':'历史版本（对应旧版设计稿）';
+  const movieReport=a.movie?.report, movieReportName=safeDownloadName(l.name,version,'json','-成片回读');
+  const describe=d=>[d.category==='builtin'?'内置':d.category==='third_party'?'第三方或未知':'待核对',
+   d.kind==='transition'?'转场':'效果',d.match_name,d.count?'× '+d.count:'',
+   ({sample_transition:'样片转场',project_filter:'工程滤镜',animation_case:'动画案例'})[d.source]||'',
+   ({fallback:'回退',borrowed:'借用'})[d.source_type]||'',d.scenes?.join('、')||d.scene_id].filter(Boolean).join(' · ');
   const form=a.id!==current?'':'<form data-project-host-review="'+esc(a.id)+'">'+
-   '<fieldset><legend>人工核验</legend>'+Object.entries(checks).map(([key,label])=>
+   '<fieldset><legend>人工核验</legend><p>请在 Premiere 导出有声短段放至工程同目录，不可复用离线 MP4。请逐项核对第三方插件依赖状态。</p>'+Object.entries(checks).map(([key,label])=>
    '<label class="checkline"><input type="checkbox" name="'+key+'" '+(review.checks?.[key]?'checked':'')+'> '+esc(label)+'</label>').join('')+
-   dependencies.map((d,i)=>'<div class="fields"><label>'+esc(d.match_name)+
+   dependencies.map((d,i)=>'<div class="fields"><label>'+esc(describe(d))+
    '<select name="effect-'+i+'">'+Object.entries({unknown:'未知',installed:'已装',missing:'缺失'}).map(([v,title])=>
    '<option value="'+v+'" '+(d.status===v?'selected':'')+'>'+title+'</option>').join('')+
    '</select></label><label>缺失或未知原因<input name="reason-'+i+'" value="'+esc(d.reason||'')+'"></label></div>').join('')+
@@ -229,9 +234,12 @@ function premiereProjectOutput(l,current){
    '<button name="decision" value="failed">登记验收未通过</button></div></fieldset></form>';
   return '<div class="artifact" id="workflow-artifact-'+esc(a.id)+'"><strong>工程 V'+
    esc(version)+' · '+esc(a.fps||30)+' fps · '+esc(states[review.status]||'待人工验收')+'</strong><p class="muted">'+tag+'</p><p>'+esc(a.pr_project.path)+'</p>'+
+   (a.project_dependencies?.length?'<details><summary>工程效果与转场依赖</summary><ul>'+a.project_dependencies.map(d=>'<li>'+esc(describe(d))+'</li>').join('')+'</ul></details>':'')+
+   (a.movie?'<p>成片回读 · '+({passed:'通过',failed:'未通过'}[movieReport?.status]||'缺少独立报告')+'</p>':'')+
    (a.movie?.path_url?'<video controls preload="none" src="'+esc(a.movie.path_url)+'"></video>':'')+
    '<div class="actions"><a href="'+esc(downloadHref(a.path_url,filename('prproj')))+'" download="'+esc(filename('prproj'))+'">下载 .prproj</a>'+
    (a.movie?.path_url?'<a href="'+esc(downloadHref(a.movie.path_url,filename('mp4')))+'" download="'+esc(filename('mp4'))+'">下载成片 MP4</a>':'')+
+   (movieReport?.path_url?'<a href="'+esc(downloadHref(movieReport.path_url,movieReportName))+'" download="'+esc(movieReportName)+'">下载成片回读报告</a>':'')+
    (a.structure_report?.path_url?'<a href="'+esc(downloadHref(a.structure_report.path_url,reportName))+'" download="'+esc(reportName)+'">下载工程回读报告</a>':'')+
    (a.subtitle_file?.path_url?'<a href="'+esc(downloadHref(a.subtitle_file.path_url,filename('srt')))+'" download="'+esc(filename('srt'))+'">下载字幕</a>':'')+'</div>'+form+'</div>';
  }).join('')+'</section>';

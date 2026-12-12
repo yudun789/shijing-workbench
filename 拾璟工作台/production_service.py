@@ -88,6 +88,11 @@ class ProductionService:
                     if not preflight_report(d,l):l.pop('design_preflight',None)
                     l['preflight_ready']=preflight_ready(d,l)
                     l['preflight_available']=bool(l['main_audio_ready'] and l.get('composition') and keying_current(d,l) and d['typography'].get('confirmed') and sample_review['ready'] and sample_review['visual_ready'])
+                from production_storyboard_job import visual_bindings, binding_issue
+                stale = {}
+                for binding in visual_bindings(self.store,d,l):
+                    if binding['status']=='stale':
+                        stale.setdefault(binding['scene_id'],[]).append(binding_issue(binding))
                 l['review_signature']=current_design_signature(l)
                 for field,scoped in [('design_generation_issue',False),('design_rebuild_issue',True)]:
                     try:self.require_generation(d,l,scoped=scoped)
@@ -101,7 +106,7 @@ class ProductionService:
                     for s in l['scenes']:
                         s['preview_svg']=render_plan_svg({**s['plan'],'project_media':True})
                         s['review_signature']=scene_signature(s)
-                        s['review_blockers']=validate_scene(d,s,explain_image=True)
+                        s['review_blockers']=validate_scene(d,s,explain_image=True)+stale.get(s['id'],[])
                         s['review_current']=s.get('approval')==s['review_signature'] and not s['review_blockers']
                         s['reuse_key']=reuse_key(s)
                         if s['reuse_key']:s['reuse_priority']=reuse_priority(s)
@@ -120,7 +125,7 @@ class ProductionService:
             def add_urls(obj):
                 if isinstance(obj,dict):
                     for key,value in list(obj.items()):
-                        if key in {'path','srt','source_srt'} and isinstance(value,str):obj[key+'_url']='/api/production-media/'+pid+'/'+digest(value)[:16]
+                        if key in {'path','srt','source_srt','approved_path','current_path','accepted_path'} and isinstance(value,str):obj[key+'_url']='/api/production-media/'+pid+'/'+digest(value)[:16]
                         else:add_urls(value)
                 elif isinstance(obj,list):
                     for v in obj:add_urls(v)
@@ -153,7 +158,7 @@ class ProductionService:
         def collect(obj):
             if isinstance(obj,dict):
                 for k,v in obj.items():
-                    if k in {'path','srt','source_srt','figure_path'} and isinstance(v,str):paths[digest(v)[:16]]=v
+                    if k in {'path','srt','source_srt','figure_path','approved_path','accepted_path'} and isinstance(v,str):paths[digest(v)[:16]]=v
                     else:collect(v)
             elif isinstance(obj,list):
                 for v in obj:collect(v)
@@ -569,7 +574,7 @@ class ProductionService:
                     l.setdefault('manual_layer_images',[]).append({'path':str(path),'label':name})
                     apply_edit(self.store,d,l,s,{'layer_id':layer_id,'patch':{'image_path':str(path)},
                                                    'expected_signature':expected_signature})
-                    sync_storyboard_manual_edit(l,s,'手动替换配图')
+                    sync_storyboard_manual_edit(self.store,d,l,s,'手动替换配图')
                 with using_project_font(project):
                     return self.store.mutate(pid,'upload_layer_image',change,expected_revision)
             except Exception:
@@ -1231,10 +1236,10 @@ class ProductionService:
                     l['keying']=cfg;l['input_version']+=1;l.pop('key_preview',None)
                 else:
                     raise ValueError('请在本次课节的讲师素材上确认色键')
-            elif action in {'edit','edit_layer','approve_scene','lock','unlock','undo','restore_history','natural','relayout_scene','confirm_skill_layout'}:
+            elif action in {'edit','edit_layer','confirm_visual_change','approve_scene','lock','unlock','undo','restore_history','natural','relayout_scene','confirm_skill_layout'}:
                 s=next((s for s in l['scenes'] if s['id']==p['scene_id']),None)
                 if not s:raise ValueError('分镜不存在')
-                if (action in {'edit_layer','undo','restore_history'} and s['plan'].get('mode')=='layered'
+                if (action in {'edit_layer','undo','restore_history','confirm_visual_change'} and s['plan'].get('mode')=='layered'
                         and l.get('storyboard_rework')):
                     raise ValueError('当前有退改重算任务，请先取消退改或等待新版回传后再手动调整')
                 if (action in {'approve_scene','lock','relayout_scene'} or action=='natural' and 'expected_signature' in p) and p.get('expected_signature')!=scene_signature(s):raise ValueError('当前画面已有变化，请刷新并查看最新画面')
@@ -1243,18 +1248,22 @@ class ProductionService:
                 if action=='lock':
                     if s.get('approval')!=scene_signature(s):raise ValueError('先通过当前画面再锁定')
                     s['locked']=True;return
+                if action=='confirm_visual_change':
+                    from production_storyboard_job import confirm_visual_change
+                    confirm_visual_change(self.store,d,l,s,p)
+                    return
                 if action=='edit_layer':
                     if s['plan'].get('mode')!='layered':raise ValueError('这张画面不是自由图层稿')
                     from production_layered_design import apply_edit,sync_storyboard_manual_edit
                     apply_edit(self.store,d,l,s,p)
-                    sync_storyboard_manual_edit(l,s,p.get('label') if isinstance(p.get('label'),str) else '修改可编辑图层')
+                    sync_storyboard_manual_edit(self.store,d,l,s,p.get('label') if isinstance(p.get('label'),str) else '修改可编辑图层')
                     return
                 layered=s['plan'].get('mode')=='layered'
                 if layered and action not in {'undo','restore_history','approve_scene'}:
                     raise ValueError('请在可编辑图层面板调整当前画面')
                 if action=='approve_scene':
                     from production_storyboard_job import require_current
-                    require_current(self.store,d,l)
+                    require_current(self.store,d,l,scene_id=s['id'])
                     from production_pipeline import validate_scene
                     issues=validate_scene(d,s,explain_image=True)
                     if issues:raise ValueError('；'.join(issues))
@@ -1270,7 +1279,7 @@ class ProductionService:
                         from production_layered_design import refresh_layer_previews,sync_storyboard_manual_edit
                         refresh_layer_previews(self.store,d,l,[s])
                         l['design_approval']=None
-                        sync_storyboard_manual_edit(l,s,'撤销图层修改')
+                        sync_storyboard_manual_edit(self.store,d,l,s,'撤销图层修改')
                         return
                     if s['plan'].get('namebar',{}).get('video') or d['shared'].get('namebar',{}).get('motion'):
                         from production_render import _namebar
@@ -1293,7 +1302,7 @@ class ProductionService:
                         from production_layered_design import commit_layer_edit,refresh_layer_previews,sync_storyboard_manual_edit
                         commit_layer_edit(d,l,s,target['plan']['layers'],'恢复旧版图层')
                         refresh_layer_previews(self.store,d,l,[s])
-                        sync_storyboard_manual_edit(l,s,'恢复旧版图层')
+                        sync_storyboard_manual_edit(self.store,d,l,s,'恢复旧版图层')
                         return
                     new_hist=hist[:index];new_log=list(s.get('edit_log') or [])[:index]
                     s.clear();s.update(target);s['history']=new_hist;s['edit_log']=new_log;s['approval']=None;l['design_approval']=None

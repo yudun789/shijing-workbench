@@ -16,7 +16,7 @@ function storyboardCourseTools(l){
  const job=state.jobs.find(row=>row.id===l.storyboard_rework?.job_id);
  const disabled=storyboardRunning()||l.scenes.some(s=>s.locked);
  return `<section class="storyboard-course" aria-label="整课配图审核与退改">
- <div><strong>${visual.status==='no_images'?'本课无配图':`同课配图审核通过 · ${visual.items.length} 张`}</strong>
+ <div><strong>${visual.bindings?.some(b=>b.status==='stale')?'配图差异待核对':visual.status==='no_images'?'本课无配图':`同课配图审核通过 · ${visual.items.length} 张`}</strong>
  <p>${esc(visual.note)}</p></div><div class="actions">
  <button type="button" data-storyboard-rework="" ${disabled?'disabled':''}>整课退改重算</button>
   ${job?'<button type="button" data-storyboard-queue>查看重算任务</button>':''}
@@ -28,13 +28,33 @@ function storyboardProofImage(record,label){
  const url=esc(record.path_url);
  return `<figure><a href="${url}" target="_blank" rel="noopener" aria-label="查看${esc(label)}原图"><img src="${url}" alt="${esc(label)}" loading="lazy"></a><figcaption>${esc(label)}</figcaption></figure>`;
 }
+function visualChanges(s){
+ return (lesson().layered_design?.storyboard_review?.visual?.bindings||[])
+  .filter(row=>row.scene_id===s.id&&row.status==='stale');
+}
+function visualChangePanel(s){
+ return visualChanges(s).map((row,i)=>{
+  const old=row.manual_override,sha=old?.accepted_sha256||row.approved_sha256;
+  const path=old?.accepted_path||row.approved_path,url=old?.accepted_path_url||row.approved_path_url;
+  const image=(src,hash,label)=>src&&hash?storyboardProofImage({path_url:src+'?sha='+hash},label+' · '+hash.slice(0,12)):'<p>'+label+'不可用</p>';
+  const canRestore=path&&path!==row.current_path&&lesson().layered_image_choices?.some(item=>item.path===path);
+  const disabled=s.locked||lesson().storyboard_rework;
+  return `<section class="notice" role="alert"><strong>配图与视觉审核回执不一致</strong>
+   <p>图层 ${esc(row.layer_id)} · ${esc(row.stale_reason)}。请先核对差异，再通过本幕。</p>
+   <div class="storyboard-pair">${path===row.current_path&&sha!==row.current_sha256?'<p>旧图文件已变化 · '+esc(sha?.slice(0,12))+'</p>':image(url,sha,'已审旧图')}
+   ${image(row.current_path_url,row.current_sha256,'当前实际图')}</div>
+   <label>核对意见<textarea id="visual-note-${i}" required></textarea></label>
+   <button type="button" data-confirm-visual="${i}" ${disabled||!row.current_sha256?'disabled':''}>确认采用当前图片（留存核对意见）</button>
+   ${canRestore?`<button type="button" data-restore-visual="${i}" ${disabled?'disabled':''}>恢复已审图片</button>`:''}</section>`;
+ }).join('');
+}
 function storyboardWorkspace(s){
  const plan=s.plan,proof=plan.storyboard_p1,row=proof.planning,lessonState=lesson(),review=lessonState.layered_design.storyboard_review;
  const canRework=!!review&&!storyboardRunning()&&!lessonState.scenes.some(item=>item.locked);
- const canApprove=!s.review_current&&!reviewIssues(s)&&!lessonState.storyboard_rework&&!s.locked;
+ const canApprove=!visualChanges(s).length&&!s.review_current&&!reviewIssues(s)&&!lessonState.storyboard_rework&&!s.locked;
  const inside=(review?.jump_cut_coverage||[]).filter(j=>j.frame>=row.start_frame&&j.frame<row.end_frame);
  const method={scene_switch:'全屏切换同帧',full_screen_cover:'全屏覆盖',rendered_mid_change:'幕内变化同帧',reasoned_exception:'理由已登记'};
- const reviewed=(review?.visual.items||[]).filter(item=>item.scene_ids.includes(s.id));
+ const reviewed=(review?.visual.items||[]).filter(item=>item.scene_ids?.includes(s.id));
  const mode={full_screen:'全屏展示',lecturer_sequential:'讲师同屏顺序展示',split_scenes:'拆幕展示'};
  const decisions=(review?.multi_image_decisions||[]).filter(item=>item.scene_starts.includes(row.start_frame));
  return `<div class="review-editor-heading">
@@ -54,6 +74,7 @@ function storyboardWorkspace(s){
   <section class="storyboard-manual-editor" aria-label="手动微调"><h3>手动微调</h3>
   <label>选择图层<select id="layer-picker" ${s.locked||lessonState.storyboard_rework?'disabled':''}>${plan.layers.map(layer=>`<option value="${layer.id}">${esc(layerName(layer))}</option>`).reverse().join('')}</select></label>
    ${layerSelectionTools()}<div id="layer-fields"></div><button type="button" id="layer-undo" ${s.locked||lessonState.storyboard_rework||!s.history?.length?'disabled':''}>撤销上一步</button></section>
+ ${visualChangePanel(s)}
  <h3>审核当前画面</h3>
  <div class="actions">
  <button type="button" class="primary" data-approve-storyboard ${canApprove?'':'disabled'}>${s.review_current?'画面已通过':'通过当前画面'}</button>
@@ -139,6 +160,19 @@ const previousLayerWire=wire;
 wire=function(){
  previousLayerWire();
  wireLayers();
+ document.querySelectorAll('[data-confirm-visual],[data-restore-visual]').forEach(button=>{
+  button.onclick=async()=>{
+   const i=button.dataset.confirmVisual??button.dataset.restoreVisual,s=scene(),row=visualChanges(s)[i];
+   const params={scene_id:s.id,layer_id:row.layer_id,expected_revision:project().revision,expected_signature:s.review_signature};
+   if(button.hasAttribute('data-restore-visual')){
+    await act('edit_layer',{...params,patch:{image_path:row.manual_override?.accepted_path||row.approved_path}});
+    return;
+   }
+   const note=$('visual-note-'+i);
+   if(!note.value.trim()){note.value='';note.reportValidity();return;}
+   await act('confirm_visual_change',{...params,current_sha256:row.current_sha256,note:note.value.trim()});
+  };
+ });
  const approve=document.querySelector('[data-approve-storyboard]');
  if(approve)approve.onclick=async()=>{
   const s=scene();approve.disabled=true;

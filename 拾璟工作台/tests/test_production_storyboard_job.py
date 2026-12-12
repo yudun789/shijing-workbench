@@ -748,3 +748,132 @@ class StoryboardJobTests(unittest.TestCase):
         plan_prompt = agent_instruction('storyboard_plan')
         self.assertIn('首次讲师开场与整课结尾（最后一幕）讲师收束', plan_prompt)
         self.assertIn('讲师图层上方放置对应人名条', plan_prompt)
+
+
+class VisualBindingTests(unittest.TestCase):
+    def setUp(self):
+        from PIL import Image
+        from decision_engine import digest
+        from production_media import fingerprint, sha
+        from production_store import scene_signature, current_design_signature
+        from production_layered_design import library_digest, packaging_digest
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        folder = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=Path(__file__).parent)))
+        with patch.object(ProductionService, '_start'):
+            self.service = ProductionService(None,None,None,folder/'data')
+        self.store = self.service.store
+        project = fixture()
+        project['output'].update(fps=30,fps_confirmed=True)
+        lesson = project['lessons'][0]
+        lesson.update(scenes=[], manual_layer_images=[])
+        items = []
+        self.files = []
+        for i, color in enumerate(('red','green','blue')):
+            path = folder/str(i)/'figure.png'
+            path.parent.mkdir()
+            Image.new('RGB',(64,36),color).save(path)
+            self.files.append(path)
+            lesson['manual_layer_images'].append({'path':str(path)})
+            if i==2:
+                continue
+            sid = f'S{i}'
+            preview = path.with_name('preview.png')
+            preview.write_bytes(path.read_bytes())
+            layer = dict(kind='image',id=1,source='illustration:figure.png',path=str(path),
+                         fingerprint=fingerprint(path),x=100,y=100,w=640,h=360,opacity=1)
+            scene = {'id':sid,'history':[],'edit_log':[],'locked':False,'plan':{
+                'mode':'layered','scene':{'start':i,'end':i+1,'title':sid,'points':[]},'layers':[layer],
+                'storyboard_p1':{'rendered_preview':{'path':str(preview),'sha256':sha(preview)}}}}
+            scene['approval'] = scene_signature(scene)
+            lesson['scenes'].append(scene)
+            items.append(dict(image_id=f'I{i}',scene_ids=[sid],path=str(path),sha256=sha(path),accepted=True))
+        previous = copy.deepcopy(lesson['scenes'][0])
+        previous['plan']['layers'][0].update(path=str(self.files[2]),fingerprint=fingerprint(self.files[2]))
+        lesson['scenes'][0]['history'] = [previous]
+        proof = dict(status='passed',plan_digest='locked',draft_digest=digest({}))
+        manifest = dict(session={},scenes=lesson['scenes'],storyboard_p1=proof)
+        manifest['digest'] = digest(manifest)
+        write(folder/'manifest.json',manifest)
+        write(folder/'draft.json',{})
+        write(folder/'session.json',dict(library_digest=library_digest(project,lesson),
+                                         packaging_digest=packaging_digest(project,lesson)))
+        lesson['layered_design'] = {'folder':str(folder),'storyboard_review':{
+            'design_signature':current_design_signature(lesson),'manifest_digest':manifest['digest'],
+            'visual':{'items':items,'status':'passed'}}}
+        self.project = self.store.save(project,'fixture')
+        self.lesson = self.project['lessons'][0]
+        for name, value in [('production_layered_design.checked_context',{}),
+                            ('production_design_rules.check_snapshot',None),
+                            ('production_layered_design.lesson_timing',{}),
+                            ('production_layered_design.session_image_plan',{'digest':'locked'}),
+                            ('production_storyboard_job.verify_evidence',None),
+                            ('production_layered_design.refresh_layer_previews',None),
+                            ('production_layered_design.added_layer_issues',[]),
+                            ('production_pipeline.validate_scene',[])]:
+            stack.enter_context(patch(name,return_value=value))
+
+    def act(self, action, scene_index=0, **params):
+        from production_store import scene_signature
+        scene = self.lesson['scenes'][scene_index]
+        request = dict(action=action,project_id=self.project['id'],lesson_id=self.lesson['id'],
+                       scene_id=scene['id'],layer_id=1,expected_signature=scene_signature(scene))
+        self.project = self.service.action({**request,**params})
+        self.lesson = self.project['lessons'][0]
+
+    def test_t04_cross_session_undo_requires_explicit_visual_confirmation(self):
+        from production_media import sha
+        other = self.lesson['scenes'][1]['approval']
+        self.act('undo')
+        original, current = sha(self.files[0]), sha(self.files[2])
+        with self.assertRaisesRegex(ValueError,f'S0.*图层 1.*{original[:12]}.*{current[:12]}'):
+            require_current(self.store,self.project,self.lesson)
+        self.assertEqual(self.lesson['scenes'][1]['approval'],other)
+        self.act('approve_scene',1)
+        for changes in [{'note':' '},{'expected_signature':'old'},{'current_sha256':original}]:
+            with self.assertRaises(ValueError):
+                self.act('confirm_visual_change',**{'current_sha256':current,'note':'已核图',**changes})
+        self.act('confirm_visual_change',current_sha256=current,note='已核图')
+        row = self.lesson['layered_design']['storyboard_review']['visual']['bindings'][0]
+        self.assertEqual(row['status'],'human_approved')
+        self.assertEqual(row['manual_override']['previous_sha256'],original)
+        self.assertEqual(row['manual_override']['accepted_sha256'],current)
+        self.assertEqual(self.lesson['scenes'][0]['edit_log'][-1]['manual_override'],row['manual_override'])
+        self.assertIsNone(self.lesson['scenes'][0]['approval'])
+        self.assertIsNone(self.lesson['design_approval'])
+        self.act('approve_scene')
+        require_current(self.store,self.project,self.lesson)
+
+    def test_t06_replacement_blocks_scene_course_and_premiere(self):
+        from production_store import current_design_signature
+        self.act('edit_layer',patch={'image_path':str(self.files[2])})
+        with self.assertRaisesRegex(ValueError,'配图与视觉审核回执不一致'):
+            self.act('approve_scene')
+        with self.assertRaisesRegex(ValueError,'配图与视觉审核回执不一致'):
+            self.act('approve_design',expected_design_signature=current_design_signature(self.lesson))
+        with self.assertRaisesRegex(ValueError,'配图与视觉审核回执不一致'):
+            self.service.check_gate(self.project,self.lesson,'premiere_produce')
+        self.act('restore_history',index=0)
+        with self.assertRaisesRegex(ValueError,'配图与视觉审核回执不一致'):
+            require_current(self.store,self.project,self.lesson)
+
+    def test_visual_geometry_and_timing_need_review(self):
+        for patch_data in [{'x':150},{'reveal_at':.3}]:
+            self.act('edit_layer',patch=patch_data)
+            with self.assertRaisesRegex(ValueError,'槽位或出现时间'):
+                self.act('approve_scene')
+            self.act('undo')
+            require_current(self.store,self.project,self.lesson)
+
+    def test_t20_tampered_bytes_even_with_original_size_and_mtime(self):
+        import os
+        require_current(self.store,self.project,self.lesson)
+        path = self.files[0]
+        stat = path.stat()
+        content = bytearray(path.read_bytes())
+        content[-1] ^= 1
+        path.write_bytes(content)
+        os.utime(path,ns=(stat.st_atime_ns,stat.st_mtime_ns))
+        with self.assertRaisesRegex(ValueError,'S0.*图层 1.*SHA-256'):
+            require_current(self.store,self.project,self.lesson)
+        self.act('approve_scene',1)

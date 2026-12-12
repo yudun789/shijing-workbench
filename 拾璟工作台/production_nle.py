@@ -291,6 +291,7 @@ def layered_video_tracks(service,project,lesson,work,progress,offset,media,clip,
                      'visual_overlay':visual_overlay,'motion_asset':bool(layer.get('moving_asset')),
                       'layer_id':layer['id'],'scene_id':scene['id'],
                       'namebar_role':layer.get('namebar_role') or ('bar' if role in {'namebar','teacher_namebar'} else None)}
+                row['clip_id']=row.get('id') or uid()
                 if (scene['id'],layer['id']) in selected:
                     row['animation_scene_start']=round((offset+start)*fps)
                 if group:=group_at.get(layer['id']):
