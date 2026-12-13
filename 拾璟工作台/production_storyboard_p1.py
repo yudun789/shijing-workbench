@@ -9,6 +9,7 @@ from PIL import Image, ImageChops
 
 from atomic_json import write
 from decision_engine import digest
+from production_asset_registry import classify_source, is_teaching_source, source_role
 from production_timing import rough_joins
 
 WIDTH, HEIGHT = 1920, 1080
@@ -257,9 +258,8 @@ def add_issue(issues, scene, frame, code, detail, *suggestions):
 
 
 def teaching_layers(layers):
-    from production_layered_design import LIBRARY_ROLES, source_role
     return [layer for layer in layers if layer['kind'] == 'image'
-            and source_role(layer['source']) in {'illustration', 'ppt', *LIBRARY_ROLES}
+            and is_teaching_source(layer['source'])
             and not layer.get('decoration')]
 
 
@@ -277,7 +277,7 @@ def binds_images(row, layers, receipts, issues, sid):
             add_issue(issues, sid, row['start_frame'], 'slot', '实际图层和已规划槽位不一致', '改回规划槽位或重做配图计划')
         if item['origin'] == 'generated':
             receipt = receipts.get(layer['source']) or {}
-            if (not isinstance(receipt, dict) or not layer['source'].startswith('illustration:')
+            if (not isinstance(receipt, dict) or not classify_source(layer['source'])['generated']
                     or receipt.get('image_sha256') != file_sha(layer['path'])
                     or receipt.get('prompt_sha256') != item['prompt_sha256']
                     or not all(isinstance(receipt.get(k), str) and receipt[k].strip()
@@ -468,7 +468,7 @@ def source_join_evidence(video, joins, folder):
 
 
 def full_cover(layers):
-    from production_layered_design import layered_visual_mode, source_role
+    from production_layered_design import layered_visual_mode
     if layered_visual_mode(layers) != 'full':
         return False
     for layer in layers:

@@ -3,9 +3,8 @@ from pathlib import Path
 
 from core import within
 from decision_engine import digest
+from production_asset_registry import LIBRARY_ROLES
 
-
-LIBRARY_ROLES = {'library', 'shared_library'}
 STILLS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
 RASTER_PREVIEWS = {'.gif', '.tif', '.tiff', '.psd', '.avif'}
 VIDEOS = {'.mp4', '.mov', '.mkv', '.avi', '.webm', '.m4v', '.mxf', '.mpg', '.mpeg', '.mts', '.m2ts', '.wmv'}

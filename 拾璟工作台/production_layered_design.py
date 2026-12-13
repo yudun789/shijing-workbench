@@ -18,6 +18,7 @@ from atomic_json import read as read_json
 from core import MEDIA_BIN, ROOT, within
 from decision_engine import digest
 from decision_service import write_json
+from production_asset_registry import classify_source, is_packaging_source, source_role
 from production_agent_flow import require_inputs, rough_timing, style_signature
 from production_design_rules import check_snapshot, checked_application, project_checks, snapshot
 from production_libraries import LIBRARY_ROLES, design_files, library_digest, visual_source
@@ -27,7 +28,6 @@ from project_sample_rules import source_key
 
 SIZE = (1920, 1080)
 STILLS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp'}
-PACKAGING_SOURCE_ROLES = {'background', 'full', 'side', 'namebar', 'teacher_namebar'}
 PACKAGING_IMAGES = {'background':('person_background','人物背景'),
                     'side':('side','侧板装饰'),'full':('full','全屏底板'),
                      'namebar':('namebar','公共人名条（无字底板）'),
@@ -557,16 +557,6 @@ def reference_frames(refs):
     return [{**item,'id':f'S{index:02d}'} for index,item in enumerate(sorted(refs,key=lambda item:item['second']),1)]
 
 
-def source_role(source):
-    if isinstance(source,str) and source.startswith('base:'):
-        source=source.split(':',2)[1]
-    return source.split(':',1)[0] if isinstance(source,str) else source
-
-
-def is_packaging_source(source):
-    return source_role(source) in PACKAGING_SOURCE_ROLES
-
-
 def sync_storyboard_manual_edit(store=None, project=None, lesson=None, scene=None, label='修改可编辑图层'):
     if scene is None:
         # Compatibility with sync_storyboard_manual_edit(lesson, scene[, label]).
@@ -809,6 +799,8 @@ def checked_layer(raw,layer_id,sources):
         source='person' if kind=='person' else raw.get('source')
         if not isinstance(source,str) or source not in sources or (kind=='image' and source=='person'):
             raise ValueError('图片须来自本课已登记的图层素材')
+        if kind=='image' and not classify_source(source):
+            raise ValueError(f'图片素材角色未注册：{source}')
         layer['source']=source
         if kind=='image' and raw.get('decoration') is True:
             layer['decoration']=True

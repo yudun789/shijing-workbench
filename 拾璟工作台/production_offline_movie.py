@@ -1,6 +1,7 @@
 """Render a reviewable MP4 from media already prepared for the offline PR project."""
 
 from fractions import Fraction
+from functools import lru_cache
 import json
 from pathlib import Path
 import re
@@ -15,6 +16,8 @@ from PIL import Image
 from core import MEDIA_BIN
 from decision_engine import digest
 from production_media import probe, run, sha
+from production_approved_timeline import RENDERER_VERSION, build_approved_timeline, build_audio_plan
+from production_asset_registry import source_role
 from production_nle import presenter_spans
 from production_premiere_layers import cue_layers, validate_fps
 
@@ -22,33 +25,74 @@ from production_premiere_layers import cue_layers, validate_fps
 SIZE = (1920, 1080)
 
 
-def _encode(args, output, *, audio=False, frames=None):
+def probe_nvenc_support():
+    encoder = {'requested': 'h264_nvenc', 'actual': 'h264_nvenc', 'fallback_reason': None}
+    try:
+        run([MEDIA_BIN/'ffmpeg.exe', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+             # Some NVENC drivers reject a coded height of 36 even for one frame.
+             'color=black:s=64x36:r=30', '-vf', 'pad=160:128', '-frames:v', '1', '-pix_fmt', 'yuv420p',
+             '-c:v', 'h264_nvenc', '-f', 'null', '-'], timeout=15)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        encoder.update(actual='libx264', fallback_reason=str(exc).strip() or type(exc).__name__)
+    return encoder
+
+
+class RenderCache:
+    def __init__(self, service, project, work, fps, codec):
+        store = getattr(service, 'store', None)
+        root = store.folder(project['id']) if hasattr(store, 'folder') else work
+        self.root = root/'cache'/'render'
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.settings = (RENDERER_VERSION, SIZE, fps, codec)
+        self.fingerprint = lru_cache(maxsize=None)(sha)
+        self.stats = dict(intro_outro_hits=0, segment_hits=0, segment_misses=0)
+
+    def get(self, kind, inputs, render):
+        # run() publishes validated media via a unique temporary file and replace().
+        # A missing or mismatched checksum (including an interrupted write) is a miss.
+        key = digest([self.settings, inputs])
+        path = self.root/f'{kind}-{key}.mp4'
+        stamp = path.with_suffix('.json')
+        try:
+            hit = json.loads(stamp.read_text(encoding='utf-8'))['sha256'] == sha(path)
+        except (OSError, ValueError, KeyError, TypeError):
+            hit = False
+        if hit:
+            self.stats['segment_hits' if kind == 'segment' else 'intro_outro_hits'] += 1
+        else:
+            if kind == 'segment':
+                self.stats['segment_misses'] += 1
+            render(path)
+            write(stamp, {'sha256': sha(path)})
+        return path
+
+
+def _encode(args, output, *, codec, audio=False, frames=None):
     common = ['-pix_fmt', 'yuv420p']
     if audio:
         common += ['-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2']
     if frames is not None:
         common += ['-frames:v', str(frames)]
-    for codec in (['-c:v', 'h264_nvenc'], ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20']):
-        try:
-            run([MEDIA_BIN/'ffmpeg.exe', '-v', 'error', '-y', *args, *codec, *common,
-                 '-movflags', '+faststart', output])
-            return
-        except ValueError:
-            if codec[1] == 'libx264':
-                raise
+    options = ['-preset', 'veryfast', '-crf', '20'] if codec == 'libx264' else []
+    run([MEDIA_BIN/'ffmpeg.exe', '-v', 'error', '-y', *args, '-c:v', codec, *options,
+         *common, '-movflags', '+faststart', output])
 
 
-def _layer_image(layer, folder, prepared=None):
+def _layer_file(layer, folder, prepared):
     key = digest({k: v for k, v in layer.items() if k not in {'id', 'url', 'decoration'}})[:20]
     cached = folder/'图层'/(key+'.png')
     # A clip may refer to a shared graphic or an intermediate canvas. Only
     # the layer-specific cache can substitute for a registered still image.
     if not cached.is_file() and not layer.get('path') and prepared and prepared.is_file():
         cached = prepared
-    if cached.is_file():
-        with Image.open(cached) as image:
+    return cached if cached.is_file() else Path(layer['path'])
+
+
+def _layer_image(layer, folder, prepared=None):
+    source = _layer_file(layer, folder, prepared)
+    if source != Path(layer.get('path') or ''):
+        with Image.open(source) as image:
             return image.convert('RGBA').copy()
-    source = Path(layer['path'])
     with Image.open(source) as image:
         image = image.convert('RGBA')
         x, y, w, h = (round(layer[key]) for key in ('x', 'y', 'w', 'h'))
@@ -64,7 +108,6 @@ def _layer_image(layer, folder, prepared=None):
 
 
 def _windows(project, lesson, scene, cues, fps, timeline):
-    from production_layered_design import source_role
 
     layers = scene['plan']['layers']
     duration = round(scene['plan']['scene']['end']*fps)-round(scene['plan']['scene']['start']*fps)
@@ -203,12 +246,47 @@ def _presenter_feed(args, graph, current, input_index, output_label, layer, sour
 
 
 def _render_segment(rows, source, keying, folder, work, index, first, last,
-                    scene_start, scene_id, timeline, rendered, fps):
+                    scene_start, scene_id, timeline, rendered, fps, *, codec='libx264', cache=None):
+    active = [layer for layer, begin, end in rows if begin <= first < end]
+    motion = _moving_inputs(rows, first, last, scene_start, fps, timeline, scene_id)
+
+    def draw(output):
+        _draw_segment(active, motion, source, keying, folder, work, index, first, last,
+                      scene_start, scene_id, rendered, fps, codec, output)
+
+    if cache is None:
+        output = work/f'segment-{index:04d}.mp4'
+        draw(output)
+        return output
+    layers = []
+    for layer in active:
+        key = layer['id']
+        data = {k: v for k, v in layer.items() if k not in {'_lesson', 'url', 'path'}}
+        if layer['kind'] == 'person':
+            path = source
+            interval = {'start': scene_start+first/fps, 'end': scene_start+last/fps}
+            data['cuts'] = list(presenter_spans(layer['_lesson'], interval, fps=fps))
+            data['keying_settings'] = keying
+        elif key in motion:
+            path, positioned, elapsed, loop = motion[key]
+            data['motion'] = (positioned, elapsed, loop)
+        else:
+            path = _layer_file(layer, folder, _prepared(rendered, scene_id, key))
+        layers.append((data, cache.fingerprint(path)))
+    window = [round(scene_start*fps), first, last]
+    return cache.get('segment', [window, layers, timeline.get('transitions', []),
+                                 timeline.get('animations', [])], draw)
+
+
+def _prepared(rendered, scene_id, key):
+    return rendered.get((scene_id, key)) or rendered.get((scene_id, str(key)))
+
+
+def _draw_segment(active, motion, source, keying, folder, work, index, first, last,
+                  scene_start, scene_id, rendered, fps, codec, output):
     from itertools import groupby
 
     frames = last-first
-    active = [layer for layer, begin, end in rows if begin <= first < end]
-    motion = _moving_inputs(rows, first, last, scene_start, fps, timeline, scene_id)
     args = ['-f', 'lavfi', '-i', f'color=black:s=1920x1080:r={fps}']
     graph = ['[0:v]format=rgba[base]']
     current = 'base'
@@ -221,7 +299,7 @@ def _render_segment(rows, source, keying, folder, work, index, first, last,
         if key is None:
             canvas = Image.new('RGBA', SIZE)
             for layer in group:
-                prepared = rendered.get((scene_id, layer['id'])) or rendered.get((scene_id, str(layer['id'])))
+                prepared = _prepared(rendered, scene_id, layer['id'])
                 canvas.alpha_composite(_layer_image(layer, folder, prepared))
             png = work/f'batch-{index:04d}-{n:02d}.png'
             canvas.save(png)
@@ -238,26 +316,118 @@ def _render_segment(rows, source, keying, folder, work, index, first, last,
                 graph.append(f'[{n}:v]{filters}[move{n}]')
                 graph.append(f'[{current}][move{n}]overlay={position}:{eof}[{output_label}]')
         current = output_label
-    output = work/f'segment-{index:04d}.mp4'
     _encode([*args, '-filter_complex', ';'.join(graph), '-map', f'[{current}]', '-an',
-             '-r', str(fps)], output, frames=frames)
-    return output
+             '-r', str(fps)], output, frames=frames, codec=codec)
 
 
-def _concat(paths, output, work, *, audio=False, fps=None):
+def _concat(paths, output, work):
     listing = work/(output.stem+'-concat.txt')
     listing.write_text(''.join("file '"+path.as_posix().replace("'", "'\\''")+"'\n" for path in paths), encoding='utf-8')
     args = ['-f', 'concat', '-safe', '0', '-i', listing]
-    if audio:
-        # AAC priming shifts concat timestamps by about half a frame. Rebuild
-        # video PTS on the confirmed grid so muxing cannot duplicate frame zero.
-        _encode([*args, '-map', '0:v:0', '-map', '0:a:0', '-vf', f'setpts=N/({fps}*TB)',
-                 '-r', fps], output, audio=True)
+    run([MEDIA_BIN/'ffmpeg.exe', '-v', 'error', '-y', *args, '-c', 'copy', output])
+
+
+def _voice_track(plan, selected, prepared, work):
+    fps = plan['fps']
+    samples = 48000 // fps
+    stream = selected.get('stream_index') if not prepared else None
+    audio_map = ['-map', f'0:{stream}'] if stream is not None else ['-map', '0:a:0']
+    channel = selected.get('channel') if not prepared else None
+    pan = (f'pan=stereo|c0=c{int(channel=="right")}|c1=c{int(channel=="right")},'
+           if channel in {'left', 'right'} else '')
+    parts = []
+    for n, span in enumerate(plan['spans']):
+        length = span['span_frames'] * samples
+        available = span['available_frames'] * samples
+        silence = span['leading_silence_frames'] * samples
+        path = work/f'voice-{n:04d}.wav'
+        if available:
+            args = ['-ss', span['source_in_frame']/fps, '-i', plan['voice_path'], *audio_map,
+                    '-af', f'{pan}aresample=48000,atrim=end_sample={available},asetpts=PTS-STARTPTS,'
+                           f'adelay={silence}S:all=1,apad,atrim=end_sample={length}']
+        else:
+            args = ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-af', f'atrim=end_sample={length}']
+        run([MEDIA_BIN/'ffmpeg.exe', '-v', 'error', '-y', *args,
+             '-c:a', 'pcm_s24le', '-ar', '48000', '-ac', '2', path])
+        parts.append(path)
+    voice = work/'body-voice.wav'
+    _concat(parts, voice, work)
+    return voice
+
+
+def _normalize_end(source, output, frames, fps, codec):
+    args = ['-i', source]
+    if any(s['codec_type'] == 'audio' for s in probe(source)['streams']):
+        args += ['-map', '0:v:0', '-map', '0:a:0']
     else:
-        run([MEDIA_BIN/'ffmpeg.exe', '-v', 'error', '-y', *args, '-c', 'copy', output])
+        args += ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-map', '0:v:0', '-map', '1:a:0']
+    _encode([*args, '-vf', f'scale=1920:1080,fps={fps},setsar=1,tpad=stop_mode=clone:stop=1',
+             '-af', 'apad', '-t', frames/fps], output, codec=codec, audio=True)
 
 
-def render_offline_movie(service, project, lesson, timeline, keying, folder, work, progress, *, version=1, fps=30):
+def _compose(movie, body, voice, ends, plan, subtitle, codec):
+    # Trim decoded audio before joining. AAC priming/padding must never shift a cut.
+    fps = plan['fps']
+    samples = 48000 // fps
+    args, graph, video, audio = [], [], [], []
+    pieces = []
+    if 'intro' in ends:
+        pieces.append((ends['intro'], plan['body_offset_frames']))
+    pieces.append((body, plan['body_frames']))
+    if 'outro' in ends:
+        pieces.append((ends['outro'], plan['total_frames']-plan['body_offset_frames']-plan['body_frames']))
+    for n, (path, frames) in enumerate(pieces):
+        args += ['-i', path]
+        sound = len(pieces) if path == body else n
+        graph.append(f'[{n}:v]trim=end_frame={frames},setsar=1,setpts=PTS-STARTPTS[v{n}]')
+        graph.append(f'[{sound}:a]aresample=48000,apad,atrim=end_sample={frames*samples},asetpts=PTS-STARTPTS[a{n}]')
+        video.append(f'[v{n}]')
+        audio.append(f'[a{n}]')
+    args += ['-i', voice]
+    filters = f'concat=n={len(video)}:v=1:a=0,setpts=N/({fps}*TB)'
+    if subtitle:
+        escaped = subtitle.as_posix().replace(':', r'\:').replace("'", r"\'")
+        filters += f",subtitles='{escaped}'"
+    graph.append(''.join(video)+filters+'[video]')
+    graph.append(''.join(audio)+f'concat=n={len(audio)}:v=0:a=1[voice]')
+    music = plan['music']
+    label = '[voice]'
+    if music:
+        args += ['-i', music['path']]
+        start = music['start_frame'] * samples
+        length = (music['end_frame']-music['start_frame']) * samples
+        cycle = min(length, music['duration_frames'] * samples)
+        graph.append(f'[{len(pieces)+1}:a:0]aresample=48000,apad,atrim=end_sample={cycle},'
+                     f'asetpts=PTS-STARTPTS,aloop=loop=-1:size={cycle},atrim=end_sample={length},'
+                     f'adelay={start}S:all=1,volume={music["gain"]}[m]')
+        graph.append('[voice][m]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.98:level=0:latency=1[a]')
+        label = '[a]'
+    _encode([*args, '-filter_complex', ';'.join(graph), '-map', '[video]', '-map', label, '-r', fps],
+            movie, audio=True, codec=codec)
+
+
+def _preview_audio_plan(project, lesson, folder, timeline, ends, fps):
+    if timeline.get('audio_plan'):
+        return timeline['audio_plan']
+    # Standalone renders and pre-stage-3 engineering projects have no embedded plan.
+    lengths = {}
+    for role, path in ends.items():
+        info = probe(path)
+        stream = next(s for s in info['streams'] if s['codec_type'] == 'video')
+        lengths[role] = round(float(stream.get('duration') or info['duration']) * fps)
+    offset = timeline.get('bodyOffset', lengths.get('intro', 0))
+    total = offset + round(lesson['duration']*fps) + lengths.get('outro', 0)
+    sound = folder/'讲师完整收音.wav'
+    if not sound.is_file():
+        sound = Path(lesson['selected_audio']['path'])
+    music = ((project.get('shared') or {}).get('music') or {}).get('path')
+    return build_audio_plan(project, lesson, fps=fps, body_offset_frames=offset,
+                            total_frames=timeline.get('durationFrames', total),
+                            voice_path=sound, voice_duration_seconds=probe(sound)['duration'],
+                            music_path=music, music_duration_seconds=probe(music)['duration'] if music else None)
+
+
+def render_offline_movie(service, project, lesson, timeline, keying, folder, work, progress, *, version=1, fps=30, on_approved=None):
     """Render the approved design at the confirmed frame rate without browser captures."""
     fps = validate_fps(fps)
     folder, work = Path(folder), Path(work)
@@ -280,109 +450,70 @@ def render_offline_movie(service, project, lesson, timeline, keying, folder, wor
     raw = folder/'正机位-未抠像.mp4'
     if not raw.is_file():
         raw = Path(lesson['assets']['main_video']['path'])
-    sound = folder/'讲师完整收音.wav'
-    prepared_sound = sound.is_file()
-    if not prepared_sound:
-        sound = Path(lesson['selected_audio']['path'])
-    scenes = sorted(lesson['scenes'], key=lambda row: row['plan']['scene']['start'])
-    # The closing namebar rule depends on scene order, not object identity from the caller.
-    ordered_lesson = {**lesson, 'scenes': scenes}
-    segments = []
-    counter = 0
-    for scene in scenes:
-        progress('premiere_produce', '渲染成片画面：'+scene['id'])
-        rows, duration = _windows(project, ordered_lesson, scene, cues[scene['id']], fps, timeline)
-        boundaries = {0, duration}
-        for _, a, b in rows:
-            boundaries.update((a, b))
-        bounds = sorted(boundaries)
-        for first, last in zip(bounds, bounds[1:]):
-            if last <= first:
-                continue
-            counter += 1
-            segments.append(_render_segment(rows, raw, keying, folder, work, counter,
-                                            first, last, scene['plan']['scene']['start'], scene['id'],
-                                            timeline, rendered, fps))
-    if not segments:
-        raise ValueError('已确认课节没有可渲染的正文画面')
-    body_video = work/'body-video.mp4'
-    _concat(segments, body_video, work)
-    total_frames = sum(round(scene['plan']['scene']['end']*fps)-round(scene['plan']['scene']['start']*fps) for scene in scenes)
-    # One audio segment per approved cut; pad any unavailable offset with silence.
-    audio_parts = []
-    sound_length = probe(sound)['duration']
-    offset = float(lesson.get('av_offset', 0))
-    selected = lesson.get('selected_audio') or {}
-    audio_map = (['-map', f"0:{selected['stream_index']}"]
-                 if not prepared_sound and selected.get('stream_index') is not None else [])
-    channel = selected.get('channel') if not prepared_sound else None
-    channel_filter = (f'pan=stereo|c0=c{int(channel=="right")}|c1=c{int(channel=="right")},'
-                      if channel in {'left','right'} else '')
-    for n, span in enumerate(lesson['kept_spans']):
-        frames = round(span['output_end']*fps)-round(span['output_start']*fps)
-        start = round((span['source_start']+offset)*fps)/fps
-        silence = max(0, round(-start*fps))
-        available = max(0, min(frames-silence, round(sound_length*fps)-max(0, round(start*fps))))
-        path = work/f'voice-{n:04d}.wav'
-        if available:
-            run([MEDIA_BIN/'ffmpeg.exe', '-v', 'error', '-y', '-ss', max(0,start), '-i', sound,
-                 *audio_map, '-af', channel_filter+f'atrim=duration={available/fps},asetpts=PTS-STARTPTS,'
-                        f'adelay={round(silence*1000/fps)}:all=1,apad,atrim=duration={frames/fps}',
-                 '-ar', '48000', '-ac', '2', path])
-        else:
-            run([MEDIA_BIN/'ffmpeg.exe', '-v', 'error', '-y', '-f', 'lavfi', '-i',
-                 'anullsrc=r=48000:cl=stereo', '-t', frames/fps, path])
-        audio_parts.append(path)
-    voice = work/'body-voice.wav'
-    _concat(audio_parts, voice, work)
     shared = project.get('shared') or {}
-    args = ['-i', body_video, '-i', voice]
-    if shared.get('music'):
-        args += ['-stream_loop', '-1', '-i', shared['music']['path']]
-        gain = float((project.get('output') or {}).get('music_gain', 1))
-        args += ['-filter_complex', f'[2:a]volume={gain}[music];[1:a][music]amix=inputs=2:duration=first[a]',
-                 '-map', '0:v:0', '-map', '[a]']
-    else:
-        args += ['-map', '0:v:0', '-map', '1:a:0']
-    body = work/'body.mp4'
-    _encode([*args, '-t', total_frames/fps], body, audio=True)
-    pieces = []
+    sources = {}
     for role in ('intro', 'outro'):
         if shared.get(role):
-            source = folder/(role+'.mp4')
-            if not source.is_file():
-                source = Path(shared[role]['path'])
-            info = probe(source)
-            normalized = work/(role+'-normalized.mp4')
-            args = ['-i', source]
-            if not any(stream['codec_type']=='audio' for stream in info['streams']):
-                args += ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-shortest',
-                         '-map', '0:v:0', '-map', '1:a:0']
-            else:
-                args += ['-map', '0:v:0', '-map', '0:a:0']
-            _encode([*args, '-vf', f'scale=1920:1080,fps={fps},setsar=1'], normalized, audio=True)
-            pieces.append((role, normalized))
-    ordered = [next((path for name,path in pieces if name=='intro'), None), body,
-               next((path for name,path in pieces if name=='outro'), None)]
+            path = folder/(role+'.mp4')
+            sources[role] = path if path.is_file() else Path(shared[role]['path'])
+    plan = _preview_audio_plan(project, lesson, folder, timeline, sources, fps)
+    offset, total = plan['body_offset_frames'], plan['total_frames']
+    lengths = {'intro': offset, 'outro': total-offset-plan['body_frames']}
+    if (fps != plan['fps'] or offset != timeline.get('bodyOffset', offset)
+            or total != timeline.get('durationFrames', total)
+            or set(sources) != {role for role, length in lengths.items() if length > 0}):
+        raise ValueError('音频规划与主序列时长或片头片尾不一致')
+    scenes = sorted(lesson['scenes'], key=lambda row: row['plan']['scene']['start'])
+    ordered_lesson = {**lesson, 'scenes': scenes}
+    objects, windows = [], []
+    cursor = 0
+    for scene in scenes:
+        start = scene['plan']['scene']['start']
+        rows, duration = _windows(project, ordered_lesson, scene, cues[scene['id']], fps, timeline)
+        if round(start*fps) != cursor:
+            raise ValueError('分镜没有连续覆盖正文')
+        for layer, first, last in rows:
+            objects.append({'scene_id': scene['id'], 'layer_id': layer['id'],
+                            'start_frame': offset+cursor+first, 'end_frame': offset+cursor+last,
+                            'layer': {k: v for k, v in layer.items() if k != '_lesson'}})
+        windows.append((scene['id'], start, rows, duration))
+        cursor += duration
+    if not windows or cursor != plan['body_frames']:
+        raise ValueError('分镜与正文音频长度不一致')
+    encoder = probe_nvenc_support()
+    approved = build_approved_timeline(lesson, version=version, audio_plan=plan, encoder=encoder, objects=objects)
+    if on_approved:
+        on_approved(approved)
+    else:
+        write(work/f'课节-V{version}-已批准时间线.json', approved)
+    plan = approved['audio_plan']
+    codec = encoder['actual']
+    cache = RenderCache(service, project, work, fps, codec)
+    segments = []
+    for sid, start, rows, duration in windows:
+        progress('premiere_produce', '渲染成片画面：'+sid)
+        bounds = sorted({0, duration} | {point for _, a, b in rows for point in (a, b)})
+        for first, last in zip(bounds, bounds[1:]):
+            segments.append(_render_segment(rows, raw, keying, folder, work, len(segments)+1,
+                                            first, last, start, sid, timeline, rendered, fps,
+                                            codec=codec, cache=cache))
+    body = work/'body-video.mp4'
+    _concat(segments, body, work)
+    prepared = Path(plan['voice_path']) == folder/'讲师完整收音.wav'
+    voice = _voice_track(plan, lesson.get('selected_audio') or {}, prepared, work)
+    ends = {}
+    for role, source in sources.items():
+        frames = lengths[role]
+        ends[role] = cache.get(role, [cache.fingerprint(source), frames],
+                               lambda path: _normalize_end(source, path, frames, fps, codec))
     movie = work/f'课节-V{version}.mp4'
     subtitle = folder/'字幕.srt'
-    if (project.get('output') or {}).get('burn_subtitles') and subtitle.is_file():
-        combined = work/'body-with-ends.mp4'
-        _concat([path for path in ordered if path], combined, work, audio=True, fps=fps)
-        escaped = subtitle.as_posix().replace(':', r'\:').replace("'", r"\'")
-        _encode(['-i', combined, '-vf', f"subtitles='{escaped}'", '-map', '0:v:0', '-map', '0:a:0'], movie, audio=True)
-    else:
-        _concat([path for path in ordered if path], movie, work, audio=True, fps=fps)
-    ends = {}
-    for role, path in pieces:
-        info = probe(path)
-        stream = next(s for s in info['streams'] if s['codec_type']=='video')
-        ends[role] = round(float(stream.get('duration') or info['duration'])*fps)
-    expected = timeline.get('durationFrames', total_frames+sum(ends.values()))
-    return verify_offline_movie(movie, fps, expected, version=version, lesson=ordered_lesson,
+    burn = (project.get('output') or {}).get('burn_subtitles') and subtitle.is_file()
+    _compose(movie, body, voice, ends, plan, subtitle if burn else None, codec)
+    return verify_offline_movie(movie, fps, total, version=version, lesson=ordered_lesson,
                                 project=project, timeline=timeline, folder=folder, rendered=rendered,
-                                source=raw, keying=keying, body_start=timeline.get('bodyOffset', ends.get('intro', 0)),
-                                body_frames=total_frames)
+                                source=raw, keying=keying, body_start=offset, body_frames=plan['body_frames'],
+                                encoder=encoder, cache_stats=cache.stats)
 
 
 def measure_audio(path, *, start=0, duration=None, check_black=False):
@@ -408,8 +539,7 @@ def _rgb_frame(path, at):
     return np.frombuffer(data, np.uint8).reshape(SIZE[1], SIZE[0], 3)
 
 
-def _visibility_samples(movie, fps, body_start, lesson, project, timeline, folder, rendered, source, keying):
-    from production_layered_design import source_role
+def _visibility_samples(movie, fps, body_start, lesson, project, timeline, folder, rendered, source, keying, codec):
     from production_premiere_timeline import board_role
 
     cues = cue_layers(lesson, fps=fps)
@@ -436,7 +566,7 @@ def _visibility_samples(movie, fps, body_start, lesson, project, timeline, folde
                 # the presenter and other motion must not stand in for the target.
                 others = [row for row in rows if row[0] is not layer]
                 control = _render_segment(others, source, keying, folder, Path(tmp), 0, mid, mid+1,
-                                          start, sid, timeline, rendered, fps)
+                                          start, sid, timeline, rendered, fps, codec=codec)
                 x,y,w,h = (round(layer[k]) for k in ('x','y','w','h'))
                 roi = np.s_[max(0,y):max(0,min(y+h,SIZE[1])), max(0,x):max(0,min(x+w,SIZE[0]))]
                 actual = _rgb_frame(movie, at)[roi]
@@ -450,7 +580,7 @@ def _visibility_samples(movie, fps, body_start, lesson, project, timeline, folde
 
 def verify_offline_movie(movie, fps, expected_frames, *, version=1, body_start=0, body_frames=None,
                          lesson=None, project=None, timeline=None, folder=None, rendered=None,
-                         source=None, keying=None, allow_silent_test=False):
+                         source=None, keying=None, allow_silent_test=False, encoder=None, cache_stats=None):
     movie = Path(movie)
     output = movie.parent/f'课节-V{version}-成片回读.json'
     checks = dict.fromkeys(('stream_format', 'frame_rate', 'frame_count', 'duration',
@@ -459,6 +589,8 @@ def verify_offline_movie(movie, fps, expected_frames, *, version=1, body_start=0
     report = {'version': version, 'movie_path': str(movie), 'target_fps': fps,
               'expected_frames': expected_frames, 'expected_duration': expected_frames/fps,
               'checks': checks, 'issues': issues, 'keyframe_samples': samples}
+    if encoder:
+        report.update(encoder=encoder, cache_stats=cache_stats, delivery_role='offline_preview')
     try:
         report['movie_sha256'] = sha(movie)
         data = json.loads(run([MEDIA_BIN/'ffprobe.exe', '-v', 'error', '-count_frames',
@@ -489,7 +621,8 @@ def verify_offline_movie(movie, fps, expected_frames, *, version=1, body_start=0
         report['black_durations'] = blacks
         if lesson:
             samples.extend(_visibility_samples(movie, fps, body_start, lesson, project or {}, timeline or {},
-                                               Path(folder or movie.parent), rendered or {}, source, keying))
+                                               Path(folder or movie.parent), rendered or {}, source, keying,
+                                               encoder['actual'] if encoder else 'libx264'))
         checks['keyframe_visibility'] = all(row['passed'] for row in samples)
     except (ValueError, OSError, KeyError, TypeError, ZeroDivisionError, subprocess.SubprocessError) as exc:
         issues.append(str(exc))
@@ -501,5 +634,5 @@ def verify_offline_movie(movie, fps, expected_frames, *, version=1, body_start=0
     write(output, report)
     if issues:
         raise ValueError('成片回读未通过，'+'；'.join(issues)+f'。详见 {output}')
-    return {'path': str(movie), 'sha256': report['movie_sha256'], 'duration': duration,
+    return {'path': str(movie), 'sha256': report['movie_sha256'], 'duration': duration, 'encoder': encoder,
             'report': {'path': str(output), 'sha256': sha(output), 'status': 'passed'}}

@@ -1035,19 +1035,14 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None,fps_confirme
     filename=work/f'课节-V{version}.prproj'
     pending=work/f'课节-V{version}-校验中.prproj'
     raster=[]
-    from production_layered_design import source_role
+    from production_asset_registry import pr_bitmap_reason
     for scene in lesson['scenes']:
         for layer in scene['plan']['layers']:
             if layer['kind']!='image' or layer.get('moving_asset'):
                 continue
-            role=source_role(layer.get('source'))
-            categories={'background':'复杂包装美术','full':'复杂包装美术','side':'复杂包装美术',
-                         'intro':'复杂包装美术','outro':'复杂包装美术','namebar':'复杂包装美术','teacher_namebar':'复杂包装美术',
-                        'transition':'复杂包装美术','illustration':'已确认插图','imagegen':'生成配图',
-                        'ai_image':'生成配图'}
-            category=categories.get(role)
+            category=pr_bitmap_reason(layer.get('source'))
             if not category:
-                raise ValueError(f"分镜 {scene['id']}／图层 {layer['id']}：请确认位图白名单类别与依据")
+                raise ValueError(f"分镜 {scene['id']}／图层 {layer['id']}：位图白名单未注册素材角色 {layer.get('source')!r}")
             raster.append({'scene':scene['id'],'layer':layer['id'],'source':layer.get('source'),
                            'path':layer['path'],'reason':category})
     progress('premiere_produce','后台写入 Premiere 原生序列和源媒体关联')
@@ -1116,9 +1111,7 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None,fps_confirme
                   'pr_verified':{'status':'passed','at':verified_at},
                   'movie_rendered':{'status':'running','at':verified_at},
                   'movie_verified':{'status':'pending','at':verified_at}}}
-    if on_pr_ready:
-        on_pr_ready(artifact)
-    else:
+    if not on_pr_ready:
         # Standalone engineering checks may have no prepared movie media.
         main=((lesson.get('assets') or {}).get('main_video') or {}).get('path')
         audio=(lesson.get('selected_audio') or {}).get('path')
@@ -1127,7 +1120,7 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None,fps_confirme
             artifact['delivery_stages']['movie_rendered']['status']='pending'
             return artifact
     _render_delivery(service,project,lesson,artifact,report['movie_inputs'],work,progress,
-                     require_receipt=on_pr_ready is not None)
+                     require_receipt=on_pr_ready is not None,on_pr_ready=on_pr_ready)
     if not on_pr_ready:
         report['movie']=artifact['movie']
         write(report_path,report)
@@ -1135,8 +1128,8 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None,fps_confirme
     return artifact
 
 
-def _render_delivery(service,project,lesson,artifact,inputs,work,progress,*,require_receipt=True):
-    from atomic_json import read
+def _render_delivery(service,project,lesson,artifact,inputs,work,progress,*,require_receipt=True,on_pr_ready=None):
+    from atomic_json import read,write
     from production_media import sha
     from production_offline_movie import render_offline_movie
     from production_store import now
@@ -1148,10 +1141,34 @@ def _render_delivery(service,project,lesson,artifact,inputs,work,progress,*,requ
     previous=report_path.stat().st_mtime_ns if report_path.exists() else None
     artifact.pop('movie_failure_report',None)
     artifact.pop('movie',None)
+
+    def register_project():
+        nonlocal on_pr_ready
+        # The queue persists all fields only at PR registration, before encoding.
+        # Later merges deliberately update just movie status and receipts.
+        if on_pr_ready:
+            register,on_pr_ready=on_pr_ready,None
+            register(artifact)
+
+    def freeze(snapshot):
+        path=work/f'课节-V{version}-已批准时间线.json'
+        record=artifact.get('approved_timeline')
+        if record:
+            if Path(record['path'])!=path or not path.is_file() or sha(path)!=record['sha256']:
+                raise ValueError('已批准时间线缺失或指纹已变化')
+            saved=read(path)
+            # A retry can select a different encoder, but cannot change the approved cuts.
+            if saved!={**snapshot,'encoder':saved['encoder']}:
+                raise ValueError('重试内容与已批准时间线不一致')
+            return
+        write(path,snapshot)
+        artifact['approved_timeline']={'path':str(path),'sha256':sha(path)}
+        register_project()
+
     try:
         # The renderer returns only after verify_offline_movie has read the encoded MP4.
         movie=render_offline_movie(service,project,lesson,inputs['timeline'],inputs['keying'],
-                                   Path(inputs['folder']),work,progress,version=version,fps=fps)
+                                   Path(inputs['folder']),work,progress,version=version,fps=fps,on_approved=freeze)
         if require_receipt and not movie.get('report'):
             raise ValueError('成片缺少独立回读报告')
         if movie.get('report'):
@@ -1167,6 +1184,8 @@ def _render_delivery(service,project,lesson,artifact,inputs,work,progress,*,requ
         if sha(artifact['pr_project']['path'])!=artifact['pr_project']['sha256']:
             raise ValueError('渲染期间工程指纹已变化')
     except Exception as exc:
+        # Preserve the verified PR even if preparation failed before freezing.
+        register_project()
         artifact['delivery_status']='movie_failed'
         failure={'status':'failed','at':now(),'error':str(exc)}
         stages['movie_rendered']=failure

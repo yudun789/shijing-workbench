@@ -461,30 +461,45 @@ def export_nle(service,d,l,work,progress,archive_media=True,production_transitio
         return {'id':'c'+uid(),'fileId':key,'name':name,'start':first,'end':last,
                 'in':source,'out':source+last-first,'enabled':True}
     offset=0;total=0
+    if layered and offline_native:
+        from production_offline_movie import RenderCache
+        end_cache=RenderCache(service,d,work,fps,'libx264')
     for role in ('intro','outro'):
         progress('export_nle','准备 '+role);source=d['shared'][role]['path'];out=work/(role+'.mp4');info=probe(source)
         cmd=[MEDIA_BIN/'ffmpeg.exe','-v','error','-y','-i',source]
         if not any(s['codec_type']=='audio' for s in info['streams']):cmd+=['-f','lavfi','-i','anullsrc=r=48000:cl=stereo','-map','0:v:0','-map','1:a:0','-t',info['duration']]
-        run(cmd+['-vf',f'scale=1920:1080,fps={fps},setsar=1','-c:v','libx264' if premiere else 'h264_nvenc','-pix_fmt','yuv420p','-c:a','aac','-ar','48000','-ac','2',out])
-        key=media(out);duration=files[-1]['durationFrames']/fps;at=0 if role=='intro' else offset+l['duration'];c=clip(key,role,at,duration);c['linkGroup']=key;video.append(c);audio.append({**clip(key,role+'原声',at,duration),'linkGroup':key,'gain':1})
+        cmd+=['-vf',f'scale=1920:1080,fps={fps},setsar=1','-c:v','libx264' if premiere else 'h264_nvenc',
+              '-pix_fmt','yuv420p','-c:a','aac','-ar','48000','-ac','2']
+        if layered and offline_native:
+            cached=end_cache.get('pr-'+role,end_cache.fingerprint(source),lambda path:run([*cmd,path]))
+            # Project media must survive eviction of the disposable render cache.
+            shutil.copy2(cached,out)
+        else:
+            run([*cmd,out])
+        key=media(out);duration=files[-1]['durationFrames']/fps;at=0 if role=='intro' else offset+frame(l['duration'])/fps;c=clip(key,role,at,duration);c['linkGroup']=key;video.append(c);audio.append({**clip(key,role+'原声',at,duration),'linkGroup':key,'gain':1})
         if role=='intro':offset=duration
         else:total=at+duration
     from production_audio import master_timeline
     if layered:
-        lecturer,cuts,originals=lecturer_sequence(d,l,work,progress,media,clip,register,fps=fps)
-        nested=sequences[0]
-        audio.append({**clip(lecturer,'讲师 · 整课粗剪',offset,l['duration']), 'sequenceId':lecturer})
-        music=[]
+        soundtrack=music_frames=None
         if d['shared'].get('music'):
             source=Path(d['shared']['music']['path'])
             soundtrack=work/('背景音乐'+source.suffix)
             shutil.copy2(source,soundtrack)
-            key=media(soundtrack)
-            length=files[-1]['durationFrames']
-            if length>0:
-                for at in range(0,frame(total),length):
-                    music.append({**clip(key,'背景音乐',at/fps,min(length,frame(total)-at)/fps),
-                                  'gain':float(d['output']['music_gain'])})
+            music_key=media(soundtrack)
+            music_frames=files[-1]['durationFrames']
+        lecturer,cuts,originals,audio_plan=lecturer_sequence(
+            d,l,work,progress,media,clip,register,fps=fps,body_offset_frames=frame(offset),
+            total_frames=frame(total),music_path=soundtrack,music_frames=music_frames)
+        nested=sequences[0]
+        audio.append({**clip(lecturer,'讲师 · 整课粗剪',offset,audio_plan['body_frames']/fps), 'sequenceId':lecturer})
+        music=[]
+        setting=audio_plan['music']
+        if setting:
+            stop,length=setting['end_frame'],setting['duration_frames']
+            for at in range(setting['start_frame'],stop,length):
+                music.append({**clip(music_key,'背景音乐',at/fps,min(length,stop-at)/fps),
+                              'gain':setting['gain']})
     elif premiere:
         from production_background_variants import asset
         from production_backgrounds import STILLS, make_motion_asset
@@ -536,7 +551,7 @@ def export_nle(service,d,l,work,progress,archive_media=True,production_transitio
     if sequence_version is not None:
         timeline['sequenceVersion']=sequence_version
     if layered:
-        timeline.update(strategy=STRATEGY,nestedSequences=sequences,sourceMedia=originals,sourceSpans=cuts,
+        timeline.update(strategy=STRATEGY,audio_plan=audio_plan,nestedSequences=sequences,sourceMedia=originals,sourceSpans=cuts,
                         framingSignature=digest(l.get('_premiere_keying') or l.get('keying') or d.get('keying')),
                         bodyOffset=frame(offset),markers=sequence_markers(l,offset,cuts,fps=fps))
         if music:

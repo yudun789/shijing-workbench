@@ -7,6 +7,7 @@ import numpy as np
 
 from core import MEDIA_BIN
 from decision_engine import digest
+from production_approved_timeline import build_audio_plan
 from production_media import probe, run
 
 
@@ -26,7 +27,8 @@ def timecode(value, fps=30):
     return f'{hours:02d}:{minutes:02d}:{seconds:02d}:{rest:02d}'
 
 
-def lecturer_sequence(project, lesson, work, progress, media, clip, register, *, fps=30):
+def lecturer_sequence(project, lesson, work, progress, media, clip, register, *, fps=30, body_offset_frames=0,
+                      total_frames=None, music_path=None, music_frames=None):
     frame=lambda seconds:round(seconds*fps)
     from production_nle import unkeyed_source
 
@@ -57,30 +59,29 @@ def lecturer_sequence(project, lesson, work, progress, media, clip, register, *,
     run([MEDIA_BIN/'ffmpeg.exe','-v','error','-y','-i',selected['path'],'-map',f'0:{stream["index"]}',
          '-vn',*audio_filter,'-c:a','pcm_s24le','-ar',48000,'-ac',2,pending])
     pending.replace(sound)
-    limit=frame(probe(sound)['duration'])
+    plan=build_audio_plan(project,lesson,fps=fps,body_offset_frames=body_offset_frames,
+                          total_frames=total_frames if total_frames is not None else frame(lesson['duration']),
+                          voice_path=sound,voice_duration_seconds=probe(sound)['duration'],
+                          music_path=music_path,music_duration_seconds=music_frames/fps if music_frames else None)
     raw_key=media(raw)
     audio_key=media(sound)
-    offset=frame(lesson.get('av_offset',0))
     cuts=[]
     videos=[]
     audio=[]
     markers=[]
     previous=None
     for index, span in enumerate(lesson['kept_spans'],1):
-        start,end,source_at=(frame(span[name]) for name in ('output_start','output_end','source_start'))
-        if end<=start or (previous is not None and previous['end']!=start) or (previous is None and start!=0):
-            raise ValueError('讲师粗剪接点未连续覆盖整课')
+        part=plan['spans'][index-1]
+        start,end,source_at=part['out_start'],part['out_end'],frame(span['source_start'])
         label=f'{index:03d} · 讲师'
         video_clip=clip(raw_key,label,start/fps,(end-start)/fps,source_at/fps)
         group=f'lecturer-{index}'
         video_clip['linkGroup']=group
         videos.append(video_clip)
-        audio_at=source_at+offset
-        audio_start=max(0,-audio_at)
-        audio_stop=min(end-start,limit-audio_at)
-        if audio_stop>audio_start:
-            audio.append({**clip(audio_key,label+'收音',(start+audio_start)/fps,(audio_stop-audio_start)/fps,
-                                 (audio_at+audio_start)/fps),'linkGroup':group})
+        if part['available_frames']:
+            at=start+part['leading_silence_frames']
+            audio.append({**clip(audio_key,label+'收音',at/fps,part['available_frames']/fps,
+                                 part['source_in_frame']/fps),'linkGroup':group})
         marker={'at':start,'name':'讲师开头' if index==1 else f'粗剪接点 {index-1:02d}',
                 'comment':f'接入原片 {timecode(source_at,fps)}'}
         if previous is not None:
@@ -88,13 +89,11 @@ def lecturer_sequence(project, lesson, work, progress, media, clip, register, *,
         markers.append(marker)
         previous={'start':start,'end':end,'source':source_at}
         cuts.append(previous)
-    if not cuts or cuts[-1]['end']!=frame(lesson['duration']):
-        raise ValueError('讲师粗剪长度与已确认课节不一致')
     item=register('lecturer-rough',LECTURER,cuts[-1]['end'],
                   [{'name':'完整正机位 · 粗剪','enabled':True,'clips':videos}],
                   [{'name':'完整收音 · 粗剪','enabled':True,'clips':audio}],markers,
                   width=video['width'],height=video['height'])
-    return item,cuts,list(dict.fromkeys([source,selected['path']]))
+    return item,cuts,list(dict.fromkeys([source,selected['path']])),plan
 
 
 def sequence_markers(lesson, offset, cuts, fps=30):
