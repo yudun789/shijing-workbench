@@ -160,6 +160,173 @@ class DeliveryMovieTests(unittest.TestCase):
         self.ffmpeg('-f','lavfi','-i','color=red:s=160x90:r=25:d=1',self.source)
         return [self.bg, self.layer('side',self.source,0,0,960,540,True)]
 
+    def preview_layer(self, role='illustration'):
+        self.source = self.work/'red.png'
+        Image.new('RGB', (400,100), 'red').save(self.source)
+        return self.layer(role, self.source, 100, 200, 400, 100)
+
+    def test_overlay_frame_validation_and_detached_snapshot(self):
+        from production_approved_timeline import build_approved_timeline
+        timing = dict(fps=25, body_frames=10, body_offset_frames=0, total_frames=10)
+        def freeze(overlays):
+            return build_approved_timeline({'kept_spans':[]}, version=1, audio_plan=timing,
+                                           encoder={}, objects=[], transition_overlays=overlays)
+        row = dict(start_frame=0, end_frame=1, in_frame=0, out_frame=1, path='test.png')
+        snapshot = freeze(iter([row]))
+        self.assertEqual(snapshot['transition_overlays'], [row])
+        self.assertEqual(snapshot['known_differences'], [])
+        for key, value in [('start_frame',False), ('end_frame',True), ('in_frame',False),
+                           ('out_frame',True), ('frames',True), ('frames',1.0), ('frames',2),
+                           ('start_frame',-1), ('end_frame',0), ('end_frame',11), ('in_frame',-1),
+                           ('out_frame',2), ('path',' '), ('path',None)]:
+            with self.subTest(key=key,value=value), self.assertRaises(ValueError):
+                freeze([dict(row, **{key:value})])
+        row['path'] = 'changed.png'
+        self.assertEqual(snapshot['transition_overlays'][0]['path'], 'test.png')
+
+    def test_top_track_alpha_continuity_peak_and_missing_overlay(self):
+        from atomic_json import read
+        from production_offline_movie import _transition_overlay_samples, verify_offline_movie
+
+        self.source = self.background
+        second = self.work/'green.png'
+        Image.new('RGB',(1920,1080),(0,120,0)).save(second)
+        lesson = self.lesson([self.bg], [dict(self.bg,path=str(second))])
+        # Outside the source in/out there are brighter frames. Inside, the unique
+        # peak is the first frame of S1, between two different opaque colours.
+        for i, color in enumerate(['white', None, 'red', 'yellow', 'magenta', 'cyan', 'red', None, 'white']):
+            art = Image.new('RGBA',(160,90))
+            if color:
+                w = 160 if i in (0,8) else 120 if i == 4 else 80
+                art.paste(color,(80-w//2,0,80+w//2,90))
+            art.save(self.work/f'frame{i}.png')
+        row = {'name':'layout', 'id':'top', 'production_transition':True, 'fileId':'asset',
+               'start':22, 'end':29, 'in':1, 'out':8}
+        for codec, ext, options in [('qtrle','mov',['-pix_fmt','argb']),
+                                    ('prores_ks','mov',['-profile:v','4','-pix_fmt','yuva444p10le']),
+                                    ('libvpx-vp9','webm',['-pix_fmt','yuva420p','-lossless','1','-g','30'])]:
+            with self.subTest(codec=codec):
+                source = self.work/f'{codec}.{ext}'
+                self.ffmpeg('-framerate',25,'-i',self.work/'frame%d.png','-c:v',codec,*options,source)
+                timeline = dict(files=[dict(id='asset',path=str(source))],
+                                video=[dict(clips=[dict(row,enabled=False),row])])
+                movie = self.render(lesson, timeline)
+                approved = read(self.work/'课节-V1-已批准时间线.json')
+                self.assertEqual(approved['transition_overlays'], [dict(name='layout',clip_id='top',
+                    path=str(source),sha256=sha(source),start_frame=22,end_frame=29,
+                    in_frame=1,out_frame=8,frames=7,motion_asset=True)])
+                self.assertEqual(approved['known_differences'], [])
+                self.assertTrue(self.report['checks']['transition_overlays'])
+                sample, = self.report['transition_overlay_samples']
+                self.assertTrue(sample['passed'])
+                self.assertEqual(sample['peak_frame'], 25)
+                self.assertAlmostEqual(sample['peak_alpha_coverage'], .75, delta=.02)
+                self.assertLess(sample['opaque_pixel_diff'], 10)
+                if codec != 'qtrle':
+                    self.assertEqual(self.report['cache_stats']['segment_hits'], 2)
+                    self.assertEqual(self.report['cache_stats']['segment_misses'], 2)
+                for frame, expected in [(22,(0,0,128)), (24,(255,255,0)), (25,(255,0,255)),
+                                        (26,(0,255,255)), (28,(0,120,0))]:
+                    for actual, target in zip(self.pixel(movie,frame,960,540), expected):
+                        self.assertAlmostEqual(actual,target,delta=10,msg=(codec,frame))
+                self.assertGreater(self.pixel(movie,24,50,540)[2], 110)
+                self.assertGreater(self.pixel(movie,25,50,540)[1], 105)
+        plain = self.render(lesson, dict(timeline, transition_overlays=[]))
+        self.assertTrue(self.report['checks']['transition_overlays'])
+        self.assertEqual(self.report['transition_overlay_samples'], [])
+        missing, = _transition_overlay_samples(plain, 25, approved)
+        self.assertFalse(missing['passed'])
+        self.assertGreater(missing['opaque_pixel_diff'], 100)
+        with self.assertRaisesRegex(ValueError, '顶轨转场素材'):
+            verify_offline_movie(plain, 25, 50, timeline=approved)
+        self.assertFalse(read(self.work/'课节-V1-成片回读.json')['checks']['transition_overlays'])
+
+    def test_still_overlay_is_centered_and_visibility_uses_uncovered_frame(self):
+        layers = self.side_scene()
+        source = self.work/'square.png'
+        Image.new('RGBA',(90,90),'lime').save(source)
+        overlay = dict(name='square',clip_id='png',path=str(source),start_frame=5,end_frame=20,
+                       in_frame=0,out_frame=15,motion_asset=False)
+        movie = self.render(self.lesson(layers),dict(transition_overlays=[overlay]))
+        self.assertGreater(self.pixel(movie,19,960,540)[1], 220)
+        self.assertGreater(self.pixel(movie,19,200,200)[0], 220)
+        self.assertLess(self.pixel(movie,20,960,540)[1], 20)
+        self.assertTrue(self.report['checks']['transition_overlays'])
+        self.assertNotIn(round(self.report['keyframe_samples'][0]['at_seconds']*25), range(5,20))
+
+    def test_dissolve_progress_survives_window_split_and_tail(self):
+        from atomic_json import read
+        from production_offline_movie import _transition_samples
+        layer = dict(self.preview_layer(), reveal_at=.48)
+        split = dict(layer, id='other', x=800, reveal_at=.28)
+        effect = dict(scene_id='S0', layer_id=layer['id'], clip_id='clip',
+                      match_name='Cross Dissolve', category='builtin', frames=10)
+        timeline = dict(layer_windows=[dict(scene_id='S0', layer_id=layer['id'], clip_id='clip',
+                                             start_frame=2, end_frame=25)],
+                        transitions=[dict(effect, edge='head', start_frame=2, end_frame=12),
+                                     dict(effect, edge='tail', start_frame=15, end_frame=25)])
+        lesson = self.lesson([self.bg, layer, split])
+        movie = self.render(lesson, timeline)
+        self.assertEqual(self.report['known_differences'], [])
+        self.assertTrue(self.report['checks']['transitions'])
+        self.assertTrue(self.report['transition_samples'][0]['passed'])
+        approved = read(self.work/'课节-V1-已批准时间线.json')
+        self.assertEqual(approved['transitions'], timeline['transitions'])
+        self.assertEqual(approved['objects'][1]['start_frame'], 2)
+        for frame, expected in [(2,0),(6,102),(7,128),(11,230),(12,255),(15,255),(20,128),(24,26)]:
+            self.assertAlmostEqual(self.pixel(movie,frame,250,250)[0], expected, delta=8)
+        cut = self.render(lesson, dict(layer_windows=[dict(timeline['layer_windows'][0], start_frame=7)]))
+        self.assertFalse(next(_transition_samples(cut, 25, approved, lesson))['passed'])
+
+    def test_dip_to_black_preserves_alpha_and_progress_across_split(self):
+        layer = self.preview_layer()
+        other = dict(layer, id='other', x=800, reveal_at=.2)
+        row = dict(scene_id='S0', layer_id=layer['id'], match_name='AE.ADBE Dip to Black',
+                   category='builtin', frames=10)
+        movie = self.render(self.lesson([self.bg,layer,other]), dict(transitions=[
+            dict(row,edge='head',start_frame=0,end_frame=10),
+            dict(row,edge='tail',start_frame=15,end_frame=25)]))
+        for frame, expected in [(0,0),(5,128),(9,230),(15,255),(20,128),(24,26)]:
+            red, _, blue = self.pixel(movie,frame,200,250)
+            self.assertAlmostEqual(red, expected, delta=8)
+            self.assertLess(blue, 8)
+
+    def test_directional_wipe_on_continuous_side_and_differences(self):
+        layers = self.side_scene()
+        effect = dict(scene_id='board', layer_id='board:side', board_role='side', edge='head',
+                      match_name='AE.AE_Impact_Plateau_Wipe', category='third_party',
+                      start_frame=0, end_frame=21, frames=21)
+        movie = self.render(self.lesson(layers), dict(transitions=[effect]))
+        self.assertEqual(self.report['delivery_role'], 'offline_preview')
+        self.assertEqual(self.report['known_differences'], [dict(kind='transition',
+            match_name=effect['match_name'], category='third_party', count=1, scenes=['board'],
+            approximation='directional_soft_wipe_fade', preview_only=True, host_authoritative=True,
+            note='离线预览使用平滑方向擦除与渐隐近似，最终效果以 Premiere 宿主渲染为准')])
+        self.assertTrue(self.report['transition_samples'][0]['passed'])
+        self.assertGreaterEqual(self.report['keyframe_samples'][0]['at_seconds'], 21/25)
+        self.assertLess(self.pixel(movie,0,100,100)[0], 10)
+        self.assertAlmostEqual(self.pixel(movie,10,100,100)[0], 128, delta=8)
+        self.assertLess(self.pixel(movie,10,800,100)[0], 10)
+        self.assertGreater(self.pixel(movie,20,800,100)[0], 240)
+
+    def test_namebar_position_scale_and_opacity_keyframes(self):
+        from atomic_json import read
+        bar = self.preview_layer('namebar')
+        def curve(name, key, a, b):
+            return dict(scene_id='S0', layer_id='namebar', edge='head', parameter_id=key,
+                        match_name='AE.ADBE '+name, start_frame=0, end_frame=20,
+                        keyframes=[dict(frame=0,value=a),dict(frame=20,value=b)])
+        curves = [curve('Opacity','1',0,100), curve('Motion','1',[0,0],[.2,0]),
+                  curve('Graphic Group','2',50,100)]
+        movie = self.render(self.lesson([self.bg,bar]), dict(animations=curves))
+        approved = read(self.work/'课节-V1-已批准时间线.json')
+        self.assertEqual(approved['animations'],curves)
+        self.assertLess(self.pixel(movie,0,300,250)[0],10)
+        self.assertLess(self.pixel(movie,10,310,250)[0],10)
+        self.assertAlmostEqual(self.pixel(movie,10,490,250)[0],128,delta=8)
+        self.assertGreater(self.pixel(movie,19,750,250)[0],225)
+        self.assertGreater(self.pixel(movie,23,750,250)[0],240)
+
     def test_t01_side_between_opaque_background_text_and_person(self):
         layers = self.side_scene()
         person = dict(id='person',kind='person',x=0,y=0,w=320,h=180,

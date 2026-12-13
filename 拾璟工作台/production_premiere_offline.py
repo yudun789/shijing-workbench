@@ -9,6 +9,7 @@ from xml.etree import ElementTree as ET
 
 from production_premiere_layers import CHAIN, CLIP_ITEMS, SECOND, Graphics, frame_ticks, index, read_project, ref, resolve_project_fps, validate_fps, write_project
 from production_premiere_masks import OPACITY, add_mask
+from production_approved_timeline import summarize_known_differences, transition_category, transition_overlay
 
 
 ULTRA_KEY = 'AE.ADBE Ultra Key'
@@ -838,6 +839,44 @@ def verify_native_timeline(path,timeline):
     return result
 
 
+def extract_transition_overlays(final_root, final_objects, timeline, fps):
+    """Bind packaging clips to the final XML after graphics and effects have been written."""
+    from functools import lru_cache
+    from production_media import sha
+    from production_premiere_layers import main_video_tracks
+
+    step = frame_ticks(fps)
+    files = {entry['id']: Path(entry['path']) for entry in timeline['files']}
+    fingerprint = lru_cache(maxsize=None)(sha)
+    overlays = []
+    tracks = main_video_tracks(final_root, final_objects, timeline)
+    for track, authored in zip(tracks, timeline['video'], strict=True):
+        for link, row in zip(track.findall(CLIP_ITEMS), authored['clips'], strict=True):
+            if row.get('production_transition') is not True or not row.get('enabled', True):
+                continue
+            try:
+                node = final_objects[ref(link)]
+                item = node.find('ClipTrackItem')
+                if (node.tag != 'VideoClipTrackItem' or not node.get('ObjectID')
+                        or item.findtext('IsMuted') == 'true' or item.findtext('TrackItem/Enabled') == 'false'):
+                    raise ValueError('转场素材未绑定到启用的视频片段')
+                sub = final_objects[ref(item.find('SubClip'))]
+                clip = final_objects[ref(sub.find('Clip'))].find('Clip')
+                ticks = (item.findtext('TrackItem/Start'), item.findtext('TrackItem/End'),
+                         clip.findtext('InPoint'), clip.findtext('OutPoint'))
+                if tuple(map(int, ticks)) != tuple(row[k]*step for k in ('start', 'end', 'in', 'out')):
+                    raise ValueError('转场素材起止帧或源入出点偏移')
+                source = final_objects[ref(clip.find('Source'))]
+                media = final_objects[ref(source.find('MediaSource/Media'))]
+                path = files[row['fileId']].resolve()
+                if not path.is_file() or Path(media.findtext('FilePath')).resolve() != path:
+                    raise ValueError('转场素材文件缺失或媒体路径不一致')
+                overlays.append(transition_overlay(row, node.get('ObjectID'), path, fingerprint(path)))
+            except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
+                raise ValueError(f"转场素材「{row.get('name')}」回读失败：{exc}") from exc
+    return sorted(overlays, key=lambda row: row['start_frame'])
+
+
 def extract_project_dependencies(final_root, report, cases):
     """Count written XML objects once, enriching them with case and scene evidence."""
     intrinsic = {'AE.ADBE Motion', 'AE.ADBE Opacity', 'AE.ADBE Volume', 'ADBE Volume',
@@ -879,6 +918,8 @@ def extract_project_dependencies(final_root, report, cases):
     grouped = {}
     def dependency(kind, name, source):
         category = 'builtin' if name in builtins or name in intrinsic else 'third_party'
+        if kind == 'transition':
+            category = transition_category(name)
         return grouped.setdefault((kind, name), {
             'kind': kind, 'match_name': name, 'category': category, 'source': source,
             'count': 0, 'scenes': set(), 'requires_host_check': category == 'third_party'})
@@ -1093,7 +1134,14 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None,fps_confirme
     requirements=extract_project_dependencies(final_root,report,cases)
     report_path=work/f'课节-V{version}-工程回读.json'
     keying=sampled_keying or lesson.get('keying') or project.get('keying') or {}
-    report.update(fps_confirmed=True,movie_inputs={'folder':str(folder),'timeline':timeline,'keying':keying})
+    transitions=report['timeline_transitions']
+    animations=report['timeline_animations']
+    transition_overlays=extract_transition_overlays(final_root,final_objects,timeline,target_fps)
+    report['transition_overlays']=transition_overlays
+    preview=dict(timeline,transitions=transitions,animations=animations,layer_windows=report['layer_windows'],
+                 transition_overlays=transition_overlays,
+                 known_differences=summarize_known_differences(transitions,animations))
+    report.update(fps_confirmed=True,movie_inputs={'folder':str(folder),'timeline':preview,'keying':keying})
     write(report_path,report)
     pending.replace(filename)
     verified_at=now()
@@ -1151,6 +1199,9 @@ def _render_delivery(service,project,lesson,artifact,inputs,work,progress,*,requ
             register(artifact)
 
     def freeze(snapshot):
+        for field in ('transitions','animations','known_differences','layer_windows','transition_overlays'):
+            if field in inputs['timeline'] and snapshot[field]!=inputs['timeline'][field]:
+                raise ValueError('离线预览与工程回读不一致：'+field)
         path=work/f'课节-V{version}-已批准时间线.json'
         record=artifact.get('approved_timeline')
         if record:
@@ -1195,6 +1246,8 @@ def _render_delivery(service,project,lesson,artifact,inputs,work,progress,*,requ
         raise
     stages['movie_rendered']={'status':'passed','at':now()}
     stages['movie_verified']={'status':'passed','at':now()}
+    movie.update(delivery_role='offline_preview',
+                 known_differences=inputs['timeline'].get('known_differences',movie.get('known_differences',[])))
     artifact.update(movie=movie,delivery_status='ready_for_host_review')
 
 

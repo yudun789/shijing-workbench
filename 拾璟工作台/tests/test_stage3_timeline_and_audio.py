@@ -27,6 +27,55 @@ def quiet(*args):
     pass
 
 
+class ApprovedEffectsTests(unittest.TestCase):
+    def test_frame_validation_and_grouped_differences(self):
+        from production_approved_timeline import build_approved_timeline, summarize_known_differences
+        timing = dict(fps=30, body_offset_frames=0, total_frames=60, body_frames=60)
+        row = dict(scene_id='B', layer_id=1, match_name='Custom Wipe', category='third_party',
+                   edge='head', start_frame=3, end_frame=15, frames=12)
+        def snapshot(**kwargs):
+            return build_approved_timeline({'kept_spans':[]}, version=1, audio_plan=timing,
+                                           encoder={}, objects=[], **kwargs)
+        approved = snapshot(transitions=[row,dict(row,scene_id='A'),row])
+        diff, = approved['known_differences']
+        self.assertEqual((diff['count'],diff['scenes']),(3,['A','B']))
+        for change in [dict(start_frame=-1), dict(start_frame=True), dict(end_frame=3),
+                       dict(frames=11), dict(end_frame=61,frames=58), dict(start_frame=3.0)]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                snapshot(transitions=[dict(row,**change)])
+        curve = dict(row,match_name='AE.ADBE Motion',category='builtin',parameter_id='99',
+                     keyframes=[dict(frame=3,value=1),dict(frame=15,value=2)])
+        self.assertEqual(summarize_known_differences([], [curve])[0]['approximation'], 'static_parameter')
+        with self.assertRaises(ValueError):
+            snapshot(animations=[dict(curve,keyframes=list(reversed(curve['keyframes'])))])
+
+    def test_segment_cache_uses_local_effects_only(self):
+        from production_offline_movie import _render_segment
+        from unittest.mock import Mock
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            cache = Mock()
+            layer = dict(id='image',kind='image',path='test.png')
+            row = dict(scene_id='A',layer_id='image',start_frame=0,end_frame=10)
+            def key(effect):
+                _render_segment([(layer,0,30)],None,None,folder,folder,1,0,10,0,'A',
+                                dict(transitions=[effect]),{},30,cache=cache)
+                return cache.get.call_args.args[1]
+            self.assertEqual(key(dict(row,scene_id='B')),key(dict(row,start_frame=10,end_frame=20)))
+            self.assertNotEqual(key(row),key(dict(row,end_frame=9)))
+
+    def test_preview_controls_and_syntax(self):
+        import subprocess
+        js = Path(__file__).resolve().parents[1]/'web'/'production.js'
+        import shutil
+        node = shutil.which('node') or 'C:/Program Files/nodejs/node.exe'
+        subprocess.run([node,'--check',str(js)],check=True)
+        source = js.read_text(encoding='utf-8')
+        for marker in ('离线预览成片','正式交付以 Premiere 宿主渲染为准','known_differences',
+                       '编码器已自动回退','fallback_reason','approved_timeline?.path_url','下载已批准时间线'):
+            self.assertIn(marker,source)
+
+
 class RegistryTests(unittest.TestCase):
     def test_t16_design_and_native_bitmap_report(self):
         from test_premiere_fps import PremiereFpsTests

@@ -50,10 +50,14 @@ V2 任务书 §11 共 9 项，当前进度约 75%：
 - **2026-12-12 阶段一（交付纠错与审核证据闭环）完成并经实机核对通过**：
   - 修复 7 项通用逻辑缺陷（`BUG-01, BUG-02, BUG-03, BUG-05, BUG-07, BUG-08, BUG-09`）：离线成片按原始图层顺序连续合批解决动态侧板被全屏背景遮挡；审核视觉证据按 `(scene_id, layer_id, sha256, geometry, timing)` 强绑定并兼容旧回执、支持人工确认留痕；动态素材按分镜/图层/帧区间精确匹配避免跨幕人名条串位；循环底板按全局帧时钟连续衔接；新增独立成片回读报告 `课节-V{n}-成片回读.json`（含编码、帧率、帧数、响度、黑屏与侧板/人名条抽帧核验）；从最终 `.prproj` XML 完整提取实际依赖并排除转场内部子滤镜重复计数；宿主预览强制校验项目/工程目录归属、不可冒充离线成片与有效声音。
   - 在 8-4 只读隔离副本完成全链路逻辑复核（不改生产库与 V1/V2/V3，8-4 仅作流程测试课），经 Harris 在 Premiere 26.0 实机核对隔离副本 `课节-V4.prproj` 通过。
-- **2026-12-12 阶段二（成果保护、并发可控与结项兼容）代码合并完成（待浏览器清单核对）**：
+- **2026-12-12 阶段二（成果保护、并发可控与结项兼容）完成并经浏览器实机核对通过**（`main` `01af79d`）：
   - 修复 10 项通用逻辑缺陷（批次 2A：`BUG-13, 14, 16, 17, 18, 19, 23`；批次 2B：`BUG-10, 06` 及末尾前置 `BUG-26`）：单幕退改改以当前 `project.json` 实时状态为基准并锁内校验非目标幕签名零漂移；编辑/撤销/恢复历史/审核复用完整本地确定性检查；任务状态机引入 `run_id / state_version / cancelling` 与提交前锁内复核；粗剪按 `(input_version, rough_signature)` 去重并在旧任务退出时自动补齐最新版本试听/视频；批量删剪区分新增/启用/合并/跳过、返回结构化回执支持整批撤销及 100 段合并上限预检；换收音或调偏移保留文档解析缓存、清空旧差异并在新转写后重算；出工程前强制当次帧率确认卡冻结 `fps / fps_confirmed / target_version` 至全链路回读；工程与成片分阶段登记并在成片失败时支持沿用原 `Vn` 与原 `.prproj` 仅重试成片（不跳号、不改 `project_sha256`）；新增统一交付读取适配器 `resolve_delivery()` 兼容旧版 `premiere_video` 与新版 `premiere_project` 五态判定并贯通结项与模板提炼。
-  - 在 8-4 只读隔离副本完成 2A + 2B 真实产物实测（不改生产库与 V1/V2/V3，8-4 仅作流程测试课、不结项）；同步至运行目录后待 Harris 按清单完成浏览器核对（帧率确认卡、批量删剪回执与重试入口）。
-- **全量测试**：721 项，720 通过，1 项按批准跳过（`test_reference_case_replay_is_calibration_not_accuracy_claim`，历史校准夹具已退役）。
+  - 在 8-4 只读隔离副本完成 2A + 2B 真实产物实测（不改生产库与 V1/V2/V3，8-4 仅作流程测试课、不结项），同步运行目录后经 Harris 浏览器核对清单通过（帧率确认卡、批量删剪回执、成片重试入口）。
+- **2026-12-13 阶段三（统一已批准时间线、音频规划、缓存提速与转场消费）完成并经 Premiere 实机核对通过**：
+  - 批次 3A（`BUG-12, BUG-11` + §7.5/§7.6）：新增共享素材注册表 `production_asset_registry.py` 统一教学/包装角色校验与 PR 位图白名单；新增共享整数帧音频规划 `AudioPlan`（`production_approved_timeline.py`，统一 `round((source_start + av_offset) * fps)`、默认 `music_scope='body'` 可配 `'full'`、关闭 `amix` 归一化 `normalize=0`）；冻结归档 `课节-V{n}-已批准时间线.json`；新增原子 `RenderCache`（8-4 隔离热渲染提速 1.69×）与 1 帧 NVENC 探针（不可用自动回退 `libx264` 并记入 `encoder / fallback_reason`）。
+  - 批次 3B + `transition_overlays` 补齐（`BUG-04`）：将 PR 实写元素转场、关键帧与顶轨大版式转场素材（`production_transition: True`）均从最终 `.prproj` XML 1:1 回读写入 `ApprovedTimeline`；离线 MP4 顶层原样合成带 Alpha 透明通道的转场素材（跨幕连续不断裂，0 差异不入 `known_differences`，峰值帧像素核验通过）、精准复现内置转场（`Cross Dissolve` / `Dip to Black`）、平滑近似第三方插件转场（`AE.AE_Impact_Plateau_Wipe` 并在 `known_differences` 与前端显式标注，标 `delivery_role: "offline_preview"`，正式交付仍以 Premiere 宿主渲染为准）。PR V22 时长保持 90 帧不变，样品 1 秒变速节奏学习列入后续排期。
+  - 在 8-4 只读隔离副本验证 8/8 顶轨转场素材 1:1（峰值帧误差 3.40/255）与 150/150 元素转场 1:1，经 Harris 在 Premiere 26.0 对照三处时码区间通过。
+- **全量测试**：740 项，739 通过，1 项按批准跳过（`test_reference_case_replay_is_calibration_not_accuracy_claim`，历史校准夹具已退役）。
 - **6.6 V4**：按确认的 30 fps 离线生成，`课节-V4.prproj` SHA-256 `d8661918…`；三序列回读 30 fps；蒙版圆形/圆角/方形 4/8/4 点，声明与实长 121/233/121 字节一致，路径指纹与 V3 一致；Harris 已在 Premiere 人工核对通过（裁切、字体显示、媒体链接、有声导出）。
 
 **待办**：
@@ -74,7 +78,7 @@ V2 任务书 §11 共 9 项，当前进度约 75%：
 
 ## 5. 运行与测试命令
 
-- **全量测试**（工作台目录下）：`python -B -m unittest discover -s tests -v`（当前 721 项：720 通过，1 项跳过）。
+- **全量测试**（工作台目录下）：`python -B -m unittest discover -s tests -v`（当前 740 项：739 通过，1 项跳过）。
 - **离线生成**：本机后台生成 `.prproj`，不需要 Premiere 打开、不走 PPMCP。
 - **人工验收**：Harris 在 Premiere（26.0）里打开工程，核对媒体链接、插件/效果、轮廓与裁切、图层可编辑性，导出一段有声预览。
 - **每步规矩**：先交实施方案（范围、改动文件、数据结构、证据、自测计划）经 Harris 确认后再动手；交付报告 + 证据包后停下等审核；测试不许改断言凑绿；缺失就写缺失，标 `source: fallback`，不许写回观测或基线。

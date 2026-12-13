@@ -321,12 +321,199 @@ class PremiereAgentFlowTests(unittest.TestCase):
         component_id = root.find('VideoTransitionTrackItem/VideoFilterComponent').get('ObjectRef')
         self.assertEqual(root.findtext(f"VideoFilterComponent[@ObjectID='{component_id}']/MatchName"),name)
         report = read(artifact['structure_report']['path'])
+        transition_row, = report['timeline_transitions']
+        self.assertEqual(transition_row['source'], 'animation_case')
+        self.assertEqual(transition_row['transition_id'], root.find('VideoTransitionTrackItem').get('ObjectID'))
+        self.assertEqual((transition_row['start_frame'],transition_row['end_frame']), (0,25))
         self.assertEqual(artifact['project_dependencies'],report['project_dependencies'])
         for rows in (artifact['project_dependencies'], artifact['host_review']['dependencies']):
             self.assertEqual([d['kind'] for d in rows if d['match_name']==name], ['transition'])
         row = next(d for d in artifact['host_review']['dependencies'] if d['match_name']==name)
         self.assertEqual((row['kind'],row['category'],row['status']),('transition','third_party','unknown'))
         self.assertEqual((row['count'],row['scenes']),(1,['A']))
+
+    def test_namebar_xml_media_ticks_become_global_animation_frames(self):
+        from atomic_json import read
+        from test_namebar_rules import NamebarRulesTests, build_sample_project_with_namebar, AssetImports
+        case = NamebarRulesTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        donor = build_sample_project_with_namebar(case.root/'curves.prproj', motion_mode='keyframes')
+        project = case._make_project(donor)
+        uploads = AssetImports(case.service)
+        data = case.teacher_bar_a.read_bytes()
+        token = uploads.start(dict(project_id=project['id'], lesson_id='lesson', role='teacher_namebar',
+                                   files=[dict(name=case.teacher_bar_a.name,size=len(data))]))['upload_id']
+        uploads.chunk(token,0,0,data)
+        self.assertTrue(uploads.finish(token)['associated'])
+        layers = [dict(kind='image',source='background',x=0,y=0,w=1920,h=1080),
+                  dict(kind='person',x=0,y=0,w=1920,h=1080),
+                  dict(kind='image',source='teacher_namebar',namebar_role='bar',x=180,y=804,w=600,h=120)]
+        artifact, _ = case._run_design_and_offline(case.store.load(project['id']),'lesson',layers,'curve-test')
+        snapshot = read(artifact['approved_timeline']['path'])
+        self.assertEqual(snapshot['animations'],read(artifact['structure_report']['path'])['timeline_animations'])
+        self.assertEqual([(r['match_name'],r['edge'],[(k['frame'],k['value']) for k in r['keyframes']])
+                          for r in snapshot['animations']],
+                         [('AE.ADBE Opacity','head',[(180,0),(190,100)]),
+                          ('AE.ADBE Opacity','tail',[(290,100),(300,0)])])
+
+    def test_pr_effect_windows_match_frozen_xml_and_retry(self):
+        from atomic_json import read
+        from production_premiere_layers import frame_ticks, read_project
+        from test_premiere_fps import PremiereFpsTests, clip
+
+        case = PremiereFpsTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        service, pid, lid = case.delivery_service()
+        timeline = case.timeline(25)
+        timeline['video'].append(dict(name='art',clips=[dict(clip('still',0,50),scene_id='A',layer_id=1)]))
+        donors, edges = {}, {}
+        for i, (edge, name) in enumerate([('head','Cross Dissolve'),('tail','AE.AE_Impact_Plateau_Wipe')]):
+            node = ElementTree.fromstring(f"""<VideoTransitionTrackItem ObjectID="{i+1}">
+                <TransitionTrackItem><TrackItem><Start>0</Start><End>1</End></TrackItem>
+                <Alignment>0</Alignment><MatchName>{name}</MatchName></TransitionTrackItem>
+                </VideoTransitionTrackItem>""")
+            donors[str(i+1)] = node
+            edges['picture',edge] = (node,10)
+        service.queue(pid,lid,'premiere_produce',dict(fps=25,fps_confirmed=True))
+        with patch('production_premiere.build_timeline',return_value=(case.folder,timeline)), \
+             patch('production_premiere_layers.sample_motion',return_value=(donors,edges,[])), \
+             patch('production_premiere_layers.cue_layers',return_value={'A':{1:(15,'explicit')}}), \
+             patch('production_offline_movie._encode', side_effect=RuntimeError('编码故障注入')):
+            service._loop()
+        def artifact():
+            return service.store.load(pid)['lessons'][0]['artifacts'][0]
+        failed = artifact()
+        self.assertEqual(failed['delivery_status'],'movie_failed')
+        snapshot = read(failed['approved_timeline']['path'])
+        report = read(failed['structure_report']['path'])
+        self.assertEqual(snapshot['layer_windows'][0]['start_frame'],5)
+        self.assertEqual(snapshot['transitions'],report['timeline_transitions'])
+        root = read_project(failed['path'])
+        xml = root.findall('VideoTransitionTrackItem')
+        self.assertEqual(len(xml),2)
+        step = frame_ticks(25)
+        self.assertCountEqual([(node.get('ObjectID'),node.findtext('.//MatchName'),
+                                int(node.findtext('TransitionTrackItem/TrackItem/Start','0')),
+                                int(node.findtext('TransitionTrackItem/TrackItem/End'))) for node in xml],
+                              [(t['transition_id'],t['match_name'],t['start_frame']*step,t['end_frame']*step)
+                               for t in snapshot['transitions']])
+        service.queue(pid,lid,'premiere_movie_retry',dict(artifact_id=failed['id'],project_sha256=failed['project_sha256']))
+        service._loop()
+        done = artifact()
+        self.assertEqual(done['delivery_status'],'ready_for_host_review',done['delivery_stages'])
+        self.assertEqual(done['approved_timeline'],failed['approved_timeline'])
+        self.assertEqual(done['movie']['known_differences'],snapshot['known_differences'])
+        self.assertEqual(done['movie']['delivery_role'],'offline_preview')
+        samples = read(done['movie']['report']['path'])['transition_samples']
+        self.assertEqual({s['category'] for s in samples if s['passed']},{'builtin','third_party'})
+
+    def test_top_track_transition_survives_project_readback_and_movie_retry(self):
+        from atomic_json import read
+        from production_media import sha
+        from production_offline_movie import _rgb_frame
+        from production_premiere import build_timeline
+        from production_premiere_layers import (CLIP_ITEMS, frame_ticks, index, main_video_tracks,
+                                                read_project, ref, write_project)
+        from production_premiere_offline import extract_transition_overlays
+        from production_store import current_design_signature, scene_signature
+        from test_premiere_fps import PremiereFpsTests
+
+        case = PremiereFpsTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        # This synthetic donor needs both an alpha movie and an alpha board.
+        donor = read_project(case.donor)
+        donor.find("Media[FilePath='alpha.png']/FilePath").text = 'alpha.mov'
+        still = donor.find("Media[FilePath='still.png']/VideoStream")
+        index(donor)[ref(still)].find('AlphaType').text = '1'
+        write_project(case.donor, donor)
+        service, pid, lid = case.delivery_service()
+        stinger = case.folder/'侧板.mov'
+        run([MEDIA_BIN/'ffmpeg.exe','-v','error','-f','lavfi','-i',
+             'color=lime:s=160x90:r=25,format=rgba,fade=in:0:5:alpha=1,fade=out:5:4:alpha=1',
+             '-frames:v',10,'-c:v','qtrle','-pix_fmt','argb',stinger])
+        project = service.store.load(pid)
+        project['background_variants'] = {'transition':[dict(path=str(stinger),fingerprint=fingerprint(stinger))]}
+        project['shared'].update({role:dict(path=str(case.movie)) for role in ('intro','outro')})
+        lesson = project['lessons'][0]
+        lesson['scenes'] = []
+        for i, role in enumerate(('full','side')):
+            layer = dict(id=1,kind='image',source=role,path=str(case.still),fingerprint=fingerprint(case.still),
+                         x=0,y=0,w=1920 if not i else 960,h=1080,opacity=1)
+            scene = dict(id=role,plan=dict(mode='layered',visual_mode=role,layers=[layer],
+                                          scene=dict(start=i,end=i+1,title=role)))
+            scene['approval'] = scene_signature(scene)
+            lesson['scenes'].append(scene)
+        lesson['design_approval'] = {'signature':current_design_signature(lesson)}
+        service.store.save(project,'layout change')
+
+        def artifact():
+            result, = service.store.load(pid)['lessons'][0]['artifacts']
+            return result
+
+        job = service.queue(pid,lid,'premiere_produce',dict(fps=25,fps_confirmed=True))
+        with patch('production_premiere.build_timeline',build_timeline), \
+             patch('production_offline_movie._encode',side_effect=RuntimeError('编码故障注入')):
+            service._loop()
+        self.assertIn('编码故障注入',read(service.jobdir/(job['id']+'.json'))['error'])
+        failed = artifact()
+        self.assertEqual(failed['delivery_status'],'movie_failed')
+        snapshot = read(failed['approved_timeline']['path'])
+        report = read(failed['structure_report']['path'])
+        timeline = report['movie_inputs']['timeline']
+        self.assertEqual(timeline['video'][-1]['name'],'出片转场素材')
+        self.assertEqual(snapshot['transition_overlays'],report['transition_overlays'])
+        self.assertEqual(snapshot['transition_overlays'],timeline['transition_overlays'])
+        overlay, = snapshot['transition_overlays']
+        self.assertEqual(snapshot['known_differences'],[])
+        root = read_project(failed['path'])
+        objects = index(root)
+        link, = main_video_tracks(root,objects,timeline)[-1].findall(CLIP_ITEMS)
+        node = objects[ref(link)]
+        self.assertEqual(node.tag,'VideoClipTrackItem')
+        self.assertEqual(node.get('ObjectID'),overlay['clip_id'])
+        item = node.find('ClipTrackItem')
+        sub = objects[ref(item.find('SubClip'))]
+        clip = objects[ref(sub.find('Clip'))].find('Clip')
+        ticks = [item.findtext('TrackItem/Start'),item.findtext('TrackItem/End'),
+                 clip.findtext('InPoint'),clip.findtext('OutPoint')]
+        step = frame_ticks(25)
+        self.assertEqual(list(map(int,ticks)),[overlay[k]*step for k in
+                         ('start_frame','end_frame','in_frame','out_frame')])
+        cut = snapshot['body_offset_frames']+25
+        self.assertEqual((overlay['start_frame'],overlay['end_frame'],overlay['frames']),(cut-5,cut+5,10))
+        source = objects[ref(clip.find('Source'))]
+        media = objects[ref(source.find('MediaSource/Media'))]
+        self.assertEqual(media.findtext('FilePath'),overlay['path'])
+        self.assertEqual(sha(overlay['path']),overlay['sha256'])
+        for field, bad in [(clip.find('InPoint'),str(step)),(item.find('TrackItem/End'),str(step)),
+                           (media.find('FilePath'),str(case.movie))]:
+            original = field.text
+            field.text = bad
+            with self.assertRaisesRegex(ValueError,'转场素材'):
+                extract_transition_overlays(root,objects,timeline,25)
+            field.text = original
+
+        options = dict(artifact_id=failed['id'],project_sha256=failed['project_sha256'])
+        service.queue(pid,lid,'premiere_movie_retry',options)
+        with patch('production_offline_movie._transition_overlays',return_value=[]):
+            service._loop()
+        self.assertIn('工程回读不一致：transition_overlays',artifact()['delivery_stages']['movie_rendered']['error'])
+        service.queue(pid,lid,'premiere_movie_retry',options)
+        with patch('production_premiere_offline.NativeTimeline.write',side_effect=AssertionError('重写工程')):
+            service._loop()
+        done = artifact()
+        self.assertEqual(done['delivery_status'],'ready_for_host_review',done['delivery_stages'])
+        self.assertEqual(done['approved_timeline'],failed['approved_timeline'])
+        self.assertEqual(sha(done['path']),failed['project_sha256'])
+        receipt = read(done['movie']['report']['path'])
+        self.assertTrue(receipt['checks']['transition_overlays'])
+        sample, = receipt['transition_overlay_samples']
+        self.assertEqual((sample['clip_id'],sample['peak_frame']),(overlay['clip_id'],cut))
+        self.assertLess(sample['opaque_pixel_diff'],10)
+        self.assertGreater(_rgb_frame(done['movie']['path'],cut/25)[540,960,1],220)
 
     def test_t11_retry_rechecks_disk_bytes_after_queue(self):
         from atomic_json import read

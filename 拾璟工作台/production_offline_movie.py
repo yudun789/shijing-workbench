@@ -16,7 +16,9 @@ from PIL import Image
 from core import MEDIA_BIN
 from decision_engine import digest
 from production_media import probe, run, sha
-from production_approved_timeline import RENDERER_VERSION, build_approved_timeline, build_audio_plan
+from production_approved_timeline import (DIPS, RENDERER_VERSION, animation_parameter,
+    build_approved_timeline, build_audio_plan, summarize_known_differences, transition_category,
+    transition_overlay)
 from production_asset_registry import source_role
 from production_nle import presenter_spans
 from production_premiere_layers import cue_layers, validate_fps
@@ -79,7 +81,7 @@ def _encode(args, output, *, codec, audio=False, frames=None):
 
 
 def _layer_file(layer, folder, prepared):
-    key = digest({k: v for k, v in layer.items() if k not in {'id', 'url', 'decoration'}})[:20]
+    key = digest({k: v for k, v in layer.items() if k not in {'id', 'url', 'decoration', '_clip_id'}})[:20]
     cached = folder/'图层'/(key+'.png')
     # A clip may refer to a shared graphic or an intermediate canvas. Only
     # the layer-specific cache can substitute for a registered still image.
@@ -107,6 +109,13 @@ def _layer_image(layer, folder, prepared=None):
         return canvas
 
 
+def _targets(row, sid, layer):
+    if row.get('board_role') == 'side' or row['layer_id'] == 'board:side':
+        from production_premiere_timeline import board_role
+        return board_role(layer) == 'side'
+    return row['scene_id'] == sid and row['layer_id'] == layer['id']
+
+
 def _windows(project, lesson, scene, cues, fps, timeline):
 
     layers = scene['plan']['layers']
@@ -121,6 +130,14 @@ def _windows(project, lesson, scene, cues, fps, timeline):
     learned = (((project.get('shared') or {}).get('sample_project') or {}).get('namebar_reference') or {})
     result = []
     for layer in layers:
+        windows = [row for row in timeline.get('layer_windows', ())
+                   if row['start_frame'] < origin+duration and row['end_frame'] > origin
+                   and _targets(row, scene['id'], layer)]
+        if windows and layer['kind'] != 'person':
+            for row in windows:
+                result.append(({**layer, '_clip_id': row.get('clip_id')}, max(0, row['start_frame']-origin),
+                               min(duration, row['end_frame']-origin)))
+            continue
         if layer['kind'] == 'person':
             if layer.get('opacity', 1)>0:
                 result.append(({**layer, '_lesson': lesson}, 0, duration))
@@ -203,7 +220,7 @@ def _motion_feed(layer, motion, frames, fps):
     return [*args, '-i', path], ','.join(filters), position, 'eof_action=pass' if once else 'shortest=1'
 
 
-def _presenter_feed(args, graph, current, input_index, output_label, layer, source, keying,
+def _presenter_feed(args, graph, input_index, layer, source, keying,
                     scene_start, first, last, fps, work, index):
     from production_background_variants import keying_filters
 
@@ -225,7 +242,7 @@ def _presenter_feed(args, graph, current, input_index, output_label, layer, sour
             prepared = work/f'framed-{index:04d}.mov'
             _concat(framed, prepared, work)
         args += ['-i', prepared]
-        graph.append(f'[{current}][{input_index}:v]overlay=0:0:shortest=1[{output_label}]')
+        return f'{input_index}:v', '0:0'
     else:
         args += ['-i', source]
         if len(spans)>1:
@@ -242,17 +259,90 @@ def _presenter_feed(args, graph, current, input_index, output_label, layer, sour
         filters = ','.join(keying_filters(cfg))
         graph.append(f'[rough]{filters},scale={w}:{h}:force_original_aspect_ratio=decrease,'
                      f'format=rgba,colorchannelmixer=aa={float(layer.get("opacity",1))}[person]')
-        graph.append(f'[{current}][person]overlay=x={x}+({w}-overlay_w)/2:y={y}+({h}-overlay_h)/2:shortest=1[{output_label}]')
+        return 'person', f'x={x}+({w}-overlay_w)/2:y={y}+({h}-overlay_h)/2'
+
+
+def _effects(timeline, sid, layer, start, stop):
+    for field in ('transitions', 'animations'):
+        for row in timeline.get(field, ()):
+            if row['start_frame'] >= stop or row['end_frame'] <= start:
+                continue
+            if layer.get('_clip_id') and row.get('clip_id'):
+                if row['clip_id'] == layer['_clip_id']:
+                    yield row
+            elif _targets(row, sid, layer):
+                yield row
+
+
+def _transition_overlays(timeline):
+    if timeline.get('transition_overlays') is not None:
+        return timeline['transition_overlays']
+    files = {row['id']: Path(row['path']) for row in timeline.get('files', ())}
+    overlays = []
+    for track in timeline.get('video', ()):
+        for row in track.get('clips', ()):
+            if row.get('production_transition') is not True or not row.get('enabled', True):
+                continue
+            path = files.get(row['fileId'])
+            if not path or not path.is_file():
+                raise ValueError('转场素材文件缺失：'+row['name'])
+            overlays.append(transition_overlay(row, row.get('clip_id', row.get('id')), path, sha(path)))
+    return sorted(overlays, key=lambda row: row['start_frame'])
+
+
+def _overlapping_overlays(timeline, start, stop):
+    return sorted((o for o in timeline.get('transition_overlays', ())
+                   if o['start_frame'] < stop and o['end_frame'] > start),
+                  key=lambda o: o['start_frame'])
+
+
+def _overlay_feed(overlay, fps, source_frame, frames):
+    from production_namebars import input_args
+
+    path = Path(overlay['path'])
+    if overlay.get('motion_asset', True):
+        stream = next((s for s in probe(path)['streams'] if s['codec_type'] == 'video'), None)
+        if not stream:
+            raise ValueError(f'转场素材缺少视频轨：{path}')
+        args = input_args(path, stream['codec_name'])
+        # Cut on the sequence frame grid, including inter-frame WebM and nonzero source ins.
+        filters = (f'fps={fps},trim=start_frame={source_frame}:end_frame={source_frame+frames},'
+                   'setpts=PTS-STARTPTS,')
+    else:
+        args = ['-loop', '1', '-framerate', str(fps), '-i', path]
+        filters = ''
+    return args, filters+'scale=1920:1080:force_original_aspect_ratio=decrease,format=rgba'
 
 
 def _render_segment(rows, source, keying, folder, work, index, first, last,
                     scene_start, scene_id, timeline, rendered, fps, *, codec='libx264', cache=None):
     active = [layer for layer, begin, end in rows if begin <= first < end]
     motion = _moving_inputs(rows, first, last, scene_start, fps, timeline, scene_id)
+    start = timeline.get('bodyOffset', 0)+round(scene_start*fps)+first
+    overlays = _overlapping_overlays(timeline, start, start+last-first)
+    effects = {}
+    for layer in active:
+        rows_here = list(_effects(timeline, scene_id, layer, start, start+last-first))
+        # A native parameter retains the last written value up to the next curve.
+        # Cache just that value for a plateau, never an unrelated curve's history.
+        params = {animation_parameter(r) for r in rows_here if 'keyframes' in r}
+        held = {}
+        for row in _effects({'animations': timeline.get('animations', ())}, scene_id, layer, 0, start):
+            param = animation_parameter(row)
+            if param and param not in params and row['end_frame'] <= start:
+                if param not in held or row['end_frame'] > held[param]['end_frame']:
+                    held[param] = row
+        for param, row in held.items():
+            value = row['keyframes'][-1]['value']
+            baseline = row['keyframes'][0]['value'] if param == 'position' else 100
+            if value != baseline:
+                rows_here.append(dict(match_name=row['match_name'], parameter_id=row['parameter_id'],
+                                      baseline=baseline, keyframes=[dict(frame=start, value=value)]))
+        effects[layer['id']] = rows_here
 
     def draw(output):
         _draw_segment(active, motion, source, keying, folder, work, index, first, last,
-                      scene_start, scene_id, rendered, fps, codec, output)
+                      scene_start, scene_id, rendered, fps, codec, output, start, effects, overlays)
 
     if cache is None:
         output = work/f'segment-{index:04d}.mp4'
@@ -261,7 +351,7 @@ def _render_segment(rows, source, keying, folder, work, index, first, last,
     layers = []
     for layer in active:
         key = layer['id']
-        data = {k: v for k, v in layer.items() if k not in {'_lesson', 'url', 'path'}}
+        data = {k: v for k, v in layer.items() if k not in {'_lesson', '_clip_id', 'url', 'path'}}
         if layer['kind'] == 'person':
             path = source
             interval = {'start': scene_start+first/fps, 'end': scene_start+last/fps}
@@ -274,49 +364,157 @@ def _render_segment(rows, source, keying, folder, work, index, first, last,
             path = _layer_file(layer, folder, _prepared(rendered, scene_id, key))
         layers.append((data, cache.fingerprint(path)))
     window = [round(scene_start*fps), first, last]
-    return cache.get('segment', [window, layers, timeline.get('transitions', []),
-                                 timeline.get('animations', [])], draw)
+    slices = [(key, start, rows) for key, rows in effects.items() if rows]
+    inputs = [window, layers, slices]
+    if overlays:
+        inputs.append((start, [(o.get('sha256') or cache.fingerprint(o['path']), o['start_frame'],
+                               o['end_frame'], o['in_frame'], o.get('motion_asset', True)) for o in overlays]))
+    return cache.get('segment', inputs, draw)
 
 
 def _prepared(rendered, scene_id, key):
     return rendered.get((scene_id, key)) or rendered.get((scene_id, str(key)))
 
 
+def _curve_expression(row, start, variable, axis=None):
+    keys = row['keyframes']
+    values = [k['value'] if axis is None else k['value'][axis] for k in keys]
+    expr = str(values[0])
+    for left, right, a, b in zip(keys, keys[1:], values, values[1:]):
+        expr += f"+({b-a})*clip(({variable}+({start-left['frame']}))/{right['frame']-left['frame']},0,1)"
+    return expr
+
+
+def _effect_feed(args, graph, feed, position, effects, start, frames, fps, mask_path, n):
+    # Only one scanline per frame is generated. FFmpeg expands it to the cropped
+    # layer and multiplies its existing alpha, including transparent glyph edges.
+    at = np.arange(start, start+frames)[:, None]
+    mask = None
+    shift = ['0', '0']
+    scale = None
+    for row in effects:
+        if 'keyframes' in row:
+            param = animation_parameter(row)
+            keys = row['keyframes']
+            if param == 'position':
+                for axis, dimension in enumerate(SIZE):
+                    base = row.get('baseline', keys[0]['value'])[axis]
+                    value = _curve_expression(row, start, '(n-1)', axis)
+                    shift[axis] = f'(({value})-({base}))*{dimension}'
+                continue
+            if param == 'scale':
+                scale = _curve_expression(row, start, 'n')
+                continue
+            if param != 'opacity':
+                continue
+            opacity = np.interp(at, [k['frame'] for k in keys], [k['value'] for k in keys])/100
+        else:
+            head = row['edge']=='head'
+            elapsed = at-row['start_frame']
+            if row['match_name'] in DIPS:
+                # Drive fade by PTS so a segment starting halfway through a dip
+                # resumes at the correct brightness, even with a new input.
+                offset = start-row['start_frame']
+                kind = 'in' if head else 'out'
+                graph.extend([f'[{feed}]format=rgba,split[colors{n}][matte{n}]',
+                              f'[matte{n}]alphaextract[dipa{n}]',
+                              f'[colors{n}]format=rgb24,setpts=PTS+{offset}/({fps}*TB),'
+                              f'fade=t={kind}:st=0:d={row["frames"]/fps},format=rgb24,'
+                              f'setpts=PTS-STARTPTS[black{n}]',
+                              f'[black{n}][dipa{n}]alphamerge[dip{n}]'])
+                feed = f'dip{n}'
+                continue
+            if (row.get('category') or transition_category(row['match_name'])) == 'third_party':
+                p = np.clip(elapsed/max(1, row['frames']-1), 0, 1)
+                x = np.linspace(0, 1, 256)
+                if row.get('direction') == 'right_to_left':
+                    x = 1-x
+                u = np.clip((p*1.24-x)/.24, 0, 1)
+                wipe = u*u*(3-2*u)
+                opacity = wipe*p if head else (1-wipe)*(1-p)
+            else:
+                p = np.clip(elapsed/row['frames'], 0, 1)
+                opacity = p if head else 1-p
+        mask = opacity if mask is None else mask*opacity
+    if mask is not None:
+        np.rint(np.clip(mask, 0, 1)*255).astype('uint8').tofile(mask_path)
+        i = args.count('-i')
+        args += ['-f','rawvideo','-pixel_format','gray','-video_size',f'{mask.shape[1]}x1',
+                 '-framerate',str(fps),'-i',mask_path]
+        graph.extend([f'[{feed}]format=rgba,split=3[rgb{n}][alpha{n}][ref{n}]',
+                      f'[{i}:v][ref{n}]scale=w=rw:h=rh:flags=bilinear,format=gray[mask{n}]',
+                      f'[alpha{n}]alphaextract[a{n}]',
+                      f'[a{n}][mask{n}]blend=all_mode=multiply:shortest=1[m{n}]',
+                      f'[rgb{n}][m{n}]alphamerge=shortest=1[masked{n}]'])
+        feed = f'masked{n}'
+    if scale:
+        graph.append(f"[{feed}]scale=w='max(1,round(iw*({scale})/100))':h=-1:eval=frame[scaled{n}]")
+        feed = f'scaled{n}'
+    x, y = position.split(':')
+    return feed, f"x='{x.removeprefix('x=')}+{shift[0]}':y='{y.removeprefix('y=')}+{shift[1]}'"
+
+
 def _draw_segment(active, motion, source, keying, folder, work, index, first, last,
-                  scene_start, scene_id, rendered, fps, codec, output):
+                  scene_start, scene_id, rendered, fps, codec, output, start, effects, overlays):
     from itertools import groupby
 
     frames = last-first
     args = ['-f', 'lavfi', '-i', f'color=black:s=1920x1080:r={fps}']
-    graph = ['[0:v]format=rgba[base]']
-    current = 'base'
+    graph = []
+    current = '0:v'
 
     def batch_key(layer):
-        return layer['id'] if layer.get('moving_asset') or layer['kind']=='person' else None
+        return layer['id'] if effects[layer['id']] or layer.get('moving_asset') or layer['kind']=='person' else None
 
     for n, (key, group) in enumerate(groupby(active, batch_key), 1):
         output_label = f'base{n}'
+        i = args.count('-i')
+        png = work/f'batch-{index:04d}-{n:02d}.png'
         if key is None:
             canvas = Image.new('RGBA', SIZE)
             for layer in group:
                 prepared = _prepared(rendered, scene_id, layer['id'])
                 canvas.alpha_composite(_layer_image(layer, folder, prepared))
-            png = work/f'batch-{index:04d}-{n:02d}.png'
-            canvas.save(png)
-            args += ['-loop', '1', '-framerate', str(fps), '-i', png]
-            graph.append(f'[{current}][{n}:v]overlay=0:0:shortest=1[{output_label}]')
+            canvas.save(png, compress_level=1)
+            args += ['-framerate', str(fps), '-i', png]
+            graph.append(f'[{current}][{i}:v]overlay=0:0[{output_label}]')
         else:
             layer = next(group)
+            eof = 'shortest=1'
             if layer['kind']=='person':
-                _presenter_feed(args, graph, current, n, output_label, layer, source, keying,
-                                scene_start, first, last, fps, work, index)
-            else:
+                feed, position = _presenter_feed(args, graph, i, layer, source, keying,
+                                                 scene_start, first, last, fps, work, index)
+            elif key in motion:
                 inputs, filters, position, eof = _motion_feed(layer, motion[key], frames, fps)
                 args += inputs
-                graph.append(f'[{n}:v]{filters}[move{n}]')
-                graph.append(f'[{current}][move{n}]overlay={position}:{eof}[{output_label}]')
+                feed = f'move{n}'
+                graph.append(f'[{i}:v]{filters}[{feed}]')
+            else:
+                image = _layer_image(layer, folder, _prepared(rendered, scene_id, key))
+                x, y, right, bottom = image.getchannel('A').getbbox() or (0, 0, 1, 1)
+                image.crop((x, y, right, bottom)).save(png, compress_level=1)
+                args += ['-framerate', str(fps), '-i', png]
+                feed = f'still{n}'
+                graph.append(f'[{i}:v]loop=loop=-1:size=1:start=0,setpts=N/({fps}*TB)[{feed}]')
+                position = f'{x}+({right-x}-overlay_w)/2:{y}+({bottom-y}-overlay_h)/2'
+            if effects[key]:
+                feed, position = _effect_feed(args, graph, feed, position, effects[key], start, frames,
+                                               fps, png.with_suffix('.gray'), n)
+            graph.append(f'[{current}][{feed}]overlay={position}:{eof}[{output_label}]')
         current = output_label
-    _encode([*args, '-filter_complex', ';'.join(graph), '-map', f'[{current}]', '-an',
+    for n, overlay in enumerate(overlays):
+        i = args.count('-i')
+        source_frame = overlay['in_frame'] + start - overlay['start_frame']
+        inputs, filters = _overlay_feed(overlay, fps, source_frame, frames)
+        args += inputs
+        graph.append(f'[{i}:v]{filters}[asset{n}]')
+        graph.append(f'[{current}][asset{n}]overlay=x=(1920-overlay_w)/2:y=(1080-overlay_h)/2:'
+                     f'eof_action=pass[top{n}]')
+        current = f'top{n}'
+    if not graph:
+        graph.append('[0:v]null[base]')
+        current = 'base'
+    _encode([*args, '-filter_complex_threads', '4', '-filter_complex', ';'.join(graph), '-map', f'[{current}]', '-an',
              '-r', str(fps)], output, frames=frames, codec=codec)
 
 
@@ -475,24 +673,40 @@ def render_offline_movie(service, project, lesson, timeline, keying, folder, wor
         for layer, first, last in rows:
             objects.append({'scene_id': scene['id'], 'layer_id': layer['id'],
                             'start_frame': offset+cursor+first, 'end_frame': offset+cursor+last,
-                            'layer': {k: v for k, v in layer.items() if k != '_lesson'}})
+                            'layer': {k: v for k, v in layer.items() if not k.startswith('_')}})
         windows.append((scene['id'], start, rows, duration))
         cursor += duration
     if not windows or cursor != plan['body_frames']:
         raise ValueError('分镜与正文音频长度不一致')
     encoder = probe_nvenc_support()
-    approved = build_approved_timeline(lesson, version=version, audio_plan=plan, encoder=encoder, objects=objects)
+    overlays = _transition_overlays(timeline)
+    approved = build_approved_timeline(lesson, version=version, audio_plan=plan, encoder=encoder,
+        objects=objects, transitions=timeline.get('transitions', ()), animations=timeline.get('animations', ()),
+        known_differences=timeline.get('known_differences'), transition_overlays=overlays)
+    codec = encoder['actual']
+    cache = RenderCache(service, project, work, fps, codec)
+    for overlay in approved['transition_overlays']:
+        if overlay.get('sha256') and cache.fingerprint(overlay['path']) != overlay['sha256']:
+            raise ValueError('转场素材指纹已变化：'+overlay['path'])
+    if 'layer_windows' in timeline:
+        approved['layer_windows'] = [dict(row) for row in timeline['layer_windows']]
     if on_approved:
         on_approved(approved)
     else:
         write(work/f'课节-V{version}-已批准时间线.json', approved)
     plan = approved['audio_plan']
-    codec = encoder['actual']
-    cache = RenderCache(service, project, work, fps, codec)
+    timeline = {**timeline, **approved, 'bodyOffset': offset}
     segments = []
     for sid, start, rows, duration in windows:
         progress('premiere_produce', '渲染成片画面：'+sid)
-        bounds = sorted({0, duration} | {point for _, a, b in rows for point in (a, b)})
+        origin = offset+round(start*fps)
+        bounds = {0, duration} | {point for _, a, b in rows for point in (a, b)}
+        for overlay in _overlapping_overlays(timeline, origin, origin+duration):
+            bounds.update(max(0, min(duration, overlay[key]-origin)) for key in ('start_frame', 'end_frame'))
+        for layer, a, b in rows:
+            for effect in _effects(timeline, sid, layer, origin+a, origin+b):
+                bounds.update(max(a, min(b, effect[key]-origin)) for key in ('start_frame','end_frame'))
+        bounds = sorted(bounds)
         for first, last in zip(bounds, bounds[1:]):
             segments.append(_render_segment(rows, raw, keying, folder, work, len(segments)+1,
                                             first, last, start, sid, timeline, rendered, fps,
@@ -560,7 +774,19 @@ def _visibility_samples(movie, fps, body_start, lesson, project, timeline, folde
                 if (layer.get('moving_asset') or {}).get('once'):
                     motion = _moving_inputs(rows, begin, end, start, fps, timeline, sid)[layer['id']]
                     end = min(end, begin+round(probe(motion[0])['duration']*fps))
-                mid = (begin+end)//2
+                origin = body_start+round(start*fps)
+                stable = np.ones(max(0, end-begin), dtype=bool)
+                for overlay in _overlapping_overlays(timeline, origin+begin, origin+end):
+                    left = max(0, overlay['start_frame']-origin-begin)
+                    stable[left:overlay['end_frame']-origin-begin] = False
+                uncovered = np.flatnonzero(stable)
+                for effect in _effects(timeline, sid, layer, origin+begin, origin+end):
+                    left = max(0, effect['start_frame']-origin-begin)
+                    stable[left:effect['end_frame']-origin-begin] = False
+                candidates = np.flatnonzero(stable)
+                if not candidates.size:
+                    candidates = uncovered
+                mid = begin+int(candidates[len(candidates)//2]) if candidates.size else (begin+end)//2
                 at = (body_start+round(start*fps)+mid)/fps
                 # Compare to the same composition with just this layer removed. Text,
                 # the presenter and other motion must not stand in for the target.
@@ -578,19 +804,99 @@ def _visibility_samples(movie, fps, body_start, lesson, project, timeline, folde
                        'diff_score': round(score, 2), 'passed': score > 10}
 
 
+def _transition_samples(movie, fps, timeline, lesson):
+    """Prefer large, independently visible targets over tiny text on a changing board."""
+    objects = timeline.get('objects') or [
+        dict(scene_id=s['id'], layer=layer) for s in (lesson or {}).get('scenes', [])
+        for layer in s['plan']['layers']]
+    groups = {}
+    for row in timeline.get('transitions', ()):
+        category = row.get('category') or transition_category(row['match_name'])
+        mid = (row['start_frame']+row['end_frame'])//2
+        layer = next((obj['layer'] for obj in objects
+                      if obj.get('start_frame', 0) <= mid < obj.get('end_frame', mid+1)
+                      and _targets(row, obj['scene_id'], obj['layer'])), {})
+        area = layer.get('w', 0)*layer.get('h', 0)
+        covered = _overlapping_overlays(timeline, row['start_frame'], row['end_frame'])
+        priority = (not covered, row['frames']>=3, bool(layer), layer.get('kind')!='text', area)
+        groups.setdefault(category, []).append((priority, row, layer))
+    for category, choices in groups.items():
+        _, row, layer = max(choices, key=lambda choice: choice[0])
+        start, stop = row['start_frame'], row['end_frame']
+        mid = (start+stop)//2
+        x, y = round(layer.get('x', 0)), round(layer.get('y', 0))
+        right, bottom = x+round(layer.get('w', SIZE[0])), y+round(layer.get('h', SIZE[1]))
+        roi = np.s_[max(0,y):max(0,min(bottom,SIZE[1])), max(0,x):max(0,min(right,SIZE[0]))]
+        head, middle, tail = (_rgb_frame(movie, t/fps)[roi].astype(np.int16) for t in (start,mid,stop-1))
+        # Restrict the test to pixels whose endpoints actually differ. The two
+        # halves of a wipe need not change the same pixels simultaneously.
+        change = np.abs(head-tail).max(axis=2)
+        visible = change > 18
+        def score(a, b):
+            return round(float(np.abs(a-b).max(axis=2)[visible].mean()), 2) if visible.any() else 0
+        delta, left, right = score(head, tail), score(middle, head), score(middle, tail)
+        yield {**{k: row[k] for k in ('scene_id','layer_id','edge','match_name','start_frame','end_frame')},
+               'category': category, 'mid_frame': mid, 'tail_frame': stop-1, 'head_diff': delta,
+               'mid_vs_head': left, 'mid_vs_tail': right,
+               'passed': min(left, right) > max(4, .09*delta)}
+
+
+def _transition_overlay_samples(movie, fps, timeline):
+    """Compare the first stinger's most opaque frame against the encoded delivery."""
+    overlays = _transition_overlays(timeline)
+    if not overlays:
+        return
+    overlay = min(overlays, key=lambda o: o['start_frame'])
+    first = overlay['in_frame']
+    frames = overlay['out_frame']-first
+    k = 0
+    if overlay.get('motion_asset', True):
+        args, filters = _overlay_feed(overlay, fps, first, frames)
+        # Put alpha in the Y plane so FFmpeg returns just one mean per frame.
+        stats = (filters+',format=yuva444p,shuffleplanes=3:1:2:0,signalstats,'
+                 'metadata=mode=print:key=lavfi.signalstats.YAVG:file=-')
+        data = run([MEDIA_BIN/'ffmpeg.exe', '-v', 'error', *args, '-an', '-vf', stats, '-f', 'null', '-'])
+        means = [float(v) for v in re.findall(rb'lavfi\.signalstats\.YAVG=(\S+)', data)]
+        if not means:
+            raise ValueError('转场素材入出点内没有可读取的画面')
+        k = int(np.argmax(means))
+    args, filters = _overlay_feed(overlay, fps, first+k, 1)
+    filters += ',pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black@0'
+    raw = run([MEDIA_BIN/'ffmpeg.exe', '-v', 'error', *args, '-vf', filters, '-frames:v', 1,
+               '-pix_fmt', 'rgba', '-f', 'rawvideo', 'pipe:1'])
+    source = np.frombuffer(raw, np.uint8).reshape(SIZE[1], SIZE[0], 4)
+    peak = overlay['start_frame']+k
+    actual = _rgb_frame(movie, peak/fps)
+    alpha = source[:, :, 3]
+    mask = alpha >= 220
+    if not mask.any():
+        mask = alpha >= 128
+    diff = float(np.abs(actual[mask].astype(np.int16)-source[mask, :3]).mean()) if mask.any() else None
+    yield {**{key: overlay.get(key) for key in ('name', 'clip_id', 'path', 'start_frame', 'end_frame')},
+           'peak_frame': peak, 'peak_alpha_coverage': float(alpha.mean()/255),
+           'opaque_pixel_diff': diff, 'passed': diff is not None and diff < 25}
+
+
 def verify_offline_movie(movie, fps, expected_frames, *, version=1, body_start=0, body_frames=None,
                          lesson=None, project=None, timeline=None, folder=None, rendered=None,
                          source=None, keying=None, allow_silent_test=False, encoder=None, cache_stats=None):
     movie = Path(movie)
     output = movie.parent/f'课节-V{version}-成片回读.json'
     checks = dict.fromkeys(('stream_format', 'frame_rate', 'frame_count', 'duration',
-                            'audio_audible', 'black_screen', 'keyframe_visibility'), False)
+                            'audio_audible', 'black_screen', 'keyframe_visibility', 'transitions'), False)
     issues, samples = [], []
+    timeline = timeline or {}
+    checks['transition_overlays'] = not timeline.get('transition_overlays')
+    differences = timeline.get('known_differences')
+    if differences is None:
+        differences = summarize_known_differences(timeline.get('transitions', ()), timeline.get('animations', ()))
     report = {'version': version, 'movie_path': str(movie), 'target_fps': fps,
+              'delivery_role': 'offline_preview', 'known_differences': differences, 'transition_samples': [],
+              'transition_overlay_samples': [],
               'expected_frames': expected_frames, 'expected_duration': expected_frames/fps,
               'checks': checks, 'issues': issues, 'keyframe_samples': samples}
     if encoder:
-        report.update(encoder=encoder, cache_stats=cache_stats, delivery_role='offline_preview')
+        report.update(encoder=encoder, cache_stats=cache_stats)
     try:
         report['movie_sha256'] = sha(movie)
         data = json.loads(run([MEDIA_BIN/'ffprobe.exe', '-v', 'error', '-count_frames',
@@ -624,15 +930,23 @@ def verify_offline_movie(movie, fps, expected_frames, *, version=1, body_start=0
                                                Path(folder or movie.parent), rendered or {}, source, keying,
                                                encoder['actual'] if encoder else 'libx264'))
         checks['keyframe_visibility'] = all(row['passed'] for row in samples)
+        report['transition_samples'].extend(_transition_samples(movie, fps, timeline, lesson))
+        checks['transitions'] = all(row['passed'] for row in report['transition_samples'])
+        if timeline.get('transition_overlays'):
+            overlay_samples = report['transition_overlay_samples']
+            overlay_samples.extend(_transition_overlay_samples(movie, fps, timeline))
+            checks['transition_overlays'] = bool(overlay_samples) and all(row['passed'] for row in overlay_samples)
     except (ValueError, OSError, KeyError, TypeError, ZeroDivisionError, subprocess.SubprocessError) as exc:
         issues.append(str(exc))
     reasons = {'stream_format':'编码、画幅或音轨格式不符', 'frame_rate':'帧率不符', 'frame_count':'帧数不符',
                'duration':'时长不符', 'audio_audible':'正文无有效声音', 'black_screen':'正文黑屏超过 2 秒',
-               'keyframe_visibility':'侧板或人名条可见性未通过'}
+               'keyframe_visibility':'侧板或人名条可见性未通过', 'transitions':'转场未检出渐进变化',
+               'transition_overlays':'顶轨转场素材峰值帧像素核验未通过'}
     issues.extend(reasons[k] for k, passed in checks.items() if not passed)
     report['status'] = 'failed' if issues else 'passed'
     write(output, report)
     if issues:
         raise ValueError('成片回读未通过，'+'；'.join(issues)+f'。详见 {output}')
     return {'path': str(movie), 'sha256': report['movie_sha256'], 'duration': duration, 'encoder': encoder,
+            'delivery_role': 'offline_preview', 'known_differences': differences,
             'report': {'path': str(output), 'sha256': sha(output), 'status': 'passed'}}

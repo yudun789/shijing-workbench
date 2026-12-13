@@ -762,6 +762,82 @@ def main_video_tracks(root,objects,timeline):
     return [objects[ref(link)] for link in group.findall('.//Track')]
 
 
+def _timeline_effects(root, counts, step):
+    """Translate native track ticks and media-relative parameter times to sequence frames."""
+    from production_approved_timeline import transition_category
+
+    objects = index(root)
+    transitions, animations = [], []
+    counts.update(timeline_transitions=transitions, timeline_animations=animations)
+
+    def frame(ticks):
+        value, remainder = divmod(int(ticks), step)
+        if remainder:
+            raise ValueError('Premiere 动画未对齐主序列帧')
+        return value
+
+    def transition(target, identifier):
+        node = objects[identifier]
+        track = node.find('TransitionTrackItem/TrackItem')
+        start, end = frame(track.findtext('Start', '0')), frame(track.findtext('End'))
+        name = (node.findtext('.//MatchName') or node.findtext('.//FilterMatchName') or '').strip()
+        category = transition_category(name)
+        direction = node.findtext('.//Direction')
+        if direction not in ('left_to_right', 'right_to_left'):
+            direction = None
+        transitions.append(dict(target, transition_id=identifier, start_frame=start, end_frame=end,
+                                frames=end-start, match_name=name, category=category,
+                                direction=direction, easing='linear'))
+
+    def curve(target, receipt):
+        clip = objects[target['clip_id']]
+        start = int(clip.findtext('ClipTrackItem/TrackItem/Start', '0'))
+        sub = objects[ref(clip.find('ClipTrackItem/SubClip'))]
+        media_in = int(objects[ref(sub.find('Clip'))].findtext('Clip/InPoint', '0'))
+        component = objects[receipt['component_id']]
+        param = next(objects[ref(link)] for link in component.findall('Component/Params/Param')
+                     if objects[ref(link)].findtext('ParameterID') == receipt['parameter_id'])
+        ticks = {int(k.split(',')[0] if isinstance(k, str) else k['ticks']) for k in receipt['keyframes']}
+        keys = []
+        for record in param.findtext('Keyframes').strip(';').split(';'):
+            tick, value, code, *_ = record.split(',')
+            if int(tick) in ticks:
+                values = [float(x) for x in value.split(':')]
+                keys.append(dict(frame=frame(start+int(tick)-media_in),
+                                 value=values if len(values)>1 else values[0], interpolation_code=code))
+        keys.sort(key=lambda k: k['frame'])
+        first, last = keys[0]['frame'], keys[-1]['frame']
+        animations.append(dict(target, match_name=component.findtext('MatchName'),
+                               parameter_id=receipt['parameter_id'], start_frame=first, end_frame=last,
+                               frames=last-first, keyframes=keys,
+                               easing='linear' if all(k['interpolation_code']=='0' for k in keys) else 'custom'))
+
+    for row in counts['transition_evidence']:
+        target = dict(scene_id=row['scene'], layer_id=row['layer'], clip_id=row['clip_id'],
+                      edge=row['edge'], source='sample_transition', source_type=row['source'], group=row['group'])
+        if row['layer']=='board:side':
+            target['board_role'] = 'side'
+        transition(target, row['output_id'])
+    for row in counts['namebar_evidence']:
+        if row['motion_kind']=='keyframes':
+            curve(dict(scene_id=row['scene'], layer_id=row['layer'], clip_id=row['clip'], edge=row['edge'],
+                       group='namebar', source='sample_keyframes', source_type='pr_project'), row['written'])
+    for row in counts.get('animation_entries', []):
+        output = row.get('output')
+        if not output:
+            continue
+        target = dict(scene_id=row['scene_id'], layer_id=row['layer_id'], clip_id=row['output_clip'],
+                      edge='tail' if row['phase']=='exit' else 'head', phase=row['phase'],
+                      source='animation_case', source_type='fallback' if row.get('source')=='fallback' else 'pr_project',
+                      group=row.get('group', 'animation'), case_id=row['case_id'])
+        if output.get('transition'):
+            if output.get('previous_clip'):
+                target['previous_clip'] = output['previous_clip']
+            transition(target, output['transition'][1])
+        for receipt in output.get('curves', []):
+            curve(target, receipt)
+
+
 def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict_native=False,fps=None):
     from course_fonts import resolved_design_fonts,require_sample_fonts_resolved,postscript_font
     from production_layered_design import source_role
@@ -790,6 +866,7 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
     options=resolved_design_fonts(project,include_archived=True)
     typefaces={}
     counts={'text_layers':0,'shape_layers':0,'combined_graphics':0,'sample_transitions':0,'borrowed_transitions':0,'reveal_layers':[],'transition_evidence':[],'layers':[],'namebar_evidence':[]}
+    counts['layer_windows']=[]
     frame_graphics=[]
     if animation:
         from production_animation_cases import apply_case,verify_application
@@ -836,10 +913,13 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
                                        'clip':ref(link),'components':ids})
                 continue
             if 'layer_id' not in row:
-                if row.get('board_role')=='side' and reference and not row.get('native_frame_backing'):
+                if row.get('board_role')=='side':
                     item=objects[ref(link)]
                     timing=item.find('ClipTrackItem/TrackItem')
                     start,end=int(timing.findtext('Start','0')),int(timing.findtext('End'))
+                    counts['layer_windows'].append(dict(scene_id=row.get('scene_id') or 'board',
+                        layer_id='board:side', board_role='side', clip_id=ref(link),
+                        start_frame=start//FRAME, end_frame=end//FRAME))
                     for edge in ('head','tail'):
                         donor=compatible_sample_edge(reference_edges,'side',edge)
                         if donor:
@@ -851,6 +931,7 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
                                 counts['sample_transitions' if direct else 'borrowed_transitions']+=1
                                 counts['transition_evidence'].append({
                                     'scene':row.get('scene_id') or 'board','layer':row.get('layer_id','board:side'),
+                                    'clip_id':item.get('ObjectID'),
                                     'edge':edge,'source':'pr_project' if direct else 'fallback',
                                     'reason':'侧板同端样片直接观测' if direct else '侧板对侧效果和时长一致，借用人名条同端样例',
                                     'group':'side','output_id':placed[1],'donor_id':template.get('ObjectID'),
@@ -904,6 +985,8 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
                 native_ids[layer['id']]=graphics.shape(item,layer,start,end)
                 counts['shape_layers']+=1
             for key in row.get('layer_ids') or [layer['id']]:
+                counts['layer_windows'].append(dict(scene_id=sid,layer_id=key,clip_id=item.get('ObjectID'),
+                                                    start_frame=start//FRAME,end_frame=end//FRAME))
                 member=layers[sid][key]
                 kind=member['kind']
                 written='native_text' if kind=='text' else 'native_shape' if native_shape(member) else 'native_media' if row.get('motion_asset') or kind=='person' else 'raster_asset'
@@ -950,6 +1033,7 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
                             observed=next((r for r in reference_report if r['selected'] and r['transition_id']==template.get('ObjectID')), {})
                             counts['transition_evidence'].append({
                                 'scene':sid,'layer':layer['id'],'edge':edge,'source':'pr_project' if direct else 'fallback',
+                                'clip_id':item.get('ObjectID'),
                                 'reason':'本组同端样片直接观测' if direct else ('样片没有独立图片转场，回退复用同端图形转场' if group=='picture' else '对侧效果和时长一致，借用其他组同端样例'),
                                 'group':group,'observation':observed,'output_id':link[1],
                                 'donor_id':template.get('ObjectID'),'match_name':template.findtext('.//MatchName'),
@@ -981,6 +1065,7 @@ def finish_graphics(project_path,project,lesson,timeline,*,animation=None,strict
             raise ValueError('有已批准动画未定位到生成的原生片段')
         counts['animation_entries']=writes
     write_project(project_path,root)
+    _timeline_effects(read_project(project_path),counts,FRAME)
     if strict_native:
         fonts_written=[]
         counts['native_readback']=verify_native_graphics(project_path,lesson,timeline,counts['layers'],frame_graphics,font_resolution=fonts_written)

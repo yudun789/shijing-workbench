@@ -219,13 +219,15 @@ function safeDownloadName(lessonName,version,ext,suffix=''){
  return `${base}_v${version}${suffix}.${ext}`;
 }
 function downloadHref(url,filename){return `${url}${url.includes('?')?'&':'?'}download=${encodeURIComponent(filename)}`}
+const previewLabel='离线预览成片（转场近似，正式交付以 Premiere 宿主渲染为准）';
 async function confirmPremiereDelivery(){
  const l=lesson(),version=l.next_premiere_version,scope=scopeVersion;
  if(!Number.isInteger(version)){toast('请刷新课节后再确认版本');return null}
  const dialog=document.createElement('dialog');
  dialog.innerHTML='<form method="dialog"><h2>确认本次交付</h2><p>'+esc(l.name)+' · V'+version+'</p>'+
   '<label>目标帧率<select required name="fps"><option value="">请选择帧率</option><option value="25">25 fps</option><option value="30">30 fps</option></select></label>'+
-  '<p>可编辑 Premiere 工程（.prproj）、成片 MP4、工程与成片回读报告</p>'+
+  '<p>可编辑 Premiere 工程（.prproj）、已批准时间线、工程与成片回读报告</p>'+
+  '<p>MP4 · '+previewLabel+'</p>'+
   '<div class="actions"><button value="cancel" formnovalidate>取消</button><button class="primary" value="ok">确认并生成 V'+version+'</button></div></form>';
  const select=dialog.querySelector('select');
  select.value=$('premiere-fps')?.value??String(project().output?.fps||'');
@@ -246,6 +248,17 @@ function premiereProjectOutput(l,current){
   const review=a.host_review||{},dependencies=review.dependencies||[],version=a.pr_project.version;
   const filename=ext=>safeDownloadName(l.name,version,ext);
   const reportName=safeDownloadName(l.name,version,'json','-工程回读');
+  const timelineName=safeDownloadName(l.name,version,'json','-已批准时间线');
+  const encoder=a.movie?.encoder;
+  const differences=a.movie?.known_differences?.length?a.movie.known_differences:a.known_differences||[];
+  const methods={directional_soft_wipe_fade:'平滑方向擦除与渐隐',linear_fade:'线性渐变',
+   linear_interpolation:'线性插值',static_parameter:'保留静态参数'};
+  const preview='<p><strong>MP4 · '+previewLabel+'</strong></p>'+
+   (encoder?.fallback_reason?'<p class="notice">编码器已自动回退：'+esc(encoder.actual||'libx264')+'（原因：'+esc(encoder.fallback_reason)+'）</p>':
+    encoder?.actual?'<p class="muted">编码器 · '+esc(encoder.actual)+'</p>':'')+
+   (differences.length?'<details><summary>离线预览已知差异（以 Premiere 宿主渲染为准）</summary><ul>'+
+    differences.map(d=>'<li>'+esc([d.match_name,'× '+d.count,methods[d.approximation]||d.approximation,
+     '分镜 '+(d.scenes||[]).join('、')].join(' · '))+'</li>').join('')+'</ul></details>':'');
   const tag=a.id===current?'当前版本':'历史版本（对应旧版设计稿）';
   const missing=a.delivery_status==='movie_failed'||a.movie_available===false||!a.movie?.path;
   const busy=state.jobs.some(j=>j.lesson_id===l.id&&['queued','running','cancelling'].includes(j.status)&&
@@ -272,10 +285,11 @@ function premiereProjectOutput(l,current){
   return '<div class="artifact" id="workflow-artifact-'+esc(a.id)+'"><strong>工程 V'+
    esc(version)+' · '+esc(a.fps||30)+' fps · '+esc(states[review.status]||'待人工验收')+'</strong><p class="muted">'+tag+'</p><p>'+esc(a.pr_project.path)+'</p>'+
    (a.project_dependencies?.length?'<details><summary>工程效果与转场依赖</summary><ul>'+a.project_dependencies.map(d=>'<li>'+esc(describe(d))+'</li>').join('')+'</ul></details>':'')+
-   retry+(!missing&&a.movie?'<p>成片回读 · '+({passed:'通过',failed:'未通过'}[movieReport?.status]||'缺少独立报告')+'</p>':'')+
+   preview+retry+(!missing&&a.movie?'<p>成片回读 · '+({passed:'通过',failed:'未通过'}[movieReport?.status]||'缺少独立报告')+'</p>':'')+
    (!missing&&a.movie?.path_url?'<video controls preload="none" src="'+esc(a.movie.path_url)+'"></video>':'')+
    '<div class="actions"><a href="'+esc(downloadHref(a.path_url,filename('prproj')))+'" download="'+esc(filename('prproj'))+'">下载 .prproj</a>'+
-   (!missing&&a.movie?.path_url?'<a href="'+esc(downloadHref(a.movie.path_url,filename('mp4')))+'" download="'+esc(filename('mp4'))+'">下载成片 MP4</a>':'')+
+   (!missing&&a.movie?.path_url?'<a href="'+esc(downloadHref(a.movie.path_url,filename('mp4')))+'" download="'+esc(filename('mp4'))+'">下载离线预览成片 MP4</a>':'')+
+   (a.approved_timeline?.path_url?'<a href="'+esc(downloadHref(a.approved_timeline.path_url,timelineName))+'" download="'+esc(timelineName)+'">下载已批准时间线</a>':'')+
    (movieReport?.path_url?'<a href="'+esc(downloadHref(movieReport.path_url,movieReportName))+'" download="'+esc(movieReportName)+'">下载成片回读报告</a>':'')+
    (a.structure_report?.path_url?'<a href="'+esc(downloadHref(a.structure_report.path_url,reportName))+'" download="'+esc(reportName)+'">下载工程回读报告</a>':'')+
    (a.subtitle_file?.path_url?'<a href="'+esc(downloadHref(a.subtitle_file.path_url,filename('srt')))+'" download="'+esc(filename('srt'))+'">下载字幕</a>':'')+'</div>'+form+'</div>';
