@@ -169,6 +169,95 @@ class PremiereFpsTests(unittest.TestCase):
         NativeTimeline(self.donor, fps=fps).write(path, timeline)
         return path, timeline
 
+    def delivery_service(self):
+        from production_service import ProductionService
+        from production_store import current_design_signature, scene_signature
+        from production_workflow import rough_audio_signature
+        from test_project_layout_rules import fixture
+
+        for target, value in [('production_service.ProductionService._start', None),
+                              ('production_pipeline.material_issues', []),
+                              ('production_pipeline.validate_scene', []),
+                              ('production_animation_cases.resolve_plan', (None, {})),
+                              ('production_premiere_compatibility.inspect', {'status':'ok','templates':{}})]:
+            self.enterContext(patch(target, return_value=value))
+        self.enterContext(patch('production_premiere.build_timeline',
+                                side_effect=lambda *args, fps, **kw: (args[3], self.timeline(fps))))
+        service = ProductionService(SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), self.folder/'data')
+        project = fixture()
+        project['workflow_version'] = 2
+        project['output'].update(fps=30, fps_confirmed=True)
+        project['shared'].update(sample_project={'path':str(self.donor),'fingerprint':fingerprint(self.donor)},
+                                 sample={'path':str(self.movie)})
+        lesson = project['lessons'][0]
+        scene = {'id':'A','plan':{'mode':'layered','scene':{'start':0,'end':2,'title':'Fixture'},
+                 'layers':[dict(id=1,kind='image',source='illustration',path=str(self.still),
+                                x=0,y=0,w=1920,h=1080)]}}
+        scene['approval'] = scene_signature(scene)
+        lesson.update(scenes=[scene],duration=2,composition=None,cut_reviewed=True,sync_confirmed=True,
+                      assets={'main_video':{'path':str(self.movie)}},
+                      selected_audio={'path':str(self.movie),'stream_index':1,'channel':'stereo'},
+                      kept_spans=[{'source_start':0,'output_start':0,'output_end':2}],
+                      layered_design={'id':'draft','sample':{'path':str(self.movie)}})
+        lesson['design_rough_signature'] = rough_audio_signature(lesson)
+        lesson['rough_audio'] = {'path':str(self.movie),'signature':rough_audio_signature(lesson)}
+        lesson['design_approval'] = {'signature':current_design_signature(lesson)}
+        service.store.save(project, 'fixture')
+        return service, project['id'], lesson['id']
+
+    def test_t07_workflow_requires_a_fresh_confirmation_before_creating_a_job(self):
+        from production_workflow import REQUIRED_MATERIALS
+        service, pid, lid = self.delivery_service()
+        service.store.mutate(pid, 'fixture', lambda d:d['shared'].update(
+            {key:{'path':str(self.still)} for key in REQUIRED_MATERIALS}))
+        request = dict(action='workflow_task',project_id=pid,lesson_id=lid,step='output',kind='premiere_produce')
+        self.assertEqual(service.action(request)['status'], 'confirmation_required')
+        with self.assertRaisesRegex(ValueError,'确认'):
+            service.action(dict(request,options={'fps':30}))
+        self.assertEqual(service.jobs(), [])
+        options = {'fps':25,'fps_confirmed':True,'target_version':1}
+        job = service.action(dict(request,options=options))
+        self.assertEqual(job['options'], options)
+        self.assertEqual(job['status'], 'queued')
+
+    def test_t07_each_job_freezes_confirmation_through_movie_readback(self):
+        from atomic_json import read
+        from production_workflow import current_artifact
+        service, pid, lid = self.delivery_service()
+        for version, fps in enumerate((25, 30), 1):
+            for invalid in (None, {'fps':fps}, {'fps':fps,'fps_confirmed':1},
+                            {'fps':fps,'fps_confirmed':True,'target_version':version+1}):
+                with self.assertRaises(ValueError):
+                    service.queue(pid, lid, 'premiere_produce', invalid)
+            self.assertEqual(len(service.jobs()), version-1)
+            options = {'fps':fps,'fps_confirmed':True,'target_version':version}
+            job = service.queue(pid, lid, 'premiere_produce', options)
+            queued = read(service.jobdir/(job['id']+'.json'))
+            self.assertEqual(queued['options'], options)
+            self.assertEqual(queued['target_fps'], fps)
+            self.assertIs(queued['fps_confirmed'], True)
+            self.assertGreater(queued['fps_confirmation']['confirmed_at'], 0)
+            self.assertEqual(queued['fps_confirmation']['lesson_id'], lid)
+            self.assertEqual(queued['fps_confirmation']['target_version'], version)
+            self.assertEqual(queued['fps_confirmation']['fps'], fps)
+            self.assertEqual(service.store.load(pid)['output']['fps'], fps)
+            service.store.mutate(pid, 'settings', lambda d:d['output'].update(fps=55-fps,fps_confirmed=False))
+            service._loop()
+            completed = read(service.jobdir/(job['id']+'.json'))
+            self.assertEqual(completed['status'], 'done', completed.get('error'))
+            latest = service.store.load(pid)
+            artifact = latest['lessons'][0]['artifacts'][-1]
+            self.assertIs(current_artifact(latest, latest['lessons'][0], 'premiere_project'), artifact)
+            self.assertEqual(artifact['fps_confirmation'], queued['fps_confirmation'])
+            self.assertEqual(artifact['pr_project']['version'], version)
+            report = read(artifact['structure_report']['path'])
+            self.assertEqual(report['main_sequence_fps'], fps)
+            self.assertEqual({s['fps'] for s in report['sequences']}, {fps})
+            movie = read(artifact['movie']['report']['path'])
+            self.assertEqual(movie['video']['fps'], fps)
+            self.assertEqual(movie['target_fps'], fps)
+            self.assertEqual(movie['status'], 'passed')
+
     def test_native_projects_read_back_25_and_30(self):
         for fps, step in ((25, 10160640000), (30, 8467200000)):
             with self.subTest(fps=fps):
@@ -212,8 +301,14 @@ class PremiereFpsTests(unittest.TestCase):
         self.assertEqual(resolve_project_fps({'output': {'fps': 25, 'fps_confirmed': True}},
                                              require_confirmed=True), 25)
         unconfirmed = {'output': {'fps': 30, 'fps_confirmed': False}}
+        for confirmed in (None, False, 1, 'true'):
+            with self.subTest(confirmed=confirmed), self.assertRaisesRegex(ValueError, '确认'):
+                resolve_project_fps(unconfirmed, explicit_fps=25, require_confirmed=True,
+                                    explicit_confirmed=confirmed)
+        with self.assertRaisesRegex(ValueError, '确认'):
+            resolve_project_fps(unconfirmed, explicit_fps=25, require_confirmed=True)
         self.assertEqual(resolve_project_fps(unconfirmed, explicit_fps=25,
-                                             require_confirmed=True), 25)
+                                             require_confirmed=True, explicit_confirmed=True), 25)
         with self.assertRaisesRegex(ValueError, '仅支持 25 或 30 fps'):
             resolve_project_fps(unconfirmed, explicit_fps=24, require_confirmed=True)
 
@@ -358,7 +453,7 @@ class PremiereFpsTests(unittest.TestCase):
                      patch('production_premiere_compatibility.inspect',
                            return_value={'status': 'ok', 'templates': {}}):
                     artifact = produce_offline(service, project, lesson, work,
-                                               lambda *_: None, fps=explicit)
+                                               lambda *_: None, fps=explicit, fps_confirmed=True)
                 self.assertEqual(artifact['fps'], fps)
                 receipt = json.loads(Path(artifact['structure_report']['path']).read_text(encoding='utf-8'))
                 self.assertEqual(receipt['target_fps'], fps)

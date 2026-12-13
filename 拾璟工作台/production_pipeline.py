@@ -261,8 +261,25 @@ def _execute_job(service,j,d):
     l=service.store.lesson(d,j['lesson_id']) if j['lesson_id'] else None
     from production_workflow import require_main_audio
     audio_tasks={'agent_keying','prepare_editing','transcribe','cuts','rough_audio','rough_video','compose'}
-    output_tasks={'sample','full','export','export_pr','export_nle','premiere_produce'}
+    rendered_tasks={'sample','full','export','export_nle','premiere_produce','premiere_movie_retry'}
+    output_tasks=rendered_tasks|{'export_pr'}
+    style_tasks=output_tasks|{'design','semantic','compose'}
     kind=j['kind']
+    premiere=kind in {'premiere_produce','premiere_movie_retry'}
+    def frozen_output(project):
+        if not premiere:return project['output']
+        return {**project['output'],'fps':j['target_fps'],'fps_confirmed':True}
+    if premiere:
+        options=j.get('options') or {}
+        confirmation=j.get('fps_confirmation') or {}
+        if (j.get('target_fps') not in (25,30) or j.get('target_fps')!=options.get('fps')
+                or options.get('fps_confirmed') is not True or j.get('fps_confirmed') is not True
+                or not j.get('target_version') or j['target_version']!=options.get('target_version')
+                or kind=='premiere_produce' and (confirmation.get('lesson_id')!=l['id']
+                    or confirmation.get('target_version')!=j['target_version']
+                    or confirmation.get('fps')!=j['target_fps'] or not confirmation.get('confirmed_at'))):
+            raise ValueError('请重新确认本版工程的目标帧率')
+        d={**d,'output':frozen_output(d)}
     review_only=kind=='design' and j['options'].get('review_only') is True
     from production_agent_policy import active
     from production_agent_flow import style_signature
@@ -277,7 +294,7 @@ def _execute_job(service,j,d):
     for asset in inputs:
         if isinstance(asset,dict) and asset.get('path'):service.store.owned_path(d['id'],asset['path'])
     from project_layout_rules import generation_signature
-    rule_kinds={'design_preflight','design','semantic','sample','full','export','export_pr','export_nle','premiere_produce'}
+    rule_kinds=output_tasks|{'design_preflight','design','semantic'}
     from design_skill_contract import policy as design_skill_policy
     if j.get('design_skill_policy_hash') and j['design_skill_policy_hash']!=design_skill_policy()['hash']:raise ValueError('设计技能资料已变化，请重新排队')
     if not agent_design and j['kind'] in rule_kinds and j.get('project_rules_signature',generation_signature(d))!=generation_signature(d):raise ValueError('项目排版规则已变化，请重新排队')
@@ -286,9 +303,9 @@ def _execute_job(service,j,d):
     if j.get('production_ai_signature') and j['production_ai_signature']!=ai_signature(d):raise ValueError('在线AI配置已改变，请按新配置重新排队')
     ai_runtime=Runtime(service,j,work,lambda phase,message:service.progress(j,phase,message)) if j['kind'] in {'design','semantic','ai_content','ai_instruction','ai_probe','sample_rules'} and not __import__('production_agent_policy').active(d) else None
     if l and l['input_version']!=j['input_version']:raise ValueError('输入已经变化，请用当前版本重新排队')
-    if l and j['kind'] in {'design_preflight','design','semantic','sample','full','export','export_pr','export_nle','premiere_produce'} and current_design_signature(l)!=j['design_signature']:raise ValueError('设计已变化，请用当前版本重新排队')
-    if j['kind'] in {'design','semantic','sample','full','compose','export','export_pr','export_nle','premiere_produce'} and not agent_design and style_signature(d)!=j['style_signature']:raise ValueError('风格或字号基准已变化，请重新排队')
-    if j['kind'] in {'sample','full','export','export_nle','premiere_produce'} and j.get('output_signature',digest(d['output']))!=digest(d['output']):raise ValueError('输出设置已变化，请重新排队')
+    if l and kind in rule_kinds and current_design_signature(l)!=j['design_signature']:raise ValueError('设计已变化，请用当前版本重新排队')
+    if kind in style_tasks and not agent_design and style_signature(d)!=j['style_signature']:raise ValueError('风格或字号基准已变化，请重新排队')
+    if kind in rendered_tasks and j.get('output_signature',digest(d['output']))!=digest(d['output']):raise ValueError('输出设置已变化，请重新排队')
     def check_rough_input(lesson):
         if kind in {'rough_audio','rough_video'}:
             from production_workflow import rough_audio_signature
@@ -302,8 +319,8 @@ def _execute_job(service,j,d):
             if j['kind'] in rule_kinds and j.get('project_rules_signature',generation_signature(current))!=generation_signature(current):raise ValueError('任务期间项目排版规则改变，结果保留但未覆盖当前项目')
             lesson=service.store.lesson(current,l['id']) if l else None
             if lesson and lesson['input_version']!=j['input_version']:raise ValueError('任务期间输入变化，已保留结果但未覆盖当前课节')
-            if j['kind'] in {'design','semantic','sample','full','compose','export','export_pr','export_nle','premiere_produce'} and style_signature(current)!=j['style_signature']:raise ValueError('任务期间风格改变，结果保留但未覆盖当前项目')
-            if j['kind'] in {'sample','full','export','export_nle','premiere_produce'} and j.get('output_signature',digest(current['output']))!=digest(current['output']):raise ValueError('任务期间输出设置改变，结果已保留，请按新设置重新制作')
+            if kind in style_tasks and style_signature(current)!=j['style_signature']:raise ValueError('任务期间风格改变，结果保留但未覆盖当前项目')
+            if kind in rendered_tasks and j.get('output_signature',digest(current['output']))!=digest(frozen_output(current)):raise ValueError('任务期间输出设置改变，结果已保留，请按新设置重新制作')
             if lesson and j['kind'] in {'design_preflight','design','semantic','compose'}:
                 if current_design_signature(lesson)!=j['design_signature']:raise ValueError('任务期间画面被修改，未覆盖人工结果')
                 if j['kind']=='design' and {s['id'] for s in lesson['scenes'] if s.get('locked')}!={s['id'] for s in l['scenes'] if s.get('locked')}:
@@ -316,7 +333,10 @@ def _execute_job(service,j,d):
             if kind in output_tasks:
                 if current_design_signature(lesson)!=j['design_signature']:
                     raise ValueError('任务期间画面被修改，结果未加入当前课节')
-                service.check_gate(current,lesson,'export' if kind=='export_pr' else kind)
+                if premiere:
+                    service.check_gate({**current,'output':frozen_output(current)},lesson,'premiere_produce',j['options'])
+                else:
+                    service.check_gate(current,lesson,'export' if kind=='export_pr' else kind)
             check_rough_input(lesson)
             fn(current,lesson)
         with service.lock:
@@ -421,8 +441,9 @@ def _execute_job(service,j,d):
         from production_voice import transcribe
         j['result']=transcribe(j['options'],work,progress)
         return
-    if kind in {'sample','full','export','export_nle','premiere_produce'}:
-        service.check_gate(d,l,kind)
+    if kind in rendered_tasks:
+        if premiere:service.check_gate(d,l,'premiere_produce',j['options'])
+        else:service.check_gate(d,l,kind)
         issues=material_issues(d,l)
         if issues:raise ValueError('；'.join(issues))
         if not active(d) and (not l.get('composition') or fingerprint(l['composition']['path'])!=l['composition']['fingerprint']):raise ValueError('粗剪文件变化或丢失，请重新核对合成')
@@ -640,14 +661,53 @@ def _execute_job(service,j,d):
         from project_sample_rules import signature
         from production_visual_profile import signature as visual_signature
         update(lambda p,x:x.update(scenes=scenes,design_approval=None,stage='design_review',design_generation=summary,workflow_design_dirty=None,workflow_refresh_content=False,sample_rules_signature=signature(p),visual_profile_signature=visual_signature(p),**timing),'generate_design')
-    elif kind=='premiere_produce':
-        from production_premiere_offline import produce_offline
-        path_step('本机后台 · 可编辑 Premiere 工程')
-        result=produce_offline(service,d,l,work,progress,fps=(j.get('options') or {}).get('fps'))
-        result['job_id']=j['id']
-        update(lambda p,x:(x['artifacts'].append(result),x.update(stage='premiere')),'produce_premiere_project')
-        from production_premiere import supersede_jobs
-        supersede_jobs(service.jobdir,d['id'],l['id'],j['id'])
+    elif premiere:
+        from production_premiere_offline import produce_offline, retry_artifact, retry_offline_movie
+        result=None
+
+        def register(artifact):
+            nonlocal result
+            artifact.update(job_id=j['id'],fps_confirmation=j['fps_confirmation'])
+            def append(project,lesson):
+                if any(a.get('job_id')==j['id'] for a in lesson['artifacts']):
+                    raise ValueError('本任务已有工程登记')
+                lesson['artifacts'].append(artifact)
+                lesson['stage']='premiere'
+            update(append,'produce_premiere_project')
+            result=artifact
+
+        def save_movie(project,lesson):
+            # Merge only movie fields. A concurrent host receipt belongs to the original project.
+            current=next((a for a in lesson['artifacts'] if a.get('id')==result['id']),None)
+            if (not current or current['pr_project']!=result['pr_project']
+                    or current['design_signature']!=result['design_signature']):
+                raise ValueError('本版工程登记已变化，未覆盖交付记录')
+            for key in ('movie','movie_failure_report','delivery_status','delivery_stages'):
+                if key in result:current[key]=result[key]
+                else:current.pop(key,None)
+            if current.get('movie') and current['host_review']['status'] in {'passed','failed'}:
+                current['delivery_status']='host_'+current['host_review']['status']
+
+        try:
+            if kind=='premiere_movie_retry':
+                path_step('仅重试渲染本版成片')
+                result=retry_artifact(service.store,d,l,j['options'])
+                if (result['pr_project']['version']!=j['target_version'] or result['fps']!=j['target_fps']
+                        or result['output_signature']!=j['output_signature']):
+                    raise ValueError('本版工程设置已变化，请重新核对')
+                retry_offline_movie(service,d,l,result,progress)
+            else:
+                path_step('本机后台 · 可编辑 Premiere 工程')
+                produce_offline(service,d,l,work,progress,fps=j['target_fps'],fps_confirmed=j['fps_confirmed'],
+                                target_version=j['target_version'],on_pr_ready=register)
+        except Exception:
+            if result and result.get('delivery_status')=='movie_failed':
+                update(save_movie,'premiere_movie_failed')
+            raise
+        update(save_movie,'premiere_movie_verified')
+        if kind=='premiere_produce':
+            from production_premiere import supersede_jobs
+            supersede_jobs(service.jobdir,d['id'],l['id'],j['id'])
     elif kind=='export_nle':
         from production_nle import export_nle
         result=export_nle(service,d,l,work,progress,fps=(j.get('options') or {}).get('fps'))

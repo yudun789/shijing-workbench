@@ -27,9 +27,12 @@ def frame_ticks(fps=30):
     return SECOND // validate_fps(fps)
 
 
-def resolve_project_fps(project, *, explicit_fps=None, require_confirmed=False):
+def resolve_project_fps(project, *, explicit_fps=None, require_confirmed=False, explicit_confirmed=None):
     if explicit_fps is not None:
-        return validate_fps(explicit_fps)
+        fps=validate_fps(explicit_fps)
+        if require_confirmed and explicit_confirmed is not True:
+            raise ValueError('生成 Premiere 工程前请明确确认本次目标帧率（25 或 30 fps）')
+        return fps
     output=(project or {}).get('output') or {}
     fps=output.get('fps')
     if require_confirmed:

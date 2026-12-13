@@ -328,6 +328,87 @@ class PremiereAgentFlowTests(unittest.TestCase):
         self.assertEqual((row['kind'],row['category'],row['status']),('transition','third_party','unknown'))
         self.assertEqual((row['count'],row['scenes']),(1,['A']))
 
+    def test_t11_retry_rechecks_disk_bytes_after_queue(self):
+        from atomic_json import read
+        from test_premiere_fps import PremiereFpsTests
+
+        case = PremiereFpsTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        service, pid, lid = case.delivery_service()
+        service.queue(pid,lid,'premiere_produce',{'fps':30,'fps_confirmed':True})
+        with patch('production_offline_movie._encode',side_effect=RuntimeError('编码失败')):
+            service._loop()
+        original = service.store.load(pid)['lessons'][0]['artifacts'][0]
+        options = {'artifact_id':original['id'],'project_sha256':original['project_sha256']}
+        retry = service.queue(pid,lid,'premiere_movie_retry',options)
+        Path(original['path']).write_bytes(b'tampered')
+        with patch('production_offline_movie.render_offline_movie') as render:
+            service._loop()
+            render.assert_not_called()
+        blocked = read(service.jobdir/(retry['id']+'.json'))
+        self.assertEqual(blocked['status'], 'blocked')
+        self.assertIn('工程指纹', blocked['error'])
+        self.assertEqual(service.store.load(pid)['lessons'][0]['artifacts'], [original])
+
+    def test_t11_encoding_failure_retains_verified_project_and_retries_only_movie(self):
+        from atomic_json import read
+        from production_media import sha
+        from test_premiere_fps import PremiereFpsTests
+
+        case = PremiereFpsTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        service, pid, lid = case.delivery_service()
+        def artifact():
+            rows = service.store.load(pid)['lessons'][0]['artifacts']
+            self.assertEqual(len(rows), 1)
+            return rows[0]
+
+        job = service.queue(pid,lid,'premiere_produce',{'fps':25,'fps_confirmed':True})
+        snapshots = []
+        def fail_encode(*args, **kwargs):
+            snapshots.append(artifact())
+            raise RuntimeError('编码故障注入')
+        with patch('production_offline_movie._encode',side_effect=fail_encode):
+            service._loop()
+        failed = read(service.jobdir/(job['id']+'.json'))
+        self.assertEqual(failed['status'], 'failed', failed.get('error'))
+        self.assertEqual(snapshots[0]['delivery_stages']['movie_rendered']['status'], 'running')
+        original = artifact()
+        self.assertEqual(original['delivery_status'], 'movie_failed')
+        self.assertIn('编码故障注入', original['delivery_stages']['movie_rendered']['error'])
+        pr = original['pr_project']
+        self.assertEqual(pr['version'], 1)
+        self.assertEqual(sha(pr['path']), pr['sha256'])
+        report = original['structure_report']
+        self.assertEqual(read(report['path'])['project_sha256'], pr['sha256'])
+        self.assertEqual(sha(report['path']), report['sha256'])
+        stamp = Path(pr['path']).stat().st_mtime_ns
+        options = {'artifact_id':original['id'],'project_sha256':pr['sha256']}
+        for invalid in (dict(options,artifact_id='wrong'),dict(options,project_sha256='wrong')):
+            with self.assertRaises(ValueError):
+                service.queue(pid,lid,'premiere_movie_retry',invalid)
+        retry = service.queue(pid,lid,'premiere_movie_retry',options)
+        with patch('production_premiere_offline.NativeTimeline.write',side_effect=AssertionError('重写工程')):
+            service._loop()
+        completed = read(service.jobdir/(retry['id']+'.json'))
+        self.assertEqual(completed['status'], 'done', completed.get('error'))
+        result = artifact()
+        for key in ('id','job_id','project_sha256','pr_project','structure_report','project_dependencies'):
+            self.assertEqual(result[key], original[key])
+        self.assertEqual(Path(pr['path']).stat().st_mtime_ns, stamp)
+        self.assertEqual(sha(pr['path']), pr['sha256'])
+        self.assertEqual(sha(report['path']), report['sha256'])
+        self.assertEqual(result['delivery_status'], 'ready_for_host_review')
+        self.assertEqual({k:v['status'] for k,v in result['delivery_stages'].items()},
+                         dict.fromkeys(('pr_written','pr_verified','movie_rendered','movie_verified'),'passed'))
+        self.assertEqual(sha(result['movie']['path']), result['movie']['sha256'])
+        self.assertEqual(read(result['movie']['report']['path'])['status'], 'passed')
+        self.assertFalse(list(service.store.folder(pid).rglob('*-V2.prproj')))
+        with self.assertRaises(ValueError):
+            service.queue(pid,lid,'premiere_movie_retry',options)
+
     def test_t10_host_preview_requires_owned_audible_independent_export(self):
         from production_premiere_offline import record_host_review
         from production_store import ProjectStore, current_design_signature

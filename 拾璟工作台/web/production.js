@@ -3,7 +3,7 @@ const productionTab=value=>value==='style'?'project_rules':['materials','cuts','
 const $=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let state=null,pid=new URL(location.href).searchParams.get('project')||localStorage.getItem('shijing-project'),lid=new URL(location.href).searchParams.get('lesson'),tab=productionTab(new URL(location.href).searchParams.get('tab')),sid=null,selected=null,toastTimer,drag=null,pendingState=null;
 const roles={intro:'片头',outro:'片尾',person_background:'人物背景板',side:'侧板',full:'全屏底板',sample:'项目样片',sample_project:'样片 Premiere 工程',transition:'转场素材',font:'字体',music:'背景音乐',namebar:'公共人名条（无字底板）',teacher_namebar:'老师专属人名条（已含姓名）',main_video:'正机位视频',side_video:'侧机位视频',audio:'独立音频',script:'文稿',ppt:'PPT',library:'本课素材库',shared_library:'公共素材库'};
-const kinds={agent_keying:'设计 Agent 校准人物抠像与构图',prepare_editing:'一键处理口播、文稿与删剪',voice_instruction:'语音描述转文字',inspect:'检查素材',auditions:'提取全部音轨试听',sync:'同步分析',transcribe:'本地转写',documents:'读取文稿与PPT',cuts:'识别冗余候选',rough_audio:'生成粗剪试听',design_preflight:'整课生成前预检',compose:'剪辑并合成人物',design:'生成设计稿（样片优先）',semantic:'理解教学任务',sample:'三分钟样片',full:'完整成片',export:'可编辑工程',export_pr:'PR原生文字编辑包',premiere_produce:'本机 Agent 制作 Premiere 成片',export_nle:'PR／剪映时间线包',nle_project:'PR／剪映时间线包',key_preview:'预览人物抠像',bundle:'分享规则包',chart:'图表重绘',reference:'参考学习',assemble:'合并已选录制段',audio_preview:'生成已选收音回放',defects:'检查人物跳变',regions:'识别文字区域',sample_rules:'分析项目样片规则',image_search:'联网找图',online:'文字/生图调用',ai_content:'在线内容策划预览',ai_instruction:'在线描述修改预览',ai_probe:'验证API连接与格式'};
+const kinds={agent_keying:'设计 Agent 校准人物抠像与构图',prepare_editing:'一键处理口播、文稿与删剪',voice_instruction:'语音描述转文字',inspect:'检查素材',auditions:'提取全部音轨试听',sync:'同步分析',transcribe:'本地转写',documents:'读取文稿与PPT',cuts:'识别冗余候选',rough_audio:'生成粗剪试听',design_preflight:'整课生成前预检',compose:'剪辑并合成人物',design:'生成设计稿（样片优先）',semantic:'理解教学任务',sample:'三分钟样片',full:'完整成片',export:'可编辑工程',export_pr:'PR原生文字编辑包',premiere_produce:'生成 Premiere 工程与成片',premiere_movie_retry:'仅重试渲染本版成片',export_nle:'PR／剪映时间线包',nle_project:'PR／剪映时间线包',key_preview:'预览人物抠像',bundle:'分享规则包',chart:'图表重绘',reference:'参考学习',assemble:'合并已选录制段',audio_preview:'生成已选收音回放',defects:'检查人物跳变',regions:'识别文字区域',sample_rules:'分析项目样片规则',image_search:'联网找图',online:'文字/生图调用',ai_content:'在线内容策划预览',ai_instruction:'在线描述修改预览',ai_probe:'验证API连接与格式'};
 const statuses={queued:'排队中',running:'处理中',done:'已完成',blocked:'需要处理',failed:'处理失败',interrupted:'可恢复',paused:'已暂停',budget_paused:'因额度暂停',waiting_resource:'等待本机模型资源',cancelling:'正在取消',cancelled:'已取消',superseded:'已被新版替代',needs_fallback_confirm:'等待确认是否回退'};
 kinds.local_instruction='本机理解修改意见';
 kinds.template_study='提炼两层模板库';
@@ -219,6 +219,23 @@ function safeDownloadName(lessonName,version,ext,suffix=''){
  return `${base}_v${version}${suffix}.${ext}`;
 }
 function downloadHref(url,filename){return `${url}${url.includes('?')?'&':'?'}download=${encodeURIComponent(filename)}`}
+async function confirmPremiereDelivery(){
+ const l=lesson(),version=l.next_premiere_version,scope=scopeVersion;
+ if(!Number.isInteger(version)){toast('请刷新课节后再确认版本');return null}
+ const dialog=document.createElement('dialog');
+ dialog.innerHTML='<form method="dialog"><h2>确认本次交付</h2><p>'+esc(l.name)+' · V'+version+'</p>'+
+  '<label>目标帧率<select required name="fps"><option value="">请选择帧率</option><option value="25">25 fps</option><option value="30">30 fps</option></select></label>'+
+  '<p>可编辑 Premiere 工程（.prproj）、成片 MP4、工程与成片回读报告</p>'+
+  '<div class="actions"><button value="cancel" formnovalidate>取消</button><button class="primary" value="ok">确认并生成 V'+version+'</button></div></form>';
+ const select=dialog.querySelector('select');
+ select.value=$('premiere-fps')?.value??String(project().output?.fps||'');
+ document.body.append(dialog);
+ dialog.showModal();
+ await new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
+ dialog.remove();
+ if(dialog.returnValue!=='ok'||scope!==scopeVersion||lesson()?.id!==l.id)return null;
+ return {fps:Number(select.value),fps_confirmed:true,target_version:version};
+}
 function premiereProjectOutput(l,current){
  const projects=l.artifacts.filter(a=>a.kind==='premiere_project').slice().sort((a,b)=>(b.pr_project?.version||0)-(a.pr_project?.version||0));
  if(!projects.length)return '';
@@ -230,7 +247,13 @@ function premiereProjectOutput(l,current){
   const filename=ext=>safeDownloadName(l.name,version,ext);
   const reportName=safeDownloadName(l.name,version,'json','-工程回读');
   const tag=a.id===current?'当前版本':'历史版本（对应旧版设计稿）';
-  const movieReport=a.movie?.report, movieReportName=safeDownloadName(l.name,version,'json','-成片回读');
+  const missing=a.delivery_status==='movie_failed'||a.movie_available===false||!a.movie?.path;
+  const busy=state.jobs.some(j=>j.lesson_id===l.id&&['queued','running','cancelling'].includes(j.status)&&
+    (j.id===a.job_id||j.kind==='premiere_movie_retry'&&j.options?.artifact_id===a.id));
+  const failure=a.delivery_stages?.movie_rendered?.error||a.delivery_stages?.movie_verified?.error;
+  const retry=missing?'<p class="notice">'+esc(busy?'正在处理本版成片…':failure?'成片失败 · '+failure:'本版成片缺失')+'</p>'+
+   (busy?'':'<button type="button" data-movie-retry="'+esc(a.id)+'">仅重试渲染本版成片（V'+esc(version)+'）</button>'):'';
+  const movieReport=a.movie_failure_report||a.movie?.report, movieReportName=safeDownloadName(l.name,version,'json','-成片回读');
   const describe=d=>[d.category==='builtin'?'内置':d.category==='third_party'?'第三方或未知':'待核对',
    d.kind==='transition'?'转场':'效果',d.match_name,d.count?'× '+d.count:'',
    ({sample_transition:'样片转场',project_filter:'工程滤镜',animation_case:'动画案例'})[d.source]||'',
@@ -249,10 +272,10 @@ function premiereProjectOutput(l,current){
   return '<div class="artifact" id="workflow-artifact-'+esc(a.id)+'"><strong>工程 V'+
    esc(version)+' · '+esc(a.fps||30)+' fps · '+esc(states[review.status]||'待人工验收')+'</strong><p class="muted">'+tag+'</p><p>'+esc(a.pr_project.path)+'</p>'+
    (a.project_dependencies?.length?'<details><summary>工程效果与转场依赖</summary><ul>'+a.project_dependencies.map(d=>'<li>'+esc(describe(d))+'</li>').join('')+'</ul></details>':'')+
-   (a.movie?'<p>成片回读 · '+({passed:'通过',failed:'未通过'}[movieReport?.status]||'缺少独立报告')+'</p>':'')+
-   (a.movie?.path_url?'<video controls preload="none" src="'+esc(a.movie.path_url)+'"></video>':'')+
+   retry+(!missing&&a.movie?'<p>成片回读 · '+({passed:'通过',failed:'未通过'}[movieReport?.status]||'缺少独立报告')+'</p>':'')+
+   (!missing&&a.movie?.path_url?'<video controls preload="none" src="'+esc(a.movie.path_url)+'"></video>':'')+
    '<div class="actions"><a href="'+esc(downloadHref(a.path_url,filename('prproj')))+'" download="'+esc(filename('prproj'))+'">下载 .prproj</a>'+
-   (a.movie?.path_url?'<a href="'+esc(downloadHref(a.movie.path_url,filename('mp4')))+'" download="'+esc(filename('mp4'))+'">下载成片 MP4</a>':'')+
+   (!missing&&a.movie?.path_url?'<a href="'+esc(downloadHref(a.movie.path_url,filename('mp4')))+'" download="'+esc(filename('mp4'))+'">下载成片 MP4</a>':'')+
    (movieReport?.path_url?'<a href="'+esc(downloadHref(movieReport.path_url,movieReportName))+'" download="'+esc(movieReportName)+'">下载成片回读报告</a>':'')+
    (a.structure_report?.path_url?'<a href="'+esc(downloadHref(a.structure_report.path_url,reportName))+'" download="'+esc(reportName)+'">下载工程回读报告</a>':'')+
    (a.subtitle_file?.path_url?'<a href="'+esc(downloadHref(a.subtitle_file.path_url,filename('srt')))+'" download="'+esc(filename('srt'))+'">下载字幕</a>':'')+'</div>'+form+'</div>';
@@ -262,7 +285,7 @@ function premiereOutput(l){
  const current=l.workflow?.steps.output.current_artifact_id;
  const videos=l.artifacts.filter(a=>a.kind==='premiere_video').slice().sort((a,b)=>
   (b.pr_project?.version??b.version??0)-(a.pr_project?.version??a.version??0)||(b.created??0)-(a.created??0));
- if(l.layered_design)return '<section class="panel"><h2>Premiere 工程帧率</h2><div class="fields"><label>fps<select id="premiere-fps">'+(![25,30].includes(project().output?.fps)?'<option value="" disabled selected>请选择 25 或 30 fps</option>':'')+'<option value="25" '+(project().output?.fps===25?'selected':'')+'>25 fps</option><option value="30" '+(project().output?.fps===30?'selected':'')+'>30 fps</option></select></label></div><div class="actions"><button id="save-premiere-fps">保存并确认</button><span>'+(project().output?.fps_confirmed?'已确认 '+esc(project().output?.fps)+' fps':'待确认')+'</span></div></section>'+premiereProjectOutput(l,current)+(videos.length?'<section class="panel"><h2>历史成片与 Premiere 工程</h2>'+videos.map((a,index)=>{
+ if(l.layered_design)return '<section class="panel"><h2>Premiere 工程帧率</h2><div class="fields"><label>fps<select id="premiere-fps">'+(![25,30].includes(project().output?.fps)?'<option value="" disabled selected>请选择 25 或 30 fps</option>':'')+'<option value="25" '+(project().output?.fps===25?'selected':'')+'>25 fps</option><option value="30" '+(project().output?.fps===30?'selected':'')+'>30 fps</option></select></label></div><div class="actions"><button id="save-premiere-fps">保存默认帧率</button>'+(current&&l.design_approval?'<button id="premiere-new-version">生成新版工程与成片</button>':'')+'<span>'+(project().output?.fps_confirmed?'默认 '+esc(project().output?.fps)+' fps':'待确认')+'</span></div></section>'+premiereProjectOutput(l,current)+(videos.length?'<section class="panel"><h2>历史成片与 Premiere 工程</h2>'+videos.map((a,index)=>{
   const version=a.pr_project?.version??a.version??index+1;
   const name=(ext,suffix='')=>safeDownloadName(l.name,version,ext,suffix);
   return (
@@ -290,6 +313,14 @@ function queueJobFailure(j){
 function queue(){const d=project(),l=lesson(),cost=d.cost_summary;return `${codexSessionQueue()}<div id="queue-settings-root" data-queue-scope="${esc(queueSettingsScope())}"></div><div class="grid-three"><section class="panel"><p class="muted">项目已记录费用</p><div class="value">${cost.project.actual.toFixed(2)} <small>元</small></div><p class="muted">保留/待结算 ${cost.project.reserved_or_unsettled.toFixed(2)} 元</p></section><section class="panel"><p class="muted">本课已记录费用</p><div class="value">${(cost[lid]?.actual||0).toFixed(2)} <small>元</small></div><p class="muted">本地处理不计API费用</p></section><section class="panel"><label>项目额度<input id="project-budget" type="number" step="0.01" value="${d.budget??''}"></label><label>本课额度<input id="lesson-budget" type="number" step="0.01" value="${l?.budget??''}"></label><div class="actions"><button id="save-budgets">保存额度</button></div></section></div>${productionAISettings()}<details id="provider-details" open><summary>工作台共用 API · 查看与修改</summary><section class="panel"><p class="muted">仅向你配置的兼容接口发送文字。原视频、原音频不上传。密钥在本机加密保存，不放进分享包。</p><div class="fields"><label>服务类型<select id="provider-kind"><option value="text">文字</option><option value="image">生图</option></select></label><label>模型名<input id="provider-model"></label><label>HTTPS完整请求地址<input id="provider-endpoint"></label><label>API密钥<input id="provider-key" type="password" autocomplete="off"></label><label>输入价格（元/百万Token）<input id="price-in" type="number" step="0.001" value="0"></label><label>输出价格（元/百万Token）<input id="price-out" type="number" step="0.001" value="0"></label><label>生图价格（元/张，1536×1024）<input id="price-image" type="number" step="0.001" value="0"></label></div><div class="actions"><button id="save-provider">保存共用 API</button></div><label>文字请求/图片描述<textarea id="online-prompt" rows="3"></textarea></label><label>本次预计最高费用（元）<input id="online-cap" type="number" step="0.01"></label><div class="actions"><button id="run-online">按额度排队调用</button></div><p class="muted">超时不会自动重发；费用未知时继续保留额度，核对账单后处理。</p></section></details><section class="panel"><h2>调用费用明细</h2><p class="muted">金额统一为人民币；使用接口返回用量和你填写的单价记录，核对账单后可以修正。${l?.duration&&cost[lid]?.actual?'本课当前平均 '+(cost[lid].actual/(l.duration/60)).toFixed(3)+' 元/分钟。':'尚无可统计的实际每分钟费用。'}</p><div class="table-scroll"><table><tr><th>课节</th><th>调用</th><th>预计最高</th><th>已记录</th><th>状态</th><th></th></tr>${d.calls.map(c=>`<tr><td>${esc(d.lessons.find(l=>l.id===c.lesson_id)?.name||'项目')}</td><td>${esc(c.purpose)}${c.source_model?'<br><small>'+esc(c.source_model)+'</small>':''}${c.billing?.basis==='deepseek_peak_upper_bound'?'<br><small>高峰单价记录 · 待账单核对</small>':''}</td><td>${c.reserved.toFixed(4)}</td><td>${c.actual==null?'待核对':c.actual.toFixed(4)}</td><td>${esc({reserved:'已预留',sent:'请求中',unknown:'费用待核',usage_recorded:'按用量记录',reconciled:'账单已核对'}[c.status]||c.status)}</td><td><button data-reconcile="${c.id}" ${c.status==='sent'?'disabled':''}>核对实际费用</button></td></tr>`).join('')}</table></div></section><section class="panel" id="queue-jobs-panel"><h2>制作队列</h2>${queueActiveOverview()}<div class="actions"><button id="restore-version">恢复历史项目版本</button></div><p class="muted">视频重处理串行执行。暂停在当前可恢复步骤后生效；技术失败可继续。等待审核和费用暂停不会自动通过。</p>${visibleQueueJobs().map(j=>`<div class="queue-row"><div><strong>${esc(kinds[j.kind]||j.kind)}</strong><p>${esc(statuses[j.status]||j.status)}</p><small>${new Date(j.created*1000).toLocaleString()}</small></div><div>${queueTaskContext(j)}${j.kind==='storyboard'&&['failed','blocked','interrupted','budget_paused','needs_fallback_confirm'].includes(j.status)?'':j.message&&j.message!==j.error?`<p>${esc(j.message)}</p>`:''}${j.status!=='done'?queueTaskProgress(j):''}${j.kind==='storyboard'?queueJobFailure(j):j.error&&j.status!=='needs_fallback_confirm'&&!(j.fallback_reason&&!j.allow_fallback)?`<p class="issues">${esc(j.error)}</p>`:''}${j.kind==='voice_instruction'&&j.result?`<p>识别文字：${esc(j.result.text)}</p><button data-use-voice="${j.id}">放入修改描述框</button>`:''}</div><div class="actions">${['queued','running'].includes(j.status)?`<button data-job="${j.id}" data-op="pause">暂停</button>`:''}${['failed','blocked','paused','interrupted','budget_paused'].includes(j.status)&&!(j.fallback_reason&&!j.allow_fallback)?`<button data-job="${j.id}" data-op="resume">继续</button>`:''}${!['done','cancelled','cancelling','superseded'].includes(j.status)?`<button data-job="${j.id}" data-op="cancel">取消</button>`:''}${(j.status==='needs_fallback_confirm'||(j.fallback_reason&&!j.allow_fallback&&['failed','blocked'].includes(j.status)))?`<div class="fallback-confirm"><p class="notice">${esc(j.fallback_prompt||j.message||'本机 Agent 未能完成任务，是否改用在线 DeepSeek 和本机 Qwen？')}</p><button type="button" data-fallback-job="${j.id}" data-fallback-decision="allow">使用回退</button><button type="button" data-fallback-job="${j.id}" data-fallback-decision="decline" ${j.fallback_declined?'disabled':''}>暂不</button></div>`:''}</div></div>`).join('')||'<p class="muted">尚无任务</p>'}</section>${supersededQueueHistory()}`}
 function wire(){
  wireSessionQueue();wireProjectKnowledge();wireGuidanceLinks();
+ document.querySelectorAll('[data-movie-retry]').forEach(button=>button.onclick=()=>{
+  const artifact=lesson().artifacts.find(a=>a.id===button.dataset.movieRetry);
+  act('task',{kind:'premiere_movie_retry',options:{artifact_id:artifact.id,project_sha256:artifact.pr_project.sha256}});
+ });
+ if($('premiere-new-version'))$('premiere-new-version').onclick=async()=>{
+  const options=await confirmPremiereDelivery();
+  if(options)await act('task',{kind:'premiere_produce',options});
+ };
  document.querySelectorAll('[data-project-host-review]').forEach(form=>form.onsubmit=event=>{
   event.preventDefault();
   const artifact=lesson().artifacts.find(a=>a.id===form.dataset.projectHostReview);

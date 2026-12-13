@@ -231,7 +231,7 @@ class ProductionService:
                         s['reuse_key']=reuse_key(s)
                         if s['reuse_key']:s['reuse_priority']=reuse_priority(s)
                 l['workflow']=workflow_state(d,l,blocked_scene_ids={s['id'] for s in l['scenes'] if s['review_blockers']})
-                l['stage']=lesson_stage(d,l)
+                l['stage']=lesson_stage(d,l,self.store)
             d['cost_summary']=self.costs(d)
             from production_background_variants import catalog
             d['background_options']=catalog(d)
@@ -265,6 +265,14 @@ class ProductionService:
         from production_ai import signature as ai_signature
         active_ids={lesson['id'] for lesson in d['lessons']} if d else set()
         jobs=[j for j in self.jobs() if j['project_id']==pid and (not j.get('lesson_id') or j['lesson_id'] in active_ids)] if d else []
+        if d:
+            from production_premiere_offline import next_offline_version
+            for lesson in d['lessons']:
+                if lesson.get('layered_design'):
+                    lesson['next_premiere_version']=next_offline_version(d,lesson,self.store.folder(pid)/'work',jobs)
+                    for artifact in lesson.get('artifacts',[]):
+                        if artifact['kind']=='premiere_project':
+                            artifact['movie_available']=Path((artifact.get('movie') or {}).get('path') or '').is_file()
         from production_activity import collect
         return {'projects':self.store.list(include_inactive=True),'project':d,'jobs':jobs,
                 'session_tasks':collect(d) if d else [],'local_only_media':True,'version':'2.2-agent-layers',
@@ -381,7 +389,7 @@ class ProductionService:
                         raise ValueError('请填写课节名并选择成片视频及 .prproj 工程')
             if not active(d):d=self.store.with_online_ai(d)
             lesson=self.store.lesson(d,lid) if lid else None
-            allowed={'agent_keying','prepare_editing','common_rules','inspect','auditions','sync','transcribe','cuts','rough_audio','rough_video','compose','documents','design_preflight','design','semantic','sample_rules','sample','full','export','export_nle','premiere_produce','bundle','chart','reference','regions','image_search','image_download','online','key_preview','export_pr','assemble','audio_preview','defects','voice_instruction','local_instruction','ai_content','ai_instruction','ai_probe'}
+            allowed={'agent_keying','prepare_editing','common_rules','inspect','auditions','sync','transcribe','cuts','rough_audio','rough_video','compose','documents','design_preflight','design','semantic','sample_rules','sample','full','export','export_nle','premiere_produce','premiere_movie_retry','bundle','chart','reference','regions','image_search','image_download','online','key_preview','export_pr','assemble','audio_preview','defects','voice_instruction','local_instruction','ai_content','ai_instruction','ai_probe'}
             if kind not in allowed and kind not in {'template_study','storyboard'}:raise ValueError('任务类型无效')
             if kind=='storyboard':
                 if not lesson:raise ValueError('请选择课节')
@@ -444,6 +452,15 @@ class ProductionService:
                 if len(text)>2000 or (not text and not (kind=='local_instruction' and options.get('redesign') is True)):
                     raise ValueError('请填写两千字以内的修改描述')
                 if 'expected_signature' in options and options['expected_signature']!=scene_signature(target):raise ValueError('画面已更新，请刷新后再预览')
+            if kind=='premiere_movie_retry':
+                from production_premiere_offline import retry_artifact
+                if not lesson:raise ValueError('请选择课节')
+                artifact=retry_artifact(self.store,d,lesson,options or {})
+                options={**options,'fps':artifact['fps'],'fps_confirmed':True,
+                         'target_version':artifact['pr_project']['version']}
+                self.check_gate(d,lesson,'premiere_produce',options)
+            if kind=='premiere_produce' and (options or {}).get('fps') is None:
+                raise ValueError('生成 Premiere 工程前请明确确认本次目标帧率（25 或 30 fps）')
             if kind in {'sample','full','export','export_pr','export_nle','premiere_produce'}:self.check_gate(d,lesson,'export' if kind=='export_pr' else kind,options)
             if kind=='export_pr':raise ValueError('本机Adobe原生文字模板导出尚未跑通，已后移；请使用本地可编辑工程或PR/剪映时间线包')
             editing={'prepare_editing','audio_preview','transcribe','documents','cuts'}
@@ -465,13 +482,28 @@ class ProductionService:
                 from production_voice import prepare
                 options=prepare(self.store.folder(pid)/'voice-input'/job_id,options or {},lesson)
             if kind=='premiere_produce':
+                from production_premiere_offline import next_offline_version
                 from production_premiere_layers import resolve_project_fps
-                target_fps=resolve_project_fps(d,explicit_fps=(options or {}).get('fps'),require_confirmed=True)
+                target_fps=resolve_project_fps(d,explicit_fps=options['fps'],require_confirmed=True,
+                                               explicit_confirmed=options.get('fps_confirmed'))
+                version=next_offline_version(d,lesson,self.store.folder(pid)/'work',self.jobs())
+                if options.get('target_version',version)!=version:
+                    raise ValueError('工程版本已变化，请重新确认本次交付')
+                options={'fps':target_fps,'fps_confirmed':True,'target_version':version}
+                if d['output'].get('fps')!=target_fps or d['output'].get('fps_confirmed') is not True:
+                    d['output'].update(fps=target_fps,fps_confirmed=True)
+                    d=self.store.save(d,'confirm_premiere_fps',expected=d['revision'])
             j={'id':job_id,'project_id':pid,'lesson_id':lid,'kind':kind,'options':options or {},'input_version':lesson['input_version'] if lesson else None,
                'design_signature':current_design_signature(lesson) if lesson else None,'style_signature':style_signature(d),
                'output_signature':digest(d['output']),'project_rules_signature':generation_signature(d),
                'run_id':uid(),'state_version':1,'status':'queued','phase':'waiting','message':'等待执行','created':now(),'checkpoints':{},'error':None}
-            if kind=='premiere_produce':j['target_fps']=target_fps
+            if kind in {'premiere_produce','premiere_movie_retry'}:
+                j.update(target_fps=options['fps'],fps_confirmed=True,target_version=options['target_version'])
+                if kind=='premiere_produce':
+                    j['fps_confirmation']={'fps':target_fps,'confirmed_at':now(),'lesson_id':lid,'target_version':version}
+                else:
+                    j['output_signature']=artifact['output_signature']
+                    j['fps_confirmation']=artifact.get('fps_confirmation')
             from queue_context import project_context
             j.update(project_context(d,lid))
             if kind=='design' and (options or {}).get('review_only') is True:
@@ -588,7 +620,8 @@ class ProductionService:
     def check_gate(self,d,l,kind,options=None):
         if kind=='premiere_produce':
             from production_premiere_layers import resolve_project_fps
-            resolve_project_fps(d,explicit_fps=(options or {}).get('fps'),require_confirmed=True)
+            resolve_project_fps(d,explicit_fps=(options or {}).get('fps'),require_confirmed=True,
+                                explicit_confirmed=(options or {}).get('fps_confirmed'))
             from course_fonts import require_sample_fonts_resolved
             require_sample_fonts_resolved(d)
         if not l:raise ValueError('请选择课节')
@@ -637,6 +670,8 @@ class ProductionService:
         if not agent:
             from production_preflight import require_design
             require_design(d,l)
+        if kind=='premiere_produce' and (options or {}).get('fps') is None:
+            raise ValueError('生成 Premiere 工程前请明确确认本次目标帧率（25 或 30 fps）')
         if kind=='full' and not l.get('sample_approval'):raise ValueError('请先审核通过三分钟样片')
         if kind=='full' and l['sample_approval'].get('style_version')!=d['style_version']:raise ValueError('整套风格已变更，请重新审核样片')
     def manage_job(self,pid,action,p):
@@ -691,7 +726,10 @@ class ProductionService:
                         raise ValueError('同类任务已在排队或运行')
                 if j.get('kind')=='premiere_produce' and j.get('lesson_id'):
                     from production_premiere_feedback import current
-                    if current(self.store.lesson(d,j['lesson_id'])):
+                    lesson=self.store.lesson(d,j['lesson_id'])
+                    if any(a.get('job_id')==j['id'] and a['kind']=='premiere_project' for a in lesson['artifacts']):
+                        raise ValueError('工程已登记，请在 Premiere 制作页仅重试渲染本版成片')
+                    if current(lesson):
                         raise ValueError('请先交付或结束本课已有的 Premiere 修改')
                 if j.get('status')=='needs_fallback_confirm' or (j.get('fallback_reason') and not j.get('allow_fallback')):
                     raise ValueError('请先确认是否使用看图回退')
@@ -1126,6 +1164,12 @@ class ProductionService:
                 next_step=step.get('action') or {}
                 if not step.get('open') or next_step.get('kind')!='task' or next_step.get('value')!=p.get('kind'):
                     raise ValueError('当前制作步骤已更新，请刷新后按下一步操作')
+                if p['kind']=='premiere_produce':
+                    options=p.get('options') or {key:p[key] for key in ('fps','fps_confirmed','target_version') if key in p}
+                    if not options:
+                        # A legacy workflow request can ask for confirmation but cannot enqueue a job.
+                        return {'kind':p['kind'],'status':'confirmation_required','message':'请确认本次帧率与交付版本'}
+                    return self.queue(pid,lid,p['kind'],options)
                 return self.queue(pid,lid,p['kind'])
         if action in {'confirm_agent_fallback','job'}:
             with self.lock:

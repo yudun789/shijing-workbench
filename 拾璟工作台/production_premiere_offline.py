@@ -936,19 +936,38 @@ def extract_project_dependencies(final_root, report, cases):
             for row in report['project_dependencies'] if row['requires_host_check']]
 
 
-def produce_offline(service,project,lesson,work,progress,*,fps=None):
+def next_offline_version(project,lesson,work_root,jobs):
+    from production_premiere import next_premiere_version
+    versions=[row['pr_project']['path'] for row in lesson.get('premiere_revisions',[]) if row.get('pr_project')]
+    for row in jobs:
+        if (row['kind'],row['project_id'],row.get('lesson_id'))==('premiere_produce',project['id'],lesson['id']):
+            versions.extend((work_root/row['id']).glob('课节-V*.prproj'))
+    recorded=[(row.get('pr_project') or {}).get('version',0) for row in lesson.get('artifacts',[])]
+    highest=max((n for n in recorded if type(n) is int),default=0)
+    return max(next_premiere_version(lesson,versions),highest+1)
+
+
+def produce_offline(service,project,lesson,work,progress,*,fps=None,fps_confirmed=None,
+                    target_version=None,on_pr_ready=None):
     from course_fonts import require_sample_fonts_resolved
     require_sample_fonts_resolved(project)
     from atomic_json import write
     from decision_engine import digest
     from production_animation_cases import resolve_plan
     from production_media import fingerprint,probe,sha
-    from production_premiere import build_timeline,next_premiere_version
+    from production_premiere import build_timeline
     from production_premiere_compatibility import inspect
     from production_premiere_layers import finish_graphics
     from production_store import current_design_signature,now,uid
 
-    target_fps=resolve_project_fps(project,explicit_fps=fps,require_confirmed=True)
+    # Standalone callers can still use the explicitly confirmed project setting.
+    output=project.get('output') or {}
+    if on_pr_ready is None and fps_confirmed is None and fps==output.get('fps'):
+        fps_confirmed=output.get('fps_confirmed')
+    if on_pr_ready is not None and fps is None:
+        raise ValueError('生成 Premiere 工程前请明确确认本次目标帧率（25 或 30 fps）')
+    target_fps=resolve_project_fps(project,explicit_fps=fps,require_confirmed=True,
+                                   explicit_confirmed=fps_confirmed)
     source=project.get('shared',{}).get('sample_project')
     if not source:
         raise ValueError('请先登记用于离线工程写入的 Premiere 样品工程')
@@ -969,11 +988,9 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None):
         raise ValueError(f'Premiere 母版离线兼容检查未通过：{failed}')
     plan,cases=resolve_plan(service.store,project,lesson,fps=target_fps)
     animation=(plan,cases) if plan else None
-    versions=[row['pr_project']['path'] for row in lesson.get('premiere_revisions',[]) if row.get('pr_project')]
-    for row in service.jobs():
-        if (row['kind'],row['project_id'],row.get('lesson_id'))==('premiere_produce',project['id'],lesson['id']):
-            versions.extend((work.parent/row['id']).glob('课节-V*.prproj'))
-    version=next_premiere_version(lesson,versions)
+    version=next_offline_version(project,lesson,work.parent,service.jobs())
+    if target_version is not None and target_version!=version:
+        raise ValueError('工程版本已变化，请重新确认本次交付')
     progress('premiere_produce','准备已确认的素材、序列、轨道和课程标记')
     sampled_keying=offline_presenter_keying(project,lesson,work,progress)
     timeline_lesson={**lesson,'_premiere_keying':sampled_keying} if sampled_keying else lesson
@@ -1034,7 +1051,10 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None):
             raster.append({'scene':scene['id'],'layer':layer['id'],'source':layer.get('source'),
                            'path':layer['path'],'reason':category})
     progress('premiere_produce','后台写入 Premiere 原生序列和源媒体关联')
+    if filename.exists():
+        raise ValueError('本版工程已存在，禁止覆盖')
     NativeTimeline(donor,fps=target_fps).write(pending,timeline)
+    written_at=now()
     timeline_result=verify_native_timeline(pending,timeline)
     progress('premiere_produce','写入并回读原生文字、形状和批准动画')
     report=finish_graphics(pending,project,lesson,timeline,animation=animation,strict_native=True,fps=target_fps)
@@ -1077,30 +1097,148 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None):
                   sequences=final_sequences,**({'offline_keying':sampled_keying} if sampled_keying else {}))
     requirements=extract_project_dependencies(final_root,report,cases)
     report_path=work/f'课节-V{version}-工程回读.json'
+    keying=sampled_keying or lesson.get('keying') or project.get('keying') or {}
+    report.update(fps_confirmed=True,movie_inputs={'folder':str(folder),'timeline':timeline,'keying':keying})
     write(report_path,report)
     pending.replace(filename)
-    media_assets=lesson.get('assets') or {}
-    main_path=((media_assets.get('main_video') or {}).get('path'))
-    audio_path=((lesson.get('selected_audio') or {}).get('path'))
-    has_prepared=(Path(folder)/'图层').is_dir() or any((Path(folder)/name).is_file()
-                                                        for name in ('正机位-未抠像.mp4','讲师完整收音.wav'))
-    movie=None
-    if (lesson.get('kept_spans') and main_path and audio_path and
-            Path(main_path).is_file() and Path(audio_path).is_file() and has_prepared):
-        from production_offline_movie import render_offline_movie
-        keying=sampled_keying or lesson.get('keying') or project.get('keying') or {}
-        movie=render_offline_movie(service,project,lesson,timeline,keying,folder,work,progress,
-                                   version=version,fps=target_fps)
-        report['movie']=movie
+    verified_at=now()
+    artifact={'id':uid(),'kind':'premiere_project','path':str(filename),'fps':target_fps,'fps_confirmed':True,
+              'project_sha256':report['project_sha256'],
+              'pr_project':{'path':str(filename),'sha256':report['project_sha256'],'version':version},
+              'subtitle_file':{'path':str(folder/'字幕.srt')},
+              'structure_report':{'path':str(report_path),'sha256':sha(report_path)},
+              'created':verified_at,'design_signature':signature,'input_version':lesson['input_version'],
+              'style_version':project['style_version'],'output_signature':digest(project['output']),
+              'project_dependencies':report['project_dependencies'],
+              'host_review':{'status':'pending','dependencies':requirements},
+              'delivery_status':'pr_only','delivery_stages':{
+                  'pr_written':{'status':'passed','at':written_at},
+                  'pr_verified':{'status':'passed','at':verified_at},
+                  'movie_rendered':{'status':'running','at':verified_at},
+                  'movie_verified':{'status':'pending','at':verified_at}}}
+    if on_pr_ready:
+        on_pr_ready(artifact)
+    else:
+        # Standalone engineering checks may have no prepared movie media.
+        main=((lesson.get('assets') or {}).get('main_video') or {}).get('path')
+        audio=(lesson.get('selected_audio') or {}).get('path')
+        if not (lesson.get('kept_spans') and main and audio and Path(main).is_file() and Path(audio).is_file()
+                and any((folder/name).exists() for name in ('图层','正机位-未抠像.mp4','讲师完整收音.wav'))):
+            artifact['delivery_stages']['movie_rendered']['status']='pending'
+            return artifact
+    _render_delivery(service,project,lesson,artifact,report['movie_inputs'],work,progress,
+                     require_receipt=on_pr_ready is not None)
+    if not on_pr_ready:
+        report['movie']=artifact['movie']
         write(report_path,report)
-    return {'id':uid(),'kind':'premiere_project','path':str(filename),'fps':target_fps,
-            'pr_project':{'path':str(filename),'sha256':report['project_sha256'],'version':version},
-            'subtitle_file':{'path':str(folder/'字幕.srt')},'structure_report':{'path':str(report_path)},
-            **({'movie':movie} if movie else {}),
-            'created':now(),'design_signature':signature,'input_version':lesson['input_version'],
-            'style_version':project['style_version'],'output_signature':digest(project['output']),
-            'project_dependencies':report['project_dependencies'],
-            'host_review':{'status':'pending','dependencies':requirements}}
+        artifact['structure_report']['sha256']=sha(report_path)
+    return artifact
+
+
+def _render_delivery(service,project,lesson,artifact,inputs,work,progress,*,require_receipt=True):
+    from atomic_json import read
+    from production_media import sha
+    from production_offline_movie import render_offline_movie
+    from production_store import now
+
+    version=artifact['pr_project']['version']
+    fps=artifact['fps']
+    stages=artifact['delivery_stages']
+    report_path=work/f'课节-V{version}-成片回读.json'
+    previous=report_path.stat().st_mtime_ns if report_path.exists() else None
+    artifact.pop('movie_failure_report',None)
+    artifact.pop('movie',None)
+    try:
+        # The renderer returns only after verify_offline_movie has read the encoded MP4.
+        movie=render_offline_movie(service,project,lesson,inputs['timeline'],inputs['keying'],
+                                   Path(inputs['folder']),work,progress,version=version,fps=fps)
+        if require_receipt and not movie.get('report'):
+            raise ValueError('成片缺少独立回读报告')
+        if movie.get('report'):
+            if (movie['report'].get('status')!='passed' or Path(movie['report']['path'])!=report_path
+                    or sha(report_path)!=movie['report']['sha256'] or Path(movie['path'])!=work/f'课节-V{version}.mp4'
+                    or not Path(movie['path']).is_file()):
+                raise ValueError('成片或回读报告与本版登记不一致')
+            receipt=read(report_path)
+            if (receipt.get('status')!='passed' or receipt.get('version')!=version
+                    or receipt.get('target_fps')!=fps or receipt.get('movie_sha256')!=movie['sha256']
+                    or not receipt.get('checks',{}).get('frame_rate')):
+                raise ValueError('成片回读与本版工程不一致')
+        if sha(artifact['pr_project']['path'])!=artifact['pr_project']['sha256']:
+            raise ValueError('渲染期间工程指纹已变化')
+    except Exception as exc:
+        artifact['delivery_status']='movie_failed'
+        failure={'status':'failed','at':now(),'error':str(exc)}
+        stages['movie_rendered']=failure
+        if report_path.is_file() and report_path.stat().st_mtime_ns!=previous:
+            artifact['movie_failure_report']={'path':str(report_path),'sha256':sha(report_path)}
+            stages['movie_verified']=failure.copy()
+        raise
+    stages['movie_rendered']={'status':'passed','at':now()}
+    stages['movie_verified']={'status':'passed','at':now()}
+    artifact.update(movie=movie,delivery_status='ready_for_host_review')
+
+
+def retry_artifact(store,project,lesson,options):
+    from production_media import sha
+    from production_store import current_design_signature
+
+    artifact_id=options.get('artifact_id')
+    artifact=next((a for a in lesson['artifacts'] if a.get('kind')=='premiere_project'
+                   and a.get('id')==artifact_id),None)
+    if not artifact_id or not artifact:
+        raise ValueError('请选择本课已登记的工程版本')
+    pr=artifact['pr_project']
+    signature=current_design_signature(lesson)
+    if (artifact.get('design_signature')!=signature or (lesson.get('design_approval') or {}).get('signature')!=signature
+            or artifact.get('input_version')!=lesson['input_version'] or artifact.get('style_version')!=project['style_version']):
+        raise ValueError('设计或素材已变化，无法重试本版成片')
+    path=store.owned_path(project['id'],pr['path'])
+    if (not path.is_file() or path.suffix.lower()!='.prproj' or not pr.get('sha256')
+            or type(pr.get('version')) is not int or pr['version']<1 or artifact.get('path')!=pr['path']
+            or options.get('project_sha256')!=pr['sha256'] or sha(path)!=pr['sha256']
+            or artifact.get('project_sha256',pr['sha256'])!=pr['sha256']):
+        raise ValueError('工程指纹已变化，请核对原版工程')
+    stages=artifact.get('delivery_stages')
+    if stages is not None and any(stages.get(k,{}).get('status')!='passed' for k in ('pr_written','pr_verified')):
+        raise ValueError('原工程尚未通过回读')
+    if artifact.get('delivery_status')!='movie_failed' and Path((artifact.get('movie') or {}).get('path') or '').is_file():
+        raise ValueError('本版已有成片，无需重试')
+    validate_fps(artifact.get('fps'))
+    return artifact
+
+
+def retry_offline_movie(service,project,lesson,artifact,progress):
+    from atomic_json import read
+    from production_media import sha
+    from production_store import now
+
+    pr=artifact['pr_project']
+    saved=retry_artifact(service.store,project,lesson,{'artifact_id':artifact['id'],'project_sha256':pr['sha256']})
+    if saved!=artifact:
+        raise ValueError('工程登记已变化')
+    work=Path(pr['path']).parent
+    record=artifact['structure_report']
+    path=service.store.owned_path(project['id'],record['path'])
+    if not path.is_file() or (record.get('sha256') and sha(path)!=record['sha256']):
+        raise ValueError('原工程回读报告缺失或已变化')
+    report=read(path)
+    if (report.get('project_sha256')!=pr['sha256'] or report.get('version')!=pr['version']
+            or report.get('target_fps')!=artifact['fps'] or report.get('design_signature')!=artifact['design_signature']):
+        raise ValueError('原工程回读报告与本版登记不一致')
+    inputs=report.get('movie_inputs')
+    if not inputs:
+        folder=work/'timeline'
+        inputs={'folder':str(folder),'timeline':read(folder/'nle-task.json')['timeline'],
+                'keying':report.get('offline_keying') or lesson.get('keying') or project.get('keying') or {}}
+    timeline=inputs['timeline']
+    if (timeline['rate']['fps']!=artifact['fps'] or timeline.get('sequenceVersion',pr['version'])!=pr['version']):
+        raise ValueError('原时间线版本或帧率与本版登记不一致')
+    stages=artifact.setdefault('delivery_stages',{key:{'status':'passed','at':artifact['created']}
+                                                  for key in ('pr_written','pr_verified')})
+    stages.update(movie_rendered={'status':'running','at':now()},movie_verified={'status':'pending','at':now()})
+    _render_delivery(service,project,lesson,artifact,inputs,work,progress)
+    return artifact
 
 
 def record_host_review(store,project,lesson,request):
@@ -1181,5 +1319,7 @@ def record_host_review(store,project,lesson,request):
     if preview_path:
         record['preview']=preview_record
     artifact['host_review']=record
+    if artifact.get('movie'):
+        artifact['delivery_status']='host_passed' if status=='passed' else 'host_failed'
     store.save(project,'record_premiere_host_review',expected=project['revision'])
     return record

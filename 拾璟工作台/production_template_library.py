@@ -411,9 +411,11 @@ def prepare_closure(store, pid):
     with store.lock:
         project = store.load(pid)
         require_active_project(project)
-        verified = template_deliveries(store,project)
+        missing = {}
+        verified = template_deliveries(store,project,missing=missing)
         if not verified:
-            raise ValueError('当前项目没有已审核且已交付的有效课节')
+            details = [' · '.join([lesson['name'], *missing[lesson['id']]]) for lesson in project['lessons']]
+            raise ValueError('；'.join(['当前项目没有已审核且已交付的有效课节', *details]))
         library = project_library(store,pid)
         matching = [sample for sample in library['samples'].values()
                     if (sample['video_sha256'], sample['project_sha256']) in verified]
@@ -428,4 +430,4 @@ def prepare_closure(store, pid):
         library['closure'] = {'delivery_refs':[verified[(s['video_sha256'],s['project_sha256'])] for s in matching],
                               'candidates':rows}
         write(project_file(store,pid),library)
-        return {'candidates': len(rows)}
+        return {'candidates': len(rows), 'missing_reasons': missing}

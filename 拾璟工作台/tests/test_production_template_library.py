@@ -124,6 +124,50 @@ class TemplateLibraryTest(unittest.TestCase):
         self.assertEqual(approved['roles']['title']['font'],'Font-A')
         self.assertEqual(approved['version'],1)
 
+    def test_t17_closure_checks_both_files_and_host_before_extracting(self):
+        from production_knowledge import template_deliveries
+        folder = self.store.folder(self.a)
+        video, pr = folder/'version.mp4', folder/'version.prproj'
+        video.write_bytes(b'approved video')
+        pr.write_bytes(b'approved project')
+        sample = self.sample(self.a,1,'Font-A',paths=(video,pr))
+        install(self.store,self.a,[sample])
+        project = self.store.add_lesson(self.a,'待核验课节')
+        lesson = project['lessons'][0]
+        lesson['scenes'] = [{'id':'s1','plan':{'mode':'layered','scene':{'start':0,'end':6},'layers':[]}}]
+        signature = current_design_signature(lesson)
+        lesson['design_approval'] = {'signature':signature}
+        native = {'id':'current','kind':'premiere_project','design_signature':signature,'path':str(pr),
+                  'pr_project':{'path':str(pr),'sha256':verified_file(pr),'version':1},
+                  'movie':{'path':str(video),'sha256':verified_file(video)},
+                  'delivery_stages':{k:{'status':'passed','at':1} for k in
+                                     ('pr_written','pr_verified','movie_rendered','movie_verified')},
+                  'host_review':{'status':'passed'}}
+        legacy = {'id':'legacy','kind':'premiere_video','design_signature':signature,
+                  'path':str(video),'pr_project':{'path':str(pr)}}
+        for row, reason in [(legacy,None),(dict(native,movie=None),'成片未登记'),
+                            (dict(native,movie={'path':str(folder/'gone.mp4')}),'成片文件缺失'),
+                            (dict(native,host_review={'status':'pending'}),'待宿主验收'),
+                            (dict(native,host_review={'status':'failed'}),'宿主验收未通过'),
+                            (native,None)]:
+            with self.subTest(reason=reason,kind=row['kind']):
+                lesson['artifacts'] = [row]
+                self.store.save(project,'fixture')
+                deliveries = template_deliveries(self.store,project)
+                if reason:
+                    self.assertFalse(deliveries)
+                    with self.assertRaisesRegex(ValueError,reason):
+                        prepare_closure(self.store,self.a)
+                else:
+                    self.assertEqual(deliveries[(verified_file(video),verified_file(pr))]['artifact_id'],row['id'])
+                    self.assertEqual(prepare_closure(self.store,self.a)['candidates'],1)
+        candidate = self.candidate(self.a)
+        video.write_bytes(b'tampered video')
+        with self.assertRaisesRegex(ValueError,'成片 SHA-256'):
+            prepare_closure(self.store,self.a)
+        with self.assertRaisesRegex(ValueError,'交付发生变化'):
+            self.decide(self.a,candidate,'approve')
+
     def test_closure_requires_the_approved_delivery_and_reuses_without_its_project(self):
         movie = self.store.folder(self.a)/'已交付.mp4'
         project_file_path = movie.with_suffix('.prproj')

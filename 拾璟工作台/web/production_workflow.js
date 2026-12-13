@@ -86,7 +86,11 @@ async function flowRun(){
  const owner=workbenchKey(),section=tab;
  flowSending=owner+':'+section;refreshWorkflowPanel();
  try{
-  if(action.kind==='task')await act('workflow_task',{step:section==='project_rules'?'cuts':section,kind:action.value});
+  if(action.kind==='task'){
+   const options=action.value==='premiere_produce'?await confirmPremiereDelivery():undefined;
+   if(action.value==='premiere_produce'&&(!options||owner!==workbenchKey()||tab!==section))return;
+   await act('workflow_task',{step:section==='project_rules'?'cuts':section,kind:action.value,options});
+  }
   if(action.kind==='start'&&await act('workflow_start',{expected_revision:project().revision})&&owner===workbenchKey()&&tab===section)flowGo('cuts');
   if(action.kind==='approve_design'&&await act('approve_design')&&owner===workbenchKey()&&tab===section&&flowOpen('output'))flowGo('output');
   if(action.kind==='approve_sample')await act('approve_sample',{artifact_id:action.value});

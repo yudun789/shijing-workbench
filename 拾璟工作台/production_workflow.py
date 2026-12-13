@@ -79,19 +79,27 @@ def documents_ready(lesson):
 
 def current_artifact(project,lesson,kind):
     design=current_design_signature(lesson);output=digest(project['output'])
+    def output_matches(artifact):
+        if kind=='premiere_project' and artifact.get('fps_confirmation'):
+            # A later default for another lesson does not change this version's approved rate.
+            frozen={**project['output'],'fps':artifact['fps'],'fps_confirmed':True}
+            return artifact.get('output_signature')==digest(frozen)
+        return artifact.get('output_signature',output)==output
     return next((a for a in reversed(lesson['artifacts']) if a['kind']==kind and
                  a.get('design_signature')==design and a.get('input_version',lesson['input_version'])==lesson['input_version'] and
-                 a.get('output_signature',output)==output and a.get('style_version',project['style_version'])==project['style_version'] and
+                 output_matches(a) and a.get('style_version',project['style_version'])==project['style_version'] and
                  a.get('created',0)>=lesson.get('sample_reset_at',0)),None)
 
-def lesson_stage(project,lesson):
+def lesson_stage(project,lesson,store=None):
     scenes=lesson.get('scenes') or []
     if not scenes:
         return lesson.get('stage','materials')
-    if lesson.get('layered_design'):
-        published=current_artifact(project,lesson,'premiere_video')
-        if published and Path(published['path']).is_file():
+    if any(a.get('kind') in {'premiere_project','premiere_video'} for a in lesson.get('artifacts',[])):
+        from production_knowledge import resolve_delivery
+        delivery=resolve_delivery(store,project,lesson,display=True)
+        if delivery['status']=='accepted' or (delivery['kind']=='premiere_video' and delivery['status']=='movie_ready'):
             return 'completed'
+    if lesson.get('layered_design'):
         if not lesson.get('workflow_design_dirty') and all(s.get('approval')==scene_signature(s) for s in scenes):
             if (lesson.get('design_approval') or {}).get('signature')==current_design_signature(lesson):
                 return 'premiere'
@@ -277,15 +285,19 @@ def state(project,lesson,blocked_scene_ids=()):
                       hint='当前设计稿有未确认改动；历史 Premiere 工程和成片仍可查看与下载，确认整课设计稿后可生成新版。',
                       action=next_action('返回确认新版设计稿','goto','design'))
     elif design_ok and layered:
-        native=current_artifact(project,lesson,'premiere_project')
-        produced=current_artifact(project,lesson,'premiere_video')
-        if produced and not Path(produced['path']).is_file():
-            produced=None
-        result=native if native and Path(native['path']).is_file() else produced
+        from production_knowledge import resolve_delivery
+        delivery=resolve_delivery(None,project,lesson,display=True)
+        result=next((a for a in premiere_history if a.get('id') and a['id']==delivery['artifact_id']),None)
         if result and result['kind']=='premiere_project':
             status={'passed':'人工验收通过','failed':'人工验收未通过'}
-            output.update(status=status.get(result.get('host_review',{}).get('status'),'工程待人工验收'),
-                          current_artifact_id=result['id'],hint='在 Premiere 人工核验对应版本，随后登记回执。',
+            missing=not Path((result.get('movie') or {}).get('path') or '').is_file()
+            label='成片失败' if result.get('delivery_status')=='movie_failed' else '工程已完成，待出成片' if missing else None
+            review=status.get(result.get('host_review',{}).get('status'),'工程待人工验收')
+            hint='工程已保留，可单独重试本版成片。' if label else '在 Premiere 人工核验对应版本，随后登记回执。'
+            if delivery['status']=='needs_reverify' and not label:
+                review='交付待复核'
+                hint='；'.join(delivery['missing_reasons'])
+            output.update(status=label or review,current_artifact_id=result['id'],hint=hint,
                           action=next_action('查看工程与回执','focus','workflow-artifact-'+result['id']))
         else:
             output.update(status='成片已发布' if result else '待后台生成 Premiere 工程',
