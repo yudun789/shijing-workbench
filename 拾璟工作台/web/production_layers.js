@@ -144,7 +144,7 @@ const layerAlignPaths={
 function layerAlignButton(group,key,label,enabled,pressed=false){
  return `<button type="button" class="align-icon-btn" data-layer-${group}="${key}" title="${label}" aria-label="${label}" aria-pressed="${pressed}" ${enabled?'':'disabled'}><svg viewBox="0 0 18 18" aria-hidden="true"><path d="${layerAlignPaths[key]}" fill="currentColor"/></svg></button>`;
 }
-function layerSelectionTools(){return `<section class="layer-selection-tools" aria-label="多选图层工具"><div class="layer-selection-heading"><strong id="layer-selected-count">已选 1 个图层</strong><button type="button" id="layer-select-text">全选文字</button><button type="button" id="layer-clear-multi">取消多选</button></div><details><summary>多选图层</summary><div id="layer-multi-list" class="layer-multi-list"></div></details><div class="layer-align-tools"><span>文字对齐</span><div id="layer-text-align-tools" class="align-icon-row" role="group" aria-label="文字对齐"></div><span>图层对齐与分布</span><div id="layer-box-align-tools" class="align-icon-row" role="group" aria-label="图层对齐与分布"></div></div></section>`}
+function layerSelectionTools(){return `<section class="layer-selection-tools" aria-label="多选图层工具"><div class="layer-selection-heading"><strong id="layer-selected-count">已选 1 个图层</strong><button type="button" id="layer-select-text">全选文字</button><button type="button" id="layer-clear-multi">取消多选</button></div><details><summary>多选图层</summary><div id="layer-multi-list" class="layer-multi-list"></div></details><div class="layer-align-tools"><span>文字对齐</span><div id="layer-text-align-tools" class="align-icon-row" role="group" aria-label="文字对齐"></div><label class="layer-align-ref">对齐参照<select id="layer-align-ref"><option value="selection">选区边界</option><option value="key">关键对象（主选图层）</option><option value="canvas">画板 1920×1080</option></select></label><span>图层对齐与分布</span><div id="layer-box-align-tools" class="align-icon-row" role="group" aria-label="图层对齐与分布"></div></div></section>`}
 
 function layerWorkspace(s){
  return '<div class="review-editor-heading"><div><button id="review-back">返回整课总览</button><span>'+esc(s.id+' · '+reviewState(s))+'</span></div><h2>'+esc(s.plan.scene.title)+'</h2><div class="review-skip"><button id="review-prev">上一画面</button><button id="review-next">下一画面</button></div></div>'+
@@ -183,12 +183,80 @@ wire=function(){
  if(history)history.onclick=()=>downloadDesignHistory(history);
 };
 
+const layerDrafts=new Map();
+// A lesson can reuse scene and layer IDs from another lesson.
+const otherLessonDrafts=new Map();
+let layerDraftScope=null;
+function useLayerScope(){
+ const scope=workbenchKey();
+ if(scope===layerDraftScope)return;
+ if(layerDrafts.size)otherLessonDrafts.set(layerDraftScope,new Map(layerDrafts));
+ layerDrafts.clear();
+ for(const [key,draft] of otherLessonDrafts.get(scope)||[])layerDrafts.set(key,draft);
+ otherLessonDrafts.delete(scope);
+ layerDraftScope=scope;
+}
+function hasUnsavedLayerDrafts(sceneId){
+ return [...layerDrafts.keys()].some(key=>key.startsWith(sceneId+':'));
+}
+function isEditingLayerFields(){
+ const canvas=$('layered-canvas');
+ return !!(canvas?.layerBusy||document.activeElement?.matches('#layer-fields input,#layer-fields textarea,#layer-fields select'));
+}
+
+function computeAlignOperations(picked,key,alignRef='selection',selectedLayer=null){
+ if(picked.length<(alignRef==='canvas'?1:2))return [];
+ const vertical=['top','middle','bottom'].includes(key);
+ const pos=vertical?'y':'x',size=vertical?'h':'w';
+ const anchor=alignRef==='key'?picked.find(l=>l.id===(selectedLayer?.id??selectedLayer)):null;
+ if(alignRef==='key'&&!anchor)return [];
+ const bounds=anchor?[anchor]:picked;
+ const start=alignRef==='canvas'?0:Math.min(...bounds.map(l=>l[pos]));
+ const end=alignRef==='canvas'?(vertical?1080:1920):Math.max(...bounds.map(l=>l[pos]+l[size]));
+ return picked.filter(l=>l!==anchor).map(l=>{
+  const target=['left','top'].includes(key)?start:['center','middle'].includes(key)?(start+end-l[size])/2:end-l[size];
+  return {id:l.id,patch:{[pos]:Math.round(target)}};
+ });
+}
+function computeDistributeOperations(picked,axis){
+ if(picked.length<3)return {operations:[],gap:0,hasOverlap:false};
+ const horizontal=axis==='x'||axis==='horizontal'||axis==='distribute_h';
+ const pos=horizontal?'x':'y',size=horizontal?'w':'h';
+ const sorted=picked.slice().sort((a,b)=>a[pos]-b[pos]||a.id-b.id);
+ const inner=sorted.slice(1,-1);
+ let cursor=sorted[0][pos]+sorted[0][size];
+ const gap=(sorted.at(-1)[pos]-cursor-inner.reduce((sum,l)=>sum+l[size],0))/(sorted.length-1);
+ const operations=inner.map(l=>{
+  cursor+=gap;
+  const patch={[pos]:Math.round(cursor)};
+  cursor+=l[size];
+  return {id:l.id,patch};
+ });
+ return {operations,gap,hasOverlap:gap<0};
+}
+
+const layerArrowSteps={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]};
+document.addEventListener('keydown',event=>{
+ const direction=layerArrowSteps[event.key],active=document.activeElement;
+ if(!direction||event.defaultPrevented||event.isComposing||event.altKey||event.ctrlKey||event.metaKey||
+    tab!=='design'||!sid||!scene()||scene().locked||lesson().storyboard_rework||
+    active?.matches('input,textarea,select')||active?.isContentEditable||document.querySelector('dialog[open]'))return;
+ const step=event.shiftKey?10:1;
+ if($('layered-canvas')?.nudge?.(direction[0]*step,direction[1]*step))event.preventDefault();
+});
+
 function wireLayers(){
  const canvas=$('layered-canvas'),picker=$('layer-picker'),fields=$('layer-fields');
  if(!canvas||!picker)return;
  const s=scene(),layers=s.plan.layers,svg=canvas.querySelector('svg');
+ useLayerScope();
+ const scopeKey=workbenchKey()+':'+s.id;
+ const draftKey=layerId=>`${s.id}:${layerId}`;
+ const alignRef=$('layer-align-ref');
+ alignRef.value=layerAlignRefs.get(scopeKey)||'selection';
+ alignRef.onchange=()=>{layerAlignRefs.set(scopeKey,alignRef.value);updateTools()};
  let selectedLayer=null;
- let selectedIds=(layerMultiPicks.get(s.id)||[]).filter(id=>layers.some(layer=>layer.id===id));
+ let selectedIds=(layerMultiPicks.get(scopeKey)||[]).filter(id=>layers.some(layer=>layer.id===id));
  let moving=null;
  const frame=(x,y)=>new DOMPoint(x,y).matrixTransform(svg.getScreenCTM().inverse());
  const readNumbers=['x','y','w','h'];
@@ -199,6 +267,10 @@ function wireLayers(){
 
  function updateTools(){
   const picked=layers.filter(layer=>selectedIds.includes(layer.id));
+  alignRef.disabled=locked;
+  svg.querySelectorAll('g[data-layer-id]').forEach(node=>{
+   node.classList.toggle('layer-key-object',alignRef.value==='key'&&Number(node.dataset.layerId)===selectedLayer.id);
+  });
   $('layer-selected-count').textContent=`已选 ${picked.length} 个图层`;
   $('layer-select-text').disabled=locked||!layers.some(layer=>layer.kind==='text');
   $('layer-clear-multi').disabled=locked||picked.length<=1;
@@ -208,35 +280,79 @@ function wireLayers(){
   $('layer-multi-list').querySelectorAll('[data-multi-layer]').forEach(input=>input.onchange=()=>choose(Number(input.dataset.multiLayer),'toggle'));
   const texts=picked.filter(layer=>layer.kind==='text');
   $('layer-text-align-tools').innerHTML=[['left','文字左对齐'],['center','文字居中'],['right','文字右对齐']].map(([key,label])=>layerAlignButton('text-align',key,label,!locked&&texts.length>0,texts.length>0&&texts.every(layer=>layer.align===key))).join('');
-  $('layer-box-align-tools').innerHTML=[['left','左对齐'],['center','水平居中'],['right','右对齐'],['top','顶对齐'],['middle','垂直居中'],['bottom','底对齐'],['distribute_h','水平等距分布'],['distribute_v','垂直等距分布']].map(([key,label])=>layerAlignButton('box-align',key,label,!locked&&picked.length>=(key.startsWith('distribute')?3:2))).join('');
+  $('layer-box-align-tools').innerHTML=[['left','左对齐'],['center','水平居中'],['right','右对齐'],['top','顶对齐'],['middle','垂直居中'],['bottom','底对齐'],['distribute_h','水平等距分布'],['distribute_v','垂直等距分布']].map(([key,label])=>layerAlignButton('box-align',key,label,!locked&&picked.length>=(key.startsWith('distribute')?3:alignRef.value==='canvas'?1:2))).join('');
   $('layer-text-align-tools').querySelectorAll('button').forEach(button=>button.onclick=async()=>{
+   if(!allowDiscard())return;
    const align=button.dataset.layerTextAlign;
    await saveOperations(texts.map(layer=>({id:layer.id,patch:{align}})),'批量文字对齐');
   });
   $('layer-box-align-tools').querySelectorAll('button').forEach(button=>button.onclick=()=>alignLayers(button.dataset.layerBoxAlign,picked));
  }
+ function allowDiscard(){
+  if(canvas.layerBusy)return false;
+  if(!selectedLayer)return true;
+  const key=draftKey(selectedLayer.id);
+  if(!layerDrafts.has(key))return true;
+  if(!confirm('当前图层有未保存改动。点「取消」返回保存，或点「确定」放弃改动并继续。'))return false;
+  layerDrafts.delete(key);
+  restoreFields();
+  setTimeout(applyPendingLayerState,0);
+  return true;
+ }
+ function restoreFields(){
+  const draft=layerDrafts.get(draftKey(selectedLayer.id));
+  for(const control of controls){
+   const value=draft?.[control.id]??original[control.id];
+   if(control.type==='checkbox')control.checked=value;
+   else control.value=value;
+  }
+  $('layer-frame-center')?.onchange?.();
+  $('layer-draft').hidden=!draft;
+ }
+ function snapshot(){
+  return Object.fromEntries(controls.map(c=>[c.id,c.type==='checkbox'?c.checked:c.value]));
+ }
+ function trackDraft(){
+  const values=snapshot(),key=draftKey(selectedLayer.id);
+  const dirty=controls.some(c=>values[c.id]!==original[c.id]);
+  if(dirty)layerDrafts.set(key,values);
+  else layerDrafts.delete(key);
+  $('layer-draft').hidden=!dirty;
+ }
+ let controls=[],original={};
+ fields.oninput=fields.onchange=trackDraft;
+ fields.onfocusout=()=>setTimeout(applyPendingLayerState,0);
+ document.querySelectorAll('#review-prev,#review-next,#review-back,[data-review-scene],#layer-undo,#layer-approve,[data-approve-storyboard]').forEach(button=>{
+  button.addEventListener('click',event=>{
+   if(!allowDiscard()){event.preventDefault();event.stopImmediatePropagation()}
+  },true);
+ });
+
  async function alignLayers(key,picked){
-  if(picked.length<(key.startsWith('distribute')?3:2))return;
-  const minX=Math.min(...picked.map(layer=>layer.x)),maxRight=Math.max(...picked.map(layer=>layer.x+layer.w));
-  const minY=Math.min(...picked.map(layer=>layer.y)),maxBottom=Math.max(...picked.map(layer=>layer.y+layer.h));
-  let operations=[];
+  if(!allowDiscard())return;
+  let operations;
   if(key.startsWith('distribute')){
-   const horizontal=key==='distribute_h',position=horizontal?'x':'y',size=horizontal?'w':'h';
-   const sorted=picked.slice().sort((a,b)=>a[position]-b[position]||a.id-b.id);
-   const gap=(sorted.at(-1)[position]-(sorted[0][position]+sorted[0][size])-sorted.slice(1,-1).reduce((sum,layer)=>sum+layer[size],0))/(sorted.length-1);
-   let cursor=sorted[0][position]+sorted[0][size];
-   operations=sorted.slice(1,-1).map(layer=>{cursor+=gap;const patch={[position]:Math.round(cursor)};cursor+=layer[size];return {id:layer.id,patch}});
-  }else operations=picked.map(layer=>({id:layer.id,patch:{[key==='top'||key==='middle'||key==='bottom'?'y':'x']:Math.round(key==='left'?minX:key==='center'?(minX+maxRight-layer.w)/2:key==='right'?maxRight-layer.w:key==='top'?minY:key==='middle'?(minY+maxBottom-layer.h)/2:maxBottom-layer.h)}}));
+   const result=computeDistributeOperations(picked,key);
+   if(result.hasOverlap&&!confirm(`当前选区空间不足，等距分布将产生约 ${Math.abs(Math.round(result.gap))} px 重叠（负间距）。是否仍要执行？`))return;
+   operations=result.operations;
+  }else operations=computeAlignOperations(picked,key,alignRef.value,selectedLayer);
   await saveOperations(operations,{'left':'图层左对齐','center':'图层水平居中','right':'图层右对齐','top':'图层顶对齐','middle':'图层垂直居中','bottom':'图层底对齐','distribute_h':'图层水平等距分布','distribute_v':'图层垂直等距分布'}[key]);
  }
- function choose(id,mode='single'){
-  if(mode==='set')selectedIds=id;
-  else if(mode==='toggle')selectedIds=selectedIds.includes(id)?selectedIds.filter(value=>value!==id):[...selectedIds,id];
-  else selectedIds=[id];
-  if(!selectedIds.length&&selectedLayer)selectedIds=[selectedLayer.id];
-  selectedLayer=layers.find(layer=>layer.id===(Array.isArray(id)?selectedIds[0]:selectedIds.includes(id)?id:selectedIds.at(-1)));
-  if(!selectedLayer)return;
-  layerMultiPicks.set(s.id,selectedIds.slice());
+ function choose(id,mode='single',primary=null){
+  const ids=mode==='set'?id:mode==='toggle'?
+   (selectedIds.includes(id)?selectedIds.filter(value=>value!==id):[...selectedIds,id]):[id];
+  if(!ids.length&&selectedLayer)ids.push(selectedLayer.id);
+  const next=layers.find(layer=>layer.id===(ids.includes(primary)?primary:mode==='set'?ids[0]:ids.includes(id)?id:ids.at(-1)));
+  if(!next)return false;
+  if(selectedLayer&&next!==selectedLayer&&!allowDiscard()){
+   picker.value=selectedLayer.id;
+   updateTools();
+   return false;
+  }
+  selectedLayer=next;
+  selectedIds=ids;
+  layerMultiPicks.set(scopeKey,ids.slice());
+  layerPicks.set(scopeKey,next.id);
   const l=selectedLayer;
   picker.value=l.id;
   svg.querySelectorAll('g[data-layer-id]').forEach(node=>node.classList.toggle('layer-selected',selectedIds.includes(Number(node.dataset.layerId))));
@@ -255,10 +371,18 @@ function wireLayers(){
   const portrait=frame?'<label>出镜框形状<select id="layer-frame-shape" '+disabled+'>'+[['ellipse','圆形或椭圆'],['rounded','圆角框'],['rect','方框']].map(([key,label])=>'<option value="'+key+'" '+(frame.shape===key?'selected':'')+'>'+label+'</option>').join('')+'</select></label>'+ 
    '<div class="fields"><label>底色<input id="layer-frame-fill" type="color" '+disabled+' value="'+esc(frame.fill)+'"></label><label>描边<input id="layer-frame-stroke" type="color" '+disabled+' value="'+esc(frame.stroke)+'"></label><label>边线宽度<input id="layer-frame-width" type="number" min="0" '+disabled+' value="'+frame.stroke_width+'"></label></div>'+ 
    '<details><summary>调整讲师取景</summary><label><input id="layer-frame-center" type="checkbox" '+disabled+' '+(frame.auto_center!==false?'checked':'')+'>讲师自动水平居中</label><div class="fields">'+['取景横向','取景纵向','取景宽','取景高'].map((label,i)=>'<label>'+label+'<input id="layer-frame-crop-'+i+'" type="number" min="0" '+disabled+' value="'+frame.crop[i]+'"></label>').join('')+'</div></details>':'';
-   fields.innerHTML=text+color+image+upload+geometry+portrait+cue+'<div class="actions"><button id="layer-save" '+disabled+'>保存图层</button></div>';
+   fields.innerHTML='<div id="layer-draft" class="layer-draft-badge" role="status" hidden>有未保存改动<button type="button" id="layer-discard">放弃改动</button></div>'+text+color+image+upload+geometry+portrait+cue+'<div class="actions"><button id="layer-save" '+disabled+'>保存图层</button></div>';
+   controls=[...fields.querySelectorAll('input:not([type=file]),textarea,select')];
+   original=snapshot();
+   $('layer-discard').onclick=()=>{
+    layerDrafts.delete(draftKey(l.id));
+    restoreFields();
+    $('layer-discard').blur();
+    applyPendingLayerState();
+   };
    if($('layer-image-upload')){
     const uploadButton=$('layer-image-upload'),fileInput=$('layer-image-file');
-    uploadButton.onclick=()=>fileInput.click();
+    uploadButton.onclick=()=>{if(allowDiscard())fileInput.click()};
     fileInput.onchange=async()=>{
      const file=fileInput.files?.[0];if(!file)return;
      try{
@@ -269,7 +393,7 @@ function wireLayers(){
       const response=await fetch('/api/production-layer-image?'+query,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file});
       const result=await response.json();
       if(!response.ok)throw Error(result.error||'配图上传失败');
-      layerPicks.set(s.id,l.id);
+      layerPicks.set(scopeKey,l.id);
       await refresh();toast('本地配图已替换');
      }catch(error){toast(error.message);uploadButton.disabled=false}
      finally{fileInput.value=''}
@@ -281,7 +405,9 @@ function wireLayers(){
    centerControl.onchange=syncCenter;
    syncCenter();
   }
+  restoreFields();
   $('layer-save').onclick=async()=>{
+   if(canvas.layerBusy)return;
    const patch=Object.fromEntries(readNumbers.map(key=>[key,$('layer-'+key).valueAsNumber]));
    if(Object.values(patch).some(value=>!Number.isFinite(value)))return toast('请填写有效的图层坐标');
    if(l.kind==='text')Object.assign(patch,{text:$('layer-text').value,size:$('layer-size').valueAsNumber,align:$('layer-align').value});
@@ -297,29 +423,71 @@ function wireLayers(){
    const cueInput=$('layer-reveal');
    if(cueInput&&!cueInput.validity.valid)return toast('请填写有效的本幕出场时间');
    if(cueInput)patch.reveal_at=cueInput.value===''?null:cueInput.valueAsNumber;
-   await save(patch);
+   const key=draftKey(l.id),draft=layerDrafts.get(key);
+   canvas.layerBusy=true;
+   try{
+    await save(patch,()=>{
+     if(layerDrafts.get(key)===draft)layerDrafts.delete(key);
+    });
+   }finally{canvas.layerBusy=false}
   };
+  return true;
  }
- async function save(patch){
-  layerPicks.set(s.id,selectedLayer.id);
-  return act('edit_layer',{scene_id:s.id,layer_id:selectedLayer.id,expected_revision:project().revision,expected_signature:s.review_signature,patch});
+ function editRevision(){
+  // A background update to a different scene need not invalidate these edits.
+  const latest=pendingState?.project;
+  const current=latest?.lessons.find(item=>item.id===lid)?.scenes.find(item=>item.id===s.id);
+  return latest?.id===pid&&current&&!current.locked&&current.review_signature===s.review_signature
+   ?latest.revision:project().revision;
  }
- async function saveOperations(operations,label){
+ async function save(patch,onCommitted){
+  return act('edit_layer',{scene_id:s.id,layer_id:selectedLayer.id,expected_revision:editRevision(),
+   expected_signature:s.review_signature,patch},null,onCommitted);
+ }
+ async function saveOperations(operations,label,revision=editRevision()){
   if(!operations.length)return false;
-  layerPicks.set(s.id,selectedLayer.id);
-  return act('edit_layer',{scene_id:s.id,operations,label,expected_revision:project().revision,expected_signature:s.review_signature});
+  layerPicks.set(scopeKey,selectedLayer.id);
+  return act('edit_layer',{scene_id:s.id,operations,label,expected_revision:revision,expected_signature:s.review_signature});
  }
+ let nudge=null;
+ canvas.nudge=(dx,dy)=>{
+  if(locked||moving||!selectedIds.length||hasUnsavedLayerDrafts(s.id)||canvas.layerBusy&&!nudge)return false;
+  if(!nudge){
+   nudge={dx:0,dy:0,items:layers.filter(l=>selectedIds.includes(l.id)),revision:editRevision(),
+    groups:[...svg.querySelectorAll('g[data-layer-id]')].filter(g=>selectedIds.includes(Number(g.dataset.layerId)))};
+   canvas.layerBusy=true;
+  }
+  nudge.dx+=dx;nudge.dy+=dy;
+  for(const group of nudge.groups)group.setAttribute('transform',`translate(${nudge.dx} ${nudge.dy})`);
+  clearTimeout(nudge.timer);
+  nudge.timer=setTimeout(async()=>{
+   const {items,groups,dx,dy,revision}=nudge;
+   nudge=null;
+   try{
+    if((dx||dy)&&workbenchKey()+':'+sid===scopeKey){
+     const operations=items.map(l=>({id:l.id,patch:{x:l.x+dx,y:l.y+dy}}));
+     await saveOperations(operations,'键盘微移',revision);
+    }
+   }finally{
+    groups.forEach(g=>g.removeAttribute('transform'));
+    canvas.layerBusy=false;
+    applyPendingLayerState();
+   }
+  },250);
+  return true;
+ };
  picker.onchange=()=>choose(Number(picker.value));
  svg.addEventListener('pointerdown',event=>{
   const group=event.target.closest('g[data-layer-id]');
-  if(!group)return;
+  if(!group||canvas.layerBusy)return;
   const id=Number(group.dataset.layerId);
   if(event.shiftKey||event.ctrlKey||event.metaKey){choose(id,'toggle');return}
   const multiDrag=selectedIds.length>1&&selectedIds.includes(id);
-  if(!multiDrag)choose(id);
+  if(!choose(multiDrag?selectedIds:id,multiDrag?'set':'single',id))return;
    if(locked||event.button!==0)return;
   const ids=multiDrag?selectedIds.slice():[id];
   const groups=ids.map(value=>svg.querySelector(`g[data-layer-id="${value}"]`)).filter(Boolean);
+  canvas.layerBusy=true;
   moving={id,ids,groups,origin:frame(event.clientX,event.clientY),dx:0,dy:0};
   svg.setPointerCapture(event.pointerId);
  });
@@ -332,13 +500,15 @@ function wireLayers(){
  });
  const stop=async event=>{
   if(!moving)return;
-  const {id,ids,groups,dx,dy}=moving;
+  const {ids,groups,dx,dy}=moving;
   moving=null;
+  canvas.layerBusy=false;
   groups.forEach(group=>group.removeAttribute('transform'));
   if(event.type==='pointerup'&&(Math.abs(dx)>3||Math.abs(dy)>3)){
+   if(!allowDiscard())return;
    if(ids.length>1)await saveOperations(ids.map(value=>{const layer=layers.find(item=>item.id===value);return {id:value,patch:{x:layer.x+dx,y:layer.y+dy}}}),'整体移动图层');
    else await save({x:selectedLayer.x+dx,y:selectedLayer.y+dy});
-  }else if(event.type==='pointerup'&&ids.length>1)choose(id);
+  }
  };
  svg.addEventListener('pointerup',stop);
  svg.addEventListener('pointercancel',stop);
@@ -350,9 +520,10 @@ function wireLayers(){
   await navigator.clipboard.writeText(data.folder);
   toast('课节会话路径已复制');
  };
- const id=layerPicks.get(s.id)??[...layers].reverse().find(layer=>layer.kind==='text')?.id??layers.at(-1).id;
- choose(selectedIds.length?selectedIds:[id],'set');
+ const id=layerPicks.get(scopeKey)??[...layers].reverse().find(layer=>layer.kind==='text')?.id??layers.at(-1).id;
+ choose(selectedIds.length?selectedIds:[id],'set',id);
 }
 const layerPicks=new Map();
 const layerMultiPicks=new Map();
+const layerAlignRefs=new Map();
 

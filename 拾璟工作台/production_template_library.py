@@ -316,7 +316,11 @@ def _correction(payload):
     return result
 
 
-def approve_skin(store, pid, token, image_style):
+def approve_skin(store, pid, token, image_style, *, image_style_spec=None, image_style_description=None):
+    spec = description = None
+    if image_style == '统一插画':
+        from production_storyboard_p1 import normalize_illustration_style
+        spec, description = normalize_illustration_style(image_style_spec, image_style_description)
     with store.lock:
         require_active_project(store.load(pid))
         project = project_library(store,pid)
@@ -326,11 +330,14 @@ def approve_skin(store, pid, token, image_style):
         if image_style not in {'写实为主','统一插画','以现有课件或实拍为主','待后续确认'}:
             raise ValueError('请选择项目配图风格')
         current = project.get('approved_skin')
-        if current and (current['token'],current['image_style'])==(token,image_style):
+        if current and (current['token'], current['image_style'], current.get('image_style_spec'),
+                        current.get('image_style_description')) == (token, image_style, spec, description):
             return current
         approved = {**candidate, 'image_style':image_style, 'version':(current or {}).get('version',0)+1,
                     'roles':{'title':{k:values[0][0] for k,values in candidate['title_roles'].items()},
                              'body':{'color':candidate['body_colors'][0][0]} if candidate['body_colors'] else {}}}
+        if image_style == '统一插画':
+            approved.update(image_style_spec=spec, image_style_description=description)
         project['approved_skin'] = approved
         project['reviews'].append({'token':token,'decision':'approve_skin','version':approved['version'],'at':now()})
         write(project_file(store,pid),project)

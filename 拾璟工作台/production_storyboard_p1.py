@@ -73,6 +73,32 @@ def checked_text(value, label):
     return value.strip()
 
 
+ILLUSTRATION_REQUIRED = {'medium': '媒介', 'line_style': '线条', 'palette': '用色'}
+ILLUSTRATION_OPTIONAL = {'texture': '材质', 'perspective': '透视', 'references': '参考图', 'forbidden': '禁用项'}
+ILLUSTRATION_DESCRIPTION = '项目皮肤批准的具体插画媒介、线条及用色约束'
+
+
+def normalize_illustration_style(spec=None, description=None):
+    if spec is not None and not isinstance(spec, dict):
+        raise ValueError('插画风格须为包含媒介、线条及用色的对象')
+    if not spec:
+        return None, checked_text(description, ILLUSTRATION_DESCRIPTION)
+    clean = {}
+    parts = []
+    for key, label in (ILLUSTRATION_REQUIRED | ILLUSTRATION_OPTIONAL).items():
+        value = spec.get(key)
+        if key in ILLUSTRATION_OPTIONAL and (value is None or isinstance(value, str) and not value.strip()):
+            continue
+        value = checked_text(value, '插画' + label)
+        if len(value) > 200:
+            raise ValueError(f'插画{label}不能超过 200 字')
+        clean[key] = value
+        parts.append(f'{label}：{value}')
+    if description is None or isinstance(description, str) and not description.strip():
+        description = '；'.join(parts)
+    return clean, checked_text(description, ILLUSTRATION_DESCRIPTION)
+
+
 def frame_number(value, label):
     if type(value) is not int or value < 0:
         raise ValueError(f'{label}须为剪后时间轴的非负整数帧')
@@ -99,7 +125,11 @@ def style_identity(skin):
     if colors:
         base += '项目参考色：' + '、'.join(colors) + '。'
     if mode == '统一插画':
-        base += checked_text(skin.get('image_style_description'), '项目皮肤批准的具体插画媒介、线条及用色约束')
+        description = skin.get('image_style_description')
+        if isinstance(description, str) and description.strip():
+            base += checked_text(description, ILLUSTRATION_DESCRIPTION)
+        else:
+            base += normalize_illustration_style(skin.get('image_style_spec'), description)[1]
     return {'mode': mode, 'token': skin['token'], 'version': skin['version'], 'suffix': base}
 
 

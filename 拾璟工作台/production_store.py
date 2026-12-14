@@ -1,5 +1,6 @@
 """Local projects, immutable revisions, audit events and recoverable single-worker jobs."""
 import copy,json,math,threading,time,uuid
+from contextlib import contextmanager
 from pathlib import Path
 from core import ROOT,within
 from decision_engine import digest
@@ -26,6 +27,10 @@ class ProjectStore:
     def __init__(self,directory=None):
         self.directory=Path(directory or ROOT/'拾璟数据/制作项目_v1');self.directory.mkdir(parents=True,exist_ok=True)
         self.lock=threading.RLock()
+        self._memory_sync = {}
+        self._last_save_meta = {}
+        self._recent_ops = {}
+        self._request = threading.local()
         self.online_ai_file=self.directory/'online_ai.json'
     def online_ai_config(self,migrate=False):
         with self.lock:
@@ -96,9 +101,65 @@ class ProjectStore:
             'output':{'width':1920,'height':1080,'fps':30,'fps_confirmed':False,'burn_subtitles':False,'subtitle_y':1030,'denoise':True,'loudness':-16,'music_gain':0.12},
             'providers':{},'rule_bundle':None}
         return self.save(d,'create_project')
-    def save(self,data,event,expected=None,design=None):
+    def memory_sync_status(self, pid):
         with self.lock:
-            d=copy.deepcopy(data);folder=self.folder(d['id']);file=folder/'project.json'
+            return self._memory_sync.get(pid, {}).copy()
+
+    def _sync_memory(self, pid=None, revision=None):
+        # One Markdown file covers all projects, so a single write retries the pending set.
+        revisions = {key: row['revision'] for key, row in self._memory_sync.items()
+                     if row['status'] == 'pending'}
+        if revision is not None:
+            revisions[pid] = revision
+        elif not revisions or pid is not None and pid not in revisions:
+            return
+        from production_revision_memory import sync
+        error = None
+        try:
+            sync(self)
+        except OSError as exc:
+            error = str(exc)
+        for pid, revision in revisions.items():
+            status = {'status': 'synced' if error is None else 'pending',
+                      'revision': revision, 'error': error, 'at': now()}
+            self._memory_sync[pid] = status
+            self._last_save_meta[pid]['memory_sync'] = status.copy()
+
+    def retry_pending_memory_sync(self, pid=None):
+        with self.lock:
+            self._sync_memory(pid)
+            if pid is not None:
+                return self.memory_sync_status(pid)
+
+    @contextmanager
+    def client_operation(self, pid, client_op_id):
+        previous = getattr(self._request, 'operation', None)
+        self._request.operation = (pid, client_op_id)
+        try:
+            yield
+        finally:
+            self._request.operation = previous
+
+    def _operation_key(self, pid, client_op_id):
+        request = getattr(self._request, 'operation', None)
+        if client_op_id is None and request and request[0] == pid:
+            client_op_id = request[1]
+        if isinstance(client_op_id, str) and client_op_id.strip():
+            return pid, client_op_id
+
+    def repeated_save(self, pid, client_op_id=None):
+        with self.lock:
+            if self._operation_key(pid, client_op_id) in self._recent_ops:
+                self._last_save_meta[pid] = {'deduplicated': True, 'memory_sync': self.memory_sync_status(pid)}
+                return self.load(pid)
+
+    def save(self,data,event,expected=None,design=None,*,client_op_id=None):
+        with self.lock:
+            pid = data['id']
+            repeated = self.repeated_save(pid, client_op_id)
+            if repeated is not None:
+                return repeated
+            d=copy.deepcopy(data);folder=self.folder(pid);file=folder/'project.json'
             old=read_json(file) if file.exists() else None
             if expected is not None and old and old['revision']!=expected:raise ValueError('项目已有新修改，请刷新后再操作')
             if old and event not in PROJECT_MANAGEMENT_ACTIONS:
@@ -113,18 +174,27 @@ class ProjectStore:
             if changes:entry['design']=changes
             d['events'].append(entry)
             write_json(folder/'versions'/f'{d["revision"]:06d}.json',d);write_json(file,d)
-            if changes or event in {'create_project','prepare_premiere_feedback','publish_premiere_feedback',
-                                    'import_codex_layered_design','premiere_feedback_blocked',
-                                    'premiere_feedback_cancel','record_production_learning'}:
-                from production_revision_memory import sync
-                sync(self)
+            key = self._operation_key(pid, client_op_id)
+            if key:
+                self._recent_ops[key] = {'revision': d['revision'], 'event': event, 'at': now()}
+                project_keys = [k for k in self._recent_ops if k[0] == pid]
+                for oldest in project_keys[:-128]:
+                    del self._recent_ops[oldest]
+                # A single action can have further internal commits.
+                self._request.operation = None
+            self._last_save_meta[pid] = {'deduplicated': False}
+            self._sync_memory(pid, d['revision'])
             return d
-    def mutate(self,pid,event,fn,expected=None):
+
+    def mutate(self,pid,event,fn,expected=None,*,client_op_id=None):
         with self.lock:
+            repeated = self.repeated_save(pid, client_op_id)
+            if repeated is not None:
+                return repeated
             d=self.load(pid)
             if event not in PROJECT_MANAGEMENT_ACTIONS:require_active_project(d)
             fn(d)
-            return self.save(d,event,expected)
+            return self.save(d,event,expected,client_op_id=client_op_id)
 
     def manage_project(self,pid,action,expected,name=None):
         if type(expected) is not int:raise ValueError('请刷新项目后再管理')

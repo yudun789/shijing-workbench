@@ -21,8 +21,14 @@ function agentRouteLabel(kind){
 }
 function storyboardSkinReady(){
  const skin=project()?.template_library?.approved_skin;
- return !!(skin&&['写实为主','统一插画','以现有课件或实拍为主'].includes(skin.image_style)&&
-  (skin.image_style!=='统一插画'||!!skin.image_style_description?.trim()));
+ if(!skin||!['写实为主','统一插画','以现有课件或实拍为主'].includes(skin.image_style))return false;
+ if(skin.image_style!=='统一插画')return true;
+ const desc=skin.image_style_description;
+ if(typeof desc==='string'&&desc.trim())return true;
+ const spec=skin.image_style_spec;
+ return !!spec&&['medium','line_style','palette'].every(key=>typeof spec[key]==='string'&&spec[key].trim())&&
+  ['medium','line_style','palette','texture','perspective','references','forbidden'].every(key=>
+   spec[key]==null||typeof spec[key]==='string'&&[...spec[key].trim()].length<=200);
 }
 function storyboardFailureGuidance(job){
  const source=String(job?.raw_error||job?.error||job?.message||'');
@@ -68,7 +74,29 @@ function wireGuidanceLinks(root=document){
  root.querySelectorAll('[data-guidance-target]').forEach(button=>button.onclick=()=>goToGuidanceTarget(button.dataset.guidanceTarget));
 }
 function changeScope(projectId,lessonId=null){scopeVersion++;pid=projectId;lid=lessonId;sid=null;selected=null;drag=null;pendingState=null;if(state){$('project-work').hidden=true;$('tab-content').replaceChildren()}}
-async function act(action,extra={},reportError=null){const scope=scopeVersion;try{const guards={};if(['approve_scene','lock'].includes(action))guards.expected_signature=scene()?.review_signature;if(action==='approve_design')guards.expected_design_signature=lesson()?.review_signature;if(action==='approve_sample')guards.artifact_id=lesson()?.workflow?.steps.output.sample_id;const result=await api('/api/production',{action,project_id:pid,lesson_id:lid,...guards,...extra});if(scope!==scopeVersion)return null;if(['create','import_existing'].includes(action)){changeScope(result.id);localStorage.setItem('shijing-project',pid)}await refresh();return result}catch(e){if(scope===scopeVersion){if(reportError)reportError(e.message);else toast(e.message);if(action==='edit'&&document.querySelector('#design-canvas [transform]'))render()}return null}}
+async function act(action,extra={},reportError=null,onCommitted=null){
+ const scope=scopeVersion;
+ try{
+  const guards={};
+  if(['approve_scene','lock'].includes(action))guards.expected_signature=scene()?.review_signature;
+  if(action==='approve_design')guards.expected_design_signature=lesson()?.review_signature;
+  if(action==='approve_sample')guards.artifact_id=lesson()?.workflow?.steps.output.sample_id;
+  const client_op_id=extra.client_op_id||crypto.randomUUID();
+  const result=await api('/api/production',{action,project_id:pid,lesson_id:lid,...guards,...extra,client_op_id});
+  if(scope!==scopeVersion)return null;
+  onCommitted?.();
+  if(result?.memory_sync?.status==='pending')toast(result.notice||'项目已保存，复盘文件待同步');
+  if(['create','import_existing'].includes(action)){changeScope(result.id);localStorage.setItem('shijing-project',pid)}
+  await refresh();
+  return result;
+ }catch(e){
+  if(scope===scopeVersion){
+   if(reportError)reportError(e.message);else toast(e.message);
+   if(action==='edit'&&document.querySelector('#design-canvas [transform]'))render();
+  }
+  return null;
+ }
+}
 async function ask(title,value=''){const d=$('text-dialog');$('dialog-title').textContent=title;$('dialog-value').value=value;d.returnValue='';d.showModal();return new Promise(resolve=>d.addEventListener('close',()=>resolve(d.returnValue==='ok'?$('dialog-value').value:null),{once:true}))}
 function projectState(id){return api('/api/production-state'+(id?'?project='+encodeURIComponent(id):''))}
 function syncLessonSelection(){
@@ -125,7 +153,7 @@ function render(){
  $('empty').hidden=!!d;
  $('project-work').hidden=!d;
  if(!d)return;
- $('save-state').textContent='已本地保存 · 版本 '+d.revision;
+ renderSaveState();
  $('project-name').textContent=d.name;
  $('lesson-name').textContent=l?.name||'项目设置';
  $('lesson-state').textContent=l?`${l.scenes.length} 段设计 · ${l.scenes.filter(s=>s.review_current).length} 段已有通过记录`:'添加课节后开始制作';
@@ -375,7 +403,62 @@ function wire(){
 function selectObject(type,id){return selectEditorObject(type,id)}
 function saveObject(){return saveEditorObject()}
 function wireCanvas(){return wireTextCanvas()}
-initProjectNavigation();document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;render()});refresh().catch(e=>toast(e.message));setInterval(async()=>{if(!state||drag||!project())return;const scope=scopeVersion,ticket=refreshTicket;try{const fresh=await projectState(pid);if(scope!==scopeVersion||ticket!==refreshTicket)return;if(!fresh.project){await refresh();return;}if(fresh.project.id!==pid||fresh.project.revision<state.project.revision)return;state.projects=fresh.projects;renderProjectNavigation(project());const changed=fresh.project?.revision!==state.project?.revision||fresh.online_ai_revision!==state.online_ai_revision||fresh.agent_settings?.revision!==state.agent_settings?.revision;const sessionChanged=JSON.stringify(fresh.session_tasks)!==JSON.stringify(state.session_tasks);state.session_tasks=fresh.session_tasks;state.jobs=fresh.jobs;if($('rough-job-status')&&lesson())$('rough-job-status').textContent=roughJobStatus(lesson());state.agent_settings=fresh.agent_settings;refreshWorkflowPanel();const editing=document.activeElement?.matches('input,textarea,select,[contenteditable]')||hasQueueSettingsDraft()||(tab==='materials'&&assetImportBusy());if(tab==='queue'&&editing)refreshQueueTasksWhileEditing();if(changed){if(!editing){state=fresh;pendingState=null;syncLessonSelection();render()}else{pendingState=fresh;$('save-state').textContent='后台有新设置或项目版本 · 点击刷新';$('save-state').onclick=()=>refresh()}}else if((tab==='queue'||sessionChanged&&tab==='knowledge')&&!editing)render()}catch{}},4000);
+initProjectNavigation();document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;render()});refresh().catch(e=>toast(e.message));
+function renderSaveState(message=''){
+ const status=$('save-state');
+ status.onclick=null;
+ status.textContent=[message||'已本地保存 · 版本 '+project().revision,
+  state.memory_sync?.status==='pending'?'项目已保存，复盘文件待同步':''].filter(Boolean).join(' · ');
+}
+function layerEditorBusy(){
+ return tab==='design'&&(
+  typeof isEditingLayerFields==='function'&&isEditingLayerFields()||
+  typeof hasUnsavedLayerDrafts==='function'&&hasUnsavedLayerDrafts(sid));
+}
+function applyPendingLayerState(){
+ if(!pendingState||layerEditorBusy()||pendingState.project?.id!==pid)return;
+ state=pendingState;
+ pendingState=null;
+ syncLessonSelection();
+ render();
+}
+async function pollProductionState(){
+ if(!state||drag||!project())return;
+ const scope=scopeVersion,ticket=refreshTicket;
+ try{
+  const fresh=await projectState(pid);
+  if(scope!==scopeVersion||ticket!==refreshTicket)return;
+  if(!fresh.project){await refresh();return}
+  if(fresh.project.id!==pid||fresh.project.revision<Math.max(state.project.revision,pendingState?.project?.revision||0))return;
+  const changed=fresh.project.revision!==state.project.revision||fresh.online_ai_revision!==state.online_ai_revision||
+   fresh.agent_settings?.revision!==state.agent_settings?.revision;
+  const syncChanged=fresh.memory_sync?.status!==state.memory_sync?.status;
+  state.memory_sync=fresh.memory_sync;
+  if(layerEditorBusy()){
+   if(changed||pendingState){
+    pendingState=fresh;
+    renderSaveState('后台有更新，结束编辑后刷新');
+   }else if(syncChanged)renderSaveState();
+   return;
+  }
+  if(syncChanged)renderSaveState();
+  state.projects=fresh.projects;
+  renderProjectNavigation(project());
+  const sessionChanged=JSON.stringify(fresh.session_tasks)!==JSON.stringify(state.session_tasks);
+  state.session_tasks=fresh.session_tasks;
+  state.jobs=fresh.jobs;
+  if($('rough-job-status')&&lesson())$('rough-job-status').textContent=roughJobStatus(lesson());
+  state.agent_settings=fresh.agent_settings;
+  refreshWorkflowPanel();
+  const editing=document.activeElement?.matches('input,textarea,select,[contenteditable]')||hasQueueSettingsDraft()||(tab==='materials'&&assetImportBusy());
+  if(tab==='queue'&&editing)refreshQueueTasksWhileEditing();
+  if(changed||pendingState){
+   if(!editing){state=fresh;pendingState=null;syncLessonSelection();render()}
+   else{pendingState=fresh;renderSaveState('后台有新设置或项目版本 · 点击刷新');$('save-state').onclick=()=>refresh()}
+  }else if((tab==='queue'||sessionChanged&&tab==='knowledge')&&!editing)render();
+ }catch{}
+}
+setInterval(pollProductionState,4000);
 
 function inlineText(id,title,formula=false){
  if(scene().locked)return toast('画面已锁定，请先解锁');const canvas=$('design-canvas');if(canvas.querySelector('.inline-text'))return;

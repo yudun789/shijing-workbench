@@ -268,6 +268,65 @@ function templateCard(row, scope){
  </article>`;
 }
 
+const illustrationFields=[
+ ['medium','媒介','如扁平矢量、扁平科技插画',true],
+ ['line_style','线条','如细均匀描边、无线条色块',true],
+ ['palette','用色','如低饱和蓝灰主色 + 高对比强调色',true],
+ ['texture','材质','如哑光纸面'],['perspective','透视','如平视'],
+ ['references','参考图','参考图说明'],['forbidden','禁用项','如禁止文字标注、禁止重暗底框']
+];
+function illustrationMarkup(approved){
+ const spec=approved?.image_style_spec||{};
+ return `<fieldset id="illustration-style" hidden disabled>
+  <legend>统一插画 · 全课共用</legend>
+  <button type="button" id="illustration-suggest">带入样片建议</button>
+  <p class="muted" id="illustration-source">建议会填入草稿。请审阅后点击「确认项目皮肤」保存。</p>
+  <div class="fields">${illustrationFields.map(([key,label,hint,required])=>
+   `<label>${key==='references'?'参考图说明':label}${required?' *':''}<input id="illustration-${key}" maxlength="200"
+    placeholder="${hint}" value="${esc(spec[key]||'')}" ${required?'required':''}></label>`).join('')}</div>
+  <p>保存预览 · <output id="illustration-preview"></output></p>
+  ${approved?.image_style_description?`<p class="muted">已保存 · ${esc(approved.image_style_description)}</p>`:''}
+ </fieldset>`;
+}
+function wireIllustrationStyle(button,skin){
+ const mode=$('template-image-style'),fields=$('illustration-style');
+ const input=key=>$('illustration-'+key);
+ function preview(){
+  const spec={},parts=[];
+  for(const [key,label] of illustrationFields){
+   const value=input(key).value.trim();
+   if(value){spec[key]=value;parts.push(label+'：'+value)}
+  }
+  const description=parts.join('；');
+  $('illustration-preview').textContent=description||'请填写媒介、线条和用色';
+  return {image_style_spec:spec,image_style_description:description};
+ }
+ mode.onchange=()=>{fields.hidden=fields.disabled=mode.value!=='统一插画';preview()};
+ fields.oninput=preview;
+ mode.onchange();
+ $('illustration-suggest').onclick=()=>{
+  const colors=[...new Set([skin.title_roles.color?.[0]?.[0],skin.body_colors?.[0]?.[0]].filter(Boolean))];
+  $('illustration-source').textContent=(colors.length?'用色取自样片，媒介与线条为默认建议。':'样片未提取到色板，已填入默认建议。')+
+   '请审阅后点击「确认项目皮肤」保存。';
+  const draft={medium:'扁平矢量插画',line_style:'细均匀描边',
+   palette:colors.length?'沿用样片色板 '+colors.join('、')+'，强调色保持高对比':'低饱和主色，强调色保持高对比'};
+  for(const [key,value] of Object.entries(draft))input(key).value=value;
+  preview();
+ };
+ button.onclick=()=>{
+  const payload={token:button.dataset.token,image_style:mode.value};
+  if(mode.value==='统一插画'){
+   for(const [key,label,,required] of illustrationFields){
+    if(required&&!input(key).value.trim()){
+     input(key).focus();toast('请填写插画'+label);return;
+    }
+   }
+   Object.assign(payload,preview());
+  }
+  return act('template_approve_skin',payload);
+ };
+}
+
 function templateLibraryMarkup(){
  const library = project()?.template_library;
  if(!library)return '';
@@ -296,6 +355,7 @@ function templateLibraryMarkup(){
    </details>
    <label>项目配图风格<select id="template-image-style">${['待后续确认','写实为主','统一插画','以现有课件或实拍为主'].map(
     label=>`<option ${library.approved_skin?.image_style===label?'selected':''}>${label}</option>`).join('')}</select></label>
+   ${illustrationMarkup(library.approved_skin)}
    <button type="button" id="template-approve-skin" data-token="${esc(skin.token)}">确认项目皮肤</button>
   </section>`:''}
   <section><h2>项目候选</h2>${library.project_candidates.map(row=>templateCard(row,'project')).join('')||'<p>暂无候选</p>'}</section>
@@ -335,7 +395,7 @@ function wireTemplateLibrary(){
  };
  $('template-close').onclick = () => act('template_prepare_closure');
  const skin = $('template-approve-skin');
- if(skin)skin.onclick = () => act('template_approve_skin',{token:skin.dataset.token,image_style:$('template-image-style').value});
+ if(skin)wireIllustrationStyle(skin,project().template_library.skin_candidate);
  for(const button of panel.querySelectorAll('[data-template-review]'))button.onclick = async () => {
   const {scope,token,decision,templateReview:candidate_id}=button.dataset;
   const options = {scope,token,decision,candidate_id};

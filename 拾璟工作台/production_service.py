@@ -166,6 +166,7 @@ class ProductionService:
                 j.setdefault('project_name','项目 '+str(j.get('project_id','')));j.setdefault('lesson_name','课节资料不可用')
         return rows
     def state(self,pid=None):
+        self.store.retry_pending_memory_sync(pid)
         d=self.store.load(pid) if pid else None
         if d and project_status(d)=='deleted':d=None
         config=self.store.online_ai_config()
@@ -275,6 +276,7 @@ class ProductionService:
                             artifact['movie_available']=Path((artifact.get('movie') or {}).get('path') or '').is_file()
         from production_activity import collect
         return {'projects':self.store.list(include_inactive=True),'project':d,'jobs':jobs,
+                'memory_sync':self.store.memory_sync_status(pid),
                 'session_tasks':collect(d) if d else [],'local_only_media':True,'version':'2.2-agent-layers',
                 'workflow_policy':__import__('production_agent_policy').public_policy(),
                 'common_rules':__import__('production_common_rules').approved_baseline(self.store.directory),
@@ -805,11 +807,24 @@ class ProductionService:
         from course_fonts import using_project_font
         pid=p.get('project_id')
         action=p.get('action')
-        project=self.store.load(pid) if pid and action not in {'create','import_existing','provider','production_ai_settings'} else {}
-        if project and action not in PROJECT_MANAGEMENT_ACTIONS and not str(action).startswith('knowledge_'):
-            require_active_project(project)
-        with using_project_font(project):
-            result=self._action(p)
+        op_id = p.get('client_op_id')
+        scoped_pid = pid if action not in {'create','import_existing','provider','production_ai_settings'} else None
+        result = self.store.repeated_save(scoped_pid, op_id) if scoped_pid and op_id else None
+        if result is not None and action in PROJECT_MANAGEMENT_ACTIONS:
+            result = {'id':pid,'revision':result['revision'],'status':project_status(result)}
+        elif result is not None and action in {'rename_lesson','delete_lesson','restore_lesson'}:
+            result = {'lesson_id':p.get('lesson_id'),'revision':result['revision']}
+        if result is None:
+            project=self.store.load(scoped_pid) if scoped_pid else {}
+            if project and action not in PROJECT_MANAGEMENT_ACTIONS and not str(action).startswith('knowledge_'):
+                require_active_project(project)
+            with using_project_font(project), self.store.client_operation(scoped_pid, op_id):
+                result=self._action(p)
+        if isinstance(result,dict):
+            status = self.store.memory_sync_status(result.get('id') if action == 'create' else scoped_pid)
+            if status.get('status') == 'pending':
+                result = {**result, 'memory_sync':status}
+                result.setdefault('notice','项目已保存，复盘文件待同步')
         if isinstance(result,dict) and 'providers' in result:
             result={**result,'providers':{kind:{k:v for k,v in provider.items() if k!='secret'} for kind,provider in result['providers'].items()}}
         return result
@@ -839,7 +854,10 @@ class ProductionService:
             from production_template_library import approve_skin, prepare_closure, review, use
             if action=='template_review':return review(self.store,pid,p)
             if action=='template_use':return use(self.store,pid,p.get('skeleton_id'),p.get('version'))
-            if action=='template_approve_skin':return approve_skin(self.store,pid,p.get('token'),p.get('image_style'))
+            if action=='template_approve_skin':
+                return approve_skin(self.store,pid,p.get('token'),p.get('image_style'),
+                                    image_style_spec=p.get('image_style_spec'),
+                                    image_style_description=p.get('image_style_description'))
             return prepare_closure(self.store,pid)
         if isinstance(action,str) and action.startswith('knowledge_'):
             import production_knowledge as knowledge
@@ -1751,7 +1769,7 @@ class ProductionService:
         except ValueError as error:
             if lid and action in {'edit_layer','approve_scene','approve_design','approve_all_scenes','relayout_scene'}:
                 from production_design_history import record_failure
-                with suppress(ValueError,OSError,KeyError):
+                with self.store.client_operation(None, None), suppress(ValueError,OSError,KeyError):
                     record_failure(self.store,pid,lid,'review_design_check_failed',error)
             raise
         if action in {'cuts_confirm','undo_cut_batch'} or action=='add_manual_cut' and p.get('apply_immediately') is True:

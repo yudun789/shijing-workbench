@@ -2,6 +2,14 @@
 #layered-canvas [data-layer-id]{cursor:grab}
 #layered-canvas [data-layer-id].layer-selected{outline:3px solid #245bc5}
 #layered-canvas [data-layer-id]:active{cursor:grabbing}
+#layered-canvas [data-layer-id].layer-key-object{outline:5px double #b65309;outline-offset:3px}
+.layer-align-ref{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:650;color:#354d6b}
+.layer-align-ref select{flex:1;min-width:0}
+.layer-draft-badge:not([hidden]){display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;margin-bottom:10px;border-radius:6px;background:#fff2d9;color:#764006;font-size:13px}
+.layer-draft-badge button{font-size:12px;padding:4px 8px}
+#illustration-style{min-width:0;border:1px solid #c7d7ea;border-radius:8px;margin:12px 0;overflow-wrap:anywhere}
+#illustration-style .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:10px}
+#illustration-style input{width:100%}
 #layer-fields{margin:12px 0}
 #layer-fields>label,#layer-picker{display:block;width:100%;margin-bottom:8px}
 .layer-selection-tools{display:grid;gap:8px;padding:10px;margin:10px 0;border:1px solid #d7e2f0;border-radius:8px;background:#f8fbff}
