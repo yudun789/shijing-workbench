@@ -1,5 +1,7 @@
 """Production P1 job: plan with the configured Agent, generate images, then review evidence."""
 import re
+import time
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from shutil import copy2
@@ -13,7 +15,9 @@ from local_agent import invoke
 from production_storyboard_p1 import (
     FPS, checked_text, file_sha, source_join_evidence, verify_evidence,
 )
-from production_store import current_design_signature, scene_signature
+from production_store import current_design_signature, scene_signature, now, uid
+from production_quota import QuotaGuardPaused, check_codex_quota
+from production_storyboard_images import IMAGE_POLICY_VERSION, image_cache_meta
 
 
 PLAN = """为这节课制作可编辑分镜。仅用文本消息直接返回单个完整合法 JSON，不要调用任何工具或读写文件。返回 version:1,task:storyboard_plan,plan,draft。
@@ -383,54 +387,194 @@ def check_before_images(draft, locked, context, timing, *, target=None):
     validate_effective_reveal_order(preview_scenes, words)
 
 
-def attach_images(store, locked, draft, folder, previous, progress, *, target=None):
+def _saved(path):
+    try:
+        value = read(path)
+        return value if isinstance(value, dict) else {}
+    except (ValueError, OSError):
+        return {}
+
+
+def _references(context):
+    hashes = set(context.get('reference_hashes') or [])
+    for frame in context.get('sample_frames') or []:
+        path = Path(frame.get('path') or '')
+        if path.is_file():
+            hashes.add(file_sha(path))
+    return sorted(hashes)
+
+
+def _cached_images(folder, previous):
+    cached = {}
+    def add(path, receipt):
+        if isinstance(receipt, dict) and receipt.get('status') == 'passed':
+            key = receipt.get('cache_key', receipt.get('prompt_sha256'))
+            if isinstance(key, str):
+                cached.setdefault(key, []).append((path, receipt))
+    for status in sorted((folder / 'image-jobs').glob('*/attempt-*/生图回执.json'), reverse=True):
+        add(status.with_name('原图.png'), _saved(status))
+    if previous and previous.get('folder'):
+        proof = (previous.get('draft') or {}).get('storyboard_p1') or {}
+        for source, receipt in proof.get('image_receipts', {}).items():
+            add(Path(previous['folder']) / 'illustrations' / Path(source.split(':')[-1]).name, receipt)
+    return cached
+
+
+def _cache_hit(cached, meta, item, legacy):
+    keys = [meta['cache_key']]
+    if legacy:
+        keys.append(item['prompt_sha256'])
+    for key in keys:
+        for path, receipt in cached.get(key, []):
+            if 'cache_key' not in receipt and not legacy:
+                continue
+            if any(k in receipt and receipt[k] != v for k, v in meta.items()):
+                continue
+            if receipt.get('prompt_sha256') != item['prompt_sha256']:
+                continue
+            try:
+                if path.is_file() and receipt.get('image_sha256') == file_sha(path):
+                    return path, receipt
+            except OSError:
+                continue
+
+
+class _ImageBatch:
+    '''Freeze the exact route and keys used for both checkpointing and dispatch.'''
+    def __init__(self, store, locked, target, context, references):
+        self.route = None
+        self.tasks = []
+        for index, row in enumerate(locked['scenes']):
+            if target is not None and index != target:
+                continue
+            for item in row.get('images', []):
+                if item['origin'] != 'generated':
+                    continue
+                if self.route is None:
+                    self.route = image_route(store.directory) if store else {}
+                options = dict(style=locked.get('style'), route=self.route, reference_hashes=references,
+                               policy_version=context.get('policy_version', locked.get('policy_version', IMAGE_POLICY_VERSION)))
+                # Old, read-only attempts may only have a prompt fingerprint.
+                prompt_item = {'prompt': '', **item}
+                meta = image_cache_meta(prompt_item, **options)
+                self.tasks.append((index, item, meta))
+
+
+def _record_image_call(store, project, lesson_id, job_id, item, meta, outcome, started,
+                       quota=None, failure=None, retry_reason=None, receipt=None):
+    row = dict(id=uid(), project_id=(project or {}).get('id'), lesson_id=lesson_id, job_id=job_id,
+               purpose='分镜配图', step='generate_images', source_model=meta['model'], model=meta['model'],
+               reasoning_effort=meta['reasoning_effort'], backend='codex-cli',
+               execution_ref=(receipt or {}).get('execution_ref'), cache_hit=outcome == 'reused',
+               outcome=outcome, status=outcome, reserved=0.0, actual=0.0,
+               elapsed_seconds=round(time.monotonic() - started, 3), failure_category=failure,
+               retry_reason=retry_reason, quota_snapshot=quota, prompt_sha256=item['prompt_sha256'],
+               cache_key=meta['cache_key'], at=now())
+    if project is not None:
+        def append(current):
+            current.setdefault('calls', []).append(row)
+        if row['project_id'] and lesson_id and hasattr(store, 'mutate'):
+            store.mutate(row['project_id'], 'storyboard_image_call', append)
+        if not project.get('calls') or project['calls'][-1] is not row:
+            append(project)
+    return row
+
+
+def attach_images(store, locked, draft, folder, previous, progress, *, target=None, project=None,
+                  lesson_id=None, job_id=None, context=None, allow_quota_override=False):
     from production_storyboard_images import generate
+    if isinstance(context, _ImageBatch):
+        batch = context
+    else:
+        if context is None:
+            path = folder / 'lesson-context.json'
+            context = read(path) if path.exists() else {}
+        batch = _ImageBatch(store, locked, target, context, _references(context))
     destination = folder / 'illustrations'
     destination.mkdir(exist_ok=True)
     receipts = {}
-    cached = {}
-    for status in sorted((folder / 'image-jobs').glob('*/attempt-*/生图回执.json')):
-        receipt = read(status)
-        file = status.with_name('原图.png')
-        if receipt.get('status') == 'passed' and file.is_file() and receipt['image_sha256'] == file_sha(file):
-            cached[receipt['prompt_sha256']] = file, receipt
-    if previous:
-        for source, receipt in ((previous.get('draft') or {}).get('storyboard_p1') or {}).get('image_receipts', {}).items():
-            file = previous['folder'] / 'illustrations' / Path(source).name.split(':')[-1]
-            if file.is_file() and receipt.get('image_sha256') == file_sha(file):
-                cached[receipt['prompt_sha256']] = (file, receipt)
-    for idx, (row, actual) in enumerate(zip(locked['scenes'], draft['scenes'], strict=True), 1):
+    cached = _cached_images(folder, previous)
+    for idx, (_, actual) in enumerate(zip(locked['scenes'], draft['scenes'], strict=True)):
         layers = actual.get('layers')
         if not isinstance(layers, list):
             raise ValueError('分镜草稿须提供可编辑图层')
-        if target is not None and idx - 1 != target:
+        if target is not None and idx != target:
             old = previous['draft'].get('storyboard_p1', {}).get('image_receipts', {})
             for layer in layers:
                 source = layer.get('source')
                 if source in old and old[source].get('image_sha256') == file_sha(layer['path']):
                     receipts[source] = old[source]
                     copy2(layer['path'], destination / Path(source.split(':')[-1]).name)
-            continue
-        for item in row['images']:
-            if item['origin'] != 'generated':
-                continue
-            lid = item.get('layer_id')
-            if type(lid) is not int or not 1 <= lid <= len(layers) or layers[lid - 1].get('kind') != 'image':
-                raise ValueError('生成图必须绑定同幕实际图片图层')
-            name = f's{idx:03d}-l{lid:02d}.png'
-            source = 'illustration:' + name
-            layers[lid - 1]['source'] = source
-            path = destination / name
-            if item['prompt_sha256'] in cached:
-                previous_file, receipt = cached[item['prompt_sha256']]
-                if previous_file != path:
-                    copy2(previous_file, path)
+
+    tasks = []
+    for index, item, meta in batch.tasks:
+        layers = draft['scenes'][index]['layers']
+        lid = item.get('layer_id')
+        if type(lid) is not int or not 1 <= lid <= len(layers) or layers[lid - 1].get('kind') != 'image':
+            raise ValueError('生成图必须绑定同幕实际图片图层')
+        name = f's{index + 1:03d}-l{lid:02d}.png'
+        source = 'illustration:' + name
+        layers[lid - 1]['source'] = source
+        legacy = (project is None and not locked.get('style') and not batch.route
+                  and not meta['reference_hashes'] and meta['policy_version'] == IMAGE_POLICY_VERSION)
+        hit = _cache_hit(cached, meta, item, legacy)
+        tasks.append((hit, index, source, destination / name, item, meta))
+    hits = sum(bool(task[0]) for task in tasks)
+    summary = dict(planned=len(tasks), cache_hits=hits, to_generate=len(tasks) - hits, generated=0,
+                   reused=0, failed=0, quota_paused=0, quota_snapshot=None, calls=[])
+    summary_path = folder / 'image-dispatch-summary.json'
+    write(summary_path, summary)
+    # Account for all verified hits even if the first new dispatch is paused.
+    for hit, index, source, path, item, meta in sorted(tasks, key=lambda task: not task[0]):
+        started = time.monotonic()
+        quota = retry = failure = receipt = None
+        outcome = 'failed'
+        attempt = None
+        if not hit:
+            progress('storyboard_images', f'正在检查第 {index + 1} 幕配图额度')
+        try:
+            if hit:
+                original, receipt = hit
+                if original != path and (not path.is_file() or file_sha(path) != receipt['image_sha256']):
+                    copy2(original, path)
+                if file_sha(path) != receipt['image_sha256']:
+                    raise ValueError('复用的原图指纹不一致')
                 receipts[source] = {**receipt, 'reused': True}
+                outcome = 'reused'
             else:
-                progress('storyboard_images', f'正在生成第 {idx} 幕配图')
-                image_work = folder / 'image-jobs' / Path(name).stem
-                attempts = len(list(image_work.glob('attempt-*')))
-                receipts[source] = generate(item, image_route(store.directory), image_work / f'attempt-{attempts + 1:02d}', path)
+                if allow_quota_override is not True:
+                    # A project threshold may change while a long image batch is running.
+                    current = project
+                    if project and project.get('revision') and lesson_id and hasattr(store, 'load'):
+                        latest = store.load(project['id'])
+                        if latest.get('revision', 0) > project['revision']:
+                            current = latest
+                    quota = check_codex_quota(project=current, settings_dir=getattr(store, 'directory', None))
+                    summary['quota_snapshot'] = quota
+                    if not quota['ok']:
+                        raise QuotaGuardPaused(quota)
+                else:
+                    quota = summary['quota_snapshot'] = {'status': 'manual_override'}
+                root = folder / 'image-jobs' / path.stem
+                attempts = [int(p.name[8:]) for p in root.glob('attempt-*') if p.name[8:].isdigit()]
+                if attempts:
+                    retry = '上次尝试未通过或当前输入与缓存不符'
+                attempt = root / f'attempt-{max(attempts, default=0) + 1:02d}'
+                receipt = generate(item, batch.route, attempt, path, cache_meta=meta)
+                receipts[source] = receipt
+                outcome = 'retried' if retry else 'generated'
+        except QuotaGuardPaused as exc:
+            outcome, failure, retry = 'quota_paused', exc.category, str(exc)
+            raise
+        except Exception as exc:
+            receipt = _saved(attempt / '生图回执.json') if attempt else {}
+            failure = receipt.get('failure_category') or ('io_error' if isinstance(exc, OSError) else 'cli_error')
+            raise
+        finally:
+            summary['generated' if outcome == 'retried' else outcome] += 1
+            summary['calls'].append(_record_image_call(store, project, lesson_id, job_id, item, meta, outcome,
+                                                        started, quota, failure, retry, receipt))
+            write(summary_path, summary)
     draft['storyboard_p1'] = {'plan_digest': locked['digest'], 'image_receipts': receipts}
     return receipts
 
@@ -563,6 +707,78 @@ def review_rejection_feedback(note, issues, visual, review):
     return '\n'.join(sections)
 
 
+STORYBOARD_STEPS = ('plan_anchors', 'layout_image_plan', 'generate_images', 'render_layers', 'visual_review')
+
+
+class _Checkpoints:
+    def __init__(self, folder, job):
+        self.path = folder / 'step_checkpoints.json'
+        saved = _saved(self.path)
+        self.steps = job['step_checkpoints'] = {
+            key: saved[key] if isinstance(saved.get(key), dict) else self.pending() for key in STORYBOARD_STEPS}
+
+    @staticmethod
+    def pending():
+        return dict(status='pending', input_digest=None, output_digest=None, reused=False)
+
+    def matches(self, key, inputs, output):
+        old = self.steps[key]
+        return (old.get('status') == 'passed' and old.get('input_digest') == digest(inputs)
+                and output is not None and old.get('output_digest') == output)
+
+    def invalidate_after(self, key):
+        for later in STORYBOARD_STEPS[STORYBOARD_STEPS.index(key) + 1:]:
+            self.steps[later] = self.pending()
+
+    @contextmanager
+    def run(self, key, inputs, reuse=False):
+        if not reuse:
+            self.steps[key] = self.pending()
+            self.invalidate_after(key)
+        row = self.steps[key]
+        row.update(status='running', input_digest=digest(inputs), reused=reuse)
+        write(self.path, self.steps)
+        try:
+            yield row
+        except Exception as exc:
+            row.update(status='quota_paused' if isinstance(exc, QuotaGuardPaused) else 'failed', reused=False)
+            self.invalidate_after(key)
+            raise
+        else:
+            row['status'] = 'passed'
+        finally:
+            write(self.path, self.steps)
+
+
+def _layout_output(locked, plan_agent):
+    return digest([locked, plan_agent]) if locked and 'digest' in locked else None
+
+
+def _manifest_valid(folder, manifest):
+    from production_media import fingerprint
+    if not manifest.get('digest') or not isinstance(manifest.get('scenes'), list):
+        return False
+    if manifest.get('session') != _saved(folder / 'session.json'):
+        return False
+    if digest({k: v for k, v in manifest.items() if k != 'digest'}) != manifest['digest']:
+        return False
+    try:
+        for scene in manifest['scenes']:
+            plan = scene['plan']
+            preview = plan['storyboard_p1']['rendered_preview']
+            if file_sha(preview['path']) != preview['sha256']:
+                return False
+            for layer in plan['layers']:
+                if layer.get('path'):
+                    if fingerprint(layer['path']) != layer.get('fingerprint'):
+                        return False
+        if manifest.get('storyboard_p1'):
+            verify_evidence(manifest['storyboard_p1'], folder, require_visual=True)
+    except (OSError, KeyError, ValueError, TypeError):
+        return False
+    return True
+
+
 def execute(service, job, project, lesson, work, progress):
     from production_layered_design import (lesson_timing, lock_session_image_plan, prepare, publish, render_session)
     store = service.store
@@ -585,60 +801,146 @@ def execute(service, job, project, lesson, work, progress):
             prior = {**rejected_data, 'folder': folder}
         elif prior and str(rejected_data.get('feedback') or '').strip():
             prior = {**prior, 'feedback': rejected_data['feedback']}
-    run_count = len(list(work.glob('attempt-*')))
+    run_count = max((int(p.name[8:]) for p in work.glob('attempt-*') if p.name[8:].isdigit()), default=0)
     work = work / f'attempt-{run_count + 1:02d}'
     work.mkdir()
-    progress('storyboard_plan', '正在根据样片、口播和粗剪生成分镜与配图计划')
-    result = plan_proposal(store, project, lesson, folder, context, job, prior, target, route, progress, work)
-    accepted = known_jump_reviews(lesson, context['storyboard_p1']['joins'])
-    if accepted:
-        proposed = result['plan'].get('jump_reviews') or {}
-        write(work / '跳帧意见核对.json', {'agent': proposed, 'confirmed': accepted})
-        result['plan']['jump_reviews'] = {**proposed, **{
-            key: {**proposed.get(key, {}), **row} for key, row in accepted.items()}}
-    plan, draft = scope_revision(result['plan'], result['draft'], prior, target)
-    write(folder / 'storyboard-plan.json', plan)
-    # Agent receipt binds the automated authoring session without simulating a manually registered Codex thread.
-    write(folder / 'storyboard-agent.json', {'job': job['id'], 'plan_agent': provenance(result)})
-    locked = lock_session_image_plan(store, folder)
-    try:
-        check_before_images(draft, locked, context, lesson_timing(lesson), target=target)
-    except ValueError as exc:
-        if target is None:
-            write(rejected, {'plan': plan, 'draft': draft, 'feedback': str(exc), 'stage': 'check_before_images'})
+    checkpoints = _Checkpoints(folder, job)
+    job.pop('image_summary', None)
+    frames = context['storyboard_p1']
+    accepted = known_jump_reviews(lesson, frames['joins'])
+    timing = lesson_timing(lesson)
+    refs = _references(context)
+    anchor_inputs = [project['id'], lesson['id'], job['id'], options, route, target, retained, accepted,
+                     {k: lesson.get(k) for k in ('input_version', 'transcript', 'documents', 'cuts', 'words')},
+                     timing, context.get('transcript'), frames['joins'], PLAN,
+                     {k: v for k, v in (prior or {}).items() if k != 'folder'},
+                     rejected.stat().st_mtime_ns if rejected.is_file() else None]
+    plan = _saved(folder / 'storyboard-plan.json')
+    locked = _saved(folder / 'storyboard-plan.lock.json')
+    draft = _saved(folder / 'draft.json')
+    agent = _saved(folder / 'storyboard-agent.json')
+    plan_agent = agent.get('plan_agent')
+    layout_basis = [project.get('style_version'), context, refs, IMAGE_POLICY_VERSION]
+    anchors = checkpoints.steps['plan_anchors']
+    layout = checkpoints.steps['layout_image_plan']
+    reuse_plan = (checkpoints.matches('plan_anchors', anchor_inputs, digest([plan, timing.get('duration')]))
+                  and checkpoints.matches('layout_image_plan', [anchors['output_digest'], layout_basis],
+                                          _layout_output(locked, plan_agent))
+                  and agent.get('job') == job['id'] and 'plan_agent' in agent
+                  and 'scenes' in draft and layout.get('draft_digest') == digest(draft))
+    with checkpoints.run('plan_anchors', anchor_inputs, reuse_plan) as anchor_step:
+        if not reuse_plan:
+            progress('storyboard_plan', '正在根据样片、口播和粗剪生成分镜与配图计划')
+            result = plan_proposal(store, project, lesson, folder, context, job, prior, target, route, progress, work)
+            if accepted:
+                proposed = result['plan'].get('jump_reviews') or {}
+                write(work / '跳帧意见核对.json', {'agent': proposed, 'confirmed': accepted})
+                result['plan']['jump_reviews'] = {**proposed, **{
+                    key: {**proposed.get(key, {}), **row} for key, row in accepted.items()}}
+            plan, draft = scope_revision(result['plan'], result['draft'], prior, target)
+            plan_agent = provenance(result)
+            write(folder / 'storyboard-plan.json', plan)
+            write(folder / 'storyboard-agent.json', {'job': job['id'], 'plan_agent': plan_agent})
+            anchor_step['output_digest'] = digest([plan, timing.get('duration')])
+    with checkpoints.run('layout_image_plan', [anchor_step['output_digest'], layout_basis], reuse_plan) as layout:
+        if not reuse_plan:
+            locked = lock_session_image_plan(store, folder)
+            try:
+                check_before_images(draft, locked, context, timing, target=target)
+            except ValueError as exc:
+                write(rejected, {'feedback': str(exc), 'stage': 'check_before_images',
+                                 **({'plan': plan, 'draft': draft} if target is None else {})})
+                raise
+            write(folder / 'draft.json', draft)
+            layout.update(output_digest=_layout_output(locked, plan_agent), draft_digest=digest(draft))
+
+    # Planning and layout share one model response. Image dispatch has its own independently
+    # verified receipts and may recover a partial batch even after a layout change.
+    previous_proof = draft.get('storyboard_p1')
+    old_images = checkpoints.steps['generate_images'].copy()
+    with checkpoints.run('generate_images', [locked.get('digest')], old_images.get('status') == 'passed') as step:
+        batch = _ImageBatch(store, locked, target, context, refs)
+        inputs = [locked.get('digest'), [meta['cache_key'] for _, _, meta in batch.tasks]]
+        step['input_digest'] = digest(inputs)
+        if old_images.get('input_digest') != step['input_digest']:
+            step['reused'] = False
+            checkpoints.invalidate_after('generate_images')
+        write(checkpoints.path, checkpoints.steps)
+
+        def image_progress(phase, message):
+            summary = _saved(folder / 'image-dispatch-summary.json')
+            if summary:
+                job['image_summary'] = summary
+            progress(phase, message)
+
+        try:
+            receipts = attach_images(store, locked, draft, folder, prior, image_progress, target=target,
+                                     project=project, lesson_id=lesson['id'], job_id=job['id'], context=batch)
+        finally:
+            job['image_summary'] = _saved(folder / 'image-dispatch-summary.json')
+        images_digest = digest({key: r['image_sha256'] for key, r in receipts.items()})
+        step['reused'] = bool(step['reused'] and not job['image_summary'].get('to_generate')
+                              and step.get('output_digest') == images_digest)
+        if step['reused']:
+            # Reuse is a dispatch event. Keep the exact draft bytes bound to the render proof.
+            if previous_proof is not None:
+                draft['storyboard_p1'] = previous_proof
         else:
-            write(rejected, {'feedback': str(exc), 'stage': 'check_before_images'})
-        raise
-    receipts = attach_images(store, locked, draft, folder, prior, progress, target=target)
-    write(folder / 'draft.json', draft)
-    progress('storyboard_render', '正在渲染并检查每幕容量、图文比例与跳帧')
-    try:
-        render_session(store, folder, retained_signatures=retained)
-    except ValueError as exc:
-        if target is None:
-            write(rejected, {'plan': plan, 'draft': draft, 'feedback': rejection_feedback(exc, folder), 'stage': 'render_session'})
+            checkpoints.invalidate_after('generate_images')
+            write(folder / 'draft.json', draft)
+            layout['draft_digest'] = digest(draft)
+        step['output_digest'] = images_digest
+
+    manifest = _saved(folder / 'manifest.json')
+    session = _saved(folder / 'session.json')
+    render_inputs = [digest(draft), images_digest, session, context.get('fonts'), context.get('packaging_choices'),
+                     project.get('typography'), retained]
+    reuse_render = (checkpoints.matches('render_layers', render_inputs, manifest.get('digest'))
+                    and checkpoints.steps['render_layers'].get('file_digest') == digest(manifest)
+                    and _manifest_valid(folder, manifest))
+    with checkpoints.run('render_layers', render_inputs, reuse_render) as step:
+        if not reuse_render:
+            progress('storyboard_render', '正在渲染并检查每幕容量、图文比例与跳帧')
+            try:
+                render_session(store, folder, retained_signatures=retained)
+            except ValueError as exc:
+                write(rejected, {'feedback': rejection_feedback(exc, folder), 'stage': 'render_session',
+                                 **({'plan': plan, 'draft': draft} if target is None else {})})
+                raise
+            manifest = read(folder / 'manifest.json')
+            step.update(output_digest=manifest['digest'], file_digest=digest(manifest))
+
+    review_inputs = [manifest['digest'], route, options.get('feedback'), refs, REVIEW]
+    review = _saved(folder / 'review.json')
+    reuse_review = (review.get('approved') is True and agent.get('manifest_digest') == manifest['digest']
+                    and checkpoints.matches('visual_review', review_inputs, digest([review, agent])))
+    with checkpoints.run('visual_review', review_inputs, reuse_review) as step:
+        if reuse_review:
+            visual = agent['visual']
         else:
-            write(rejected, {'feedback': rejection_feedback(exc, folder), 'stage': 'render_session'})
-        raise
-    manifest = read(folder / 'manifest.json')
-    progress('storyboard_review', '正在审核实际渲染和同课配图风格')
-    review, visual = review_render(store, project, folder, context, manifest, route, options.get('feedback'), progress, work)
-    if not review['approved'] or visual['status'] == 'blocked':
-        issues = review.get('design_issues') or []
-        note = checked_text(review.get('note'), '退改原因')
-        write(rejected, {'plan':plan,'draft':draft,
-                         'feedback':review_rejection_feedback(note, issues, visual, review),
-                         'review':provenance(review)})
-        job['result']={'visual_review':visual['status'],'issues':[item for item in issues if isinstance(item,str)][:20]}
-        raise ValueError('设计 Agent 打回本版，按审核意见退改重算：' + note)
-    receipt = {'job': job['id'], 'plan_agent': provenance(result), 'review_agent': provenance(review),
-               'visual': visual, 'manifest_digest': manifest['digest']}
-    write(folder / 'storyboard-agent.json', receipt)
-    write(folder / 'review.json', {**review, 'manifest_digest': manifest['digest'],
-          'scene_ids': [s['id'] for s in manifest['scenes']],
-          'imagegen': {'status': 'used' if receipts else 'skipped', 'sources': list(receipts),
-                       'note': '已按锁定提示词登记 Codex 原图' if receipts else '本版按教学理由使用已有素材或纯文'},
-          'model': review['selected_model']})
+            progress('storyboard_review', '正在审核实际渲染和同课配图风格')
+            review, visual = review_render(store, project, folder, context, manifest, route,
+                                           options.get('feedback'), progress, work)
+            if not review['approved'] or visual['status'] == 'blocked':
+                step['output_digest'] = digest([review, visual])
+                issues = review.get('design_issues') or []
+                note = checked_text(review.get('note'), '退改原因')
+                write(rejected, {'plan': plan, 'draft': draft,
+                                 'feedback': review_rejection_feedback(note, issues, visual, review),
+                                 'review': provenance(review)})
+                job['result'] = {'visual_review': visual['status'],
+                                 'issues': [item for item in issues if isinstance(item, str)][:20]}
+                raise ValueError('设计 Agent 打回本版，按审核意见退改重算：' + note)
+            receipt = {'job': job['id'], 'plan_agent': plan_agent, 'review_agent': provenance(review),
+                       'visual': visual, 'manifest_digest': manifest['digest']}
+            review = {**review, 'manifest_digest': manifest['digest'],
+                      'scene_ids': [s['id'] for s in manifest['scenes']],
+                      'imagegen': {'status': 'used' if receipts else 'skipped', 'sources': list(receipts),
+                                   'note': '已按锁定提示词登记 Codex 原图' if receipts else '本版按教学理由使用已有素材或纯文'},
+                      'model': review['selected_model']}
+            write(folder / 'storyboard-agent.json', receipt)
+            write(folder / 'review.json', review)
+            step['output_digest'] = digest([review, receipt])
     with service.lock, store.lock:
         progress('storyboard_publish', '正在登记新版待审设计稿')
         current = store.load(project['id'])

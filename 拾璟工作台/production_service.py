@@ -9,11 +9,37 @@ from decision_service import write_json
 from production_store import (ProjectStore,uid,now,scene_signature,current_design_signature,validate_budget,BudgetPause,
     PROJECT_MANAGEMENT_ACTIONS,project_status,require_active_project)
 from production_media import fingerprint
-from production_workflow import (audio_confirmed,current_artifact,main_audio_ready,material_checklist,
+from production_quota import check_codex_quota, quota_thresholds, QuotaGuardPaused
+from production_workflow import (lesson_readiness_preflight, data_disk_free_gb,
+    audio_confirmed,current_artifact,main_audio_ready,material_checklist,
     materials_ready,record_audio_confirmation,require_main_audio,reset_sample,reset_transcript,
     rough_audio_current,rough_audio_signature,state as workflow_state)
 from atomic_json import read as read_json
 from PIL import Image
+
+_encoder_lock = threading.Lock()
+_encoder_status = None
+
+
+def cached_encoder_status():
+    global _encoder_status
+
+    def probe():
+        global _encoder_status
+        try:
+            from production_offline_movie import probe_nvenc_support
+            result = probe_nvenc_support()
+        except (OSError, ValueError, ImportError):
+            result = {'status': 'unavailable'}
+        with _encoder_lock:
+            _encoder_status = result
+
+    with _encoder_lock:
+        if _encoder_status is None:
+            _encoder_status = {'status': 'probing'}
+            threading.Thread(target=probe, name='encoder-preflight', daemon=True).start()
+        return _encoder_status.copy()
+
 
 class JobStopped(ValueError):
     """A paused, cancelled or replaced execution no longer owns the job."""
@@ -169,6 +195,7 @@ class ProductionService:
         self.store.retry_pending_memory_sync(pid)
         d=self.store.load(pid) if pid else None
         if d and project_status(d)=='deleted':d=None
+        quota = check_codex_quota(project=d, settings_dir=self.store.directory)
         config=self.store.online_ai_config()
         try:
             from agent_routing import settings as agent_settings
@@ -256,6 +283,12 @@ class ProductionService:
                 candidate=read_json(measurement)
                 if candidate.get('source')==(d['shared'].get('sample') or {}).get('fingerprint'):
                     measured=candidate
+            # Compare audio identities and file fingerprints before add_urls mutates them.
+            encoder = cached_encoder_status()
+            free = data_disk_free_gb(self.store)
+            for lesson in d['lessons']:
+                lesson['readiness_preflight'] = lesson_readiness_preflight(
+                    d, lesson, self.store, quota_snapshot=quota, encoder_status=encoder, disk_free_gb=free)
             add_urls(d)
             if measured:d['typography_measurement']=measured
             d['sample_rules_review']=sample_review
@@ -282,7 +315,7 @@ class ProductionService:
                 'common_rules':__import__('production_common_rules').approved_baseline(self.store.directory),
                 'design_skills':skill_status(),'ai_provider_presets':presets(),
                 'production_ai_signature':ai_signature(d) if d else None,'online_ai_revision':config['revision'],
-                'agent_settings':routes}
+                'agent_settings':routes,'codex_quota':quota,'quota_guard':quota.get('thresholds')}
     def media(self,pid,key):
         d=self.store.load(pid);paths=dict(d.get('resources',{}))
         def collect(obj):
@@ -562,7 +595,11 @@ class ProductionService:
                                  fallback_prompt=str(e),allow_fallback=False,fallback_declined=False,finished=now())
                     else:
                         j.update(status='budget_paused' if isinstance(e,BudgetPause) else 'blocked' if isinstance(e,ValueError) else 'failed',error=str(e),message=str(e),finished=now())
-                    if j.get('kind')=='storyboard':
+                    if j.get('kind') == 'storyboard' and isinstance(e, QuotaGuardPaused):
+                        guidance = dict(code=e.category, summary=str(e), action_label='查看配图额度', action_target='queue')
+                        j.update(status='budget_paused', quota_snapshot=e.quota, raw_error=str(e),
+                                 failure_guidance=guidance, error=str(e), message=str(e))
+                    elif j.get('kind')=='storyboard':
                         from production_storyboard_job import storyboard_failure_guidance
                         has_design=False
                         with suppress(ValueError,OSError,KeyError):
@@ -735,6 +772,9 @@ class ProductionService:
                         raise ValueError('请先交付或结束本课已有的 Premiere 修改')
                 if j.get('status')=='needs_fallback_confirm' or (j.get('fallback_reason') and not j.get('allow_fallback')):
                     raise ValueError('请先确认是否使用看图回退')
+                if j.get('quota_snapshot'):
+                    for field in ('quota_snapshot', 'failure_guidance', 'raw_error'):
+                        j.pop(field, None)
                 j.update(status='queued',run_id=uid(),error=None,message='从可恢复步骤继续',stage_progress=None,finished=None)
             self._transition(j,j['status'])
             if op=='cancel' and j.get('kind')=='storyboard' and j.get('lesson_id'):
@@ -830,6 +870,12 @@ class ProductionService:
         return result
     def _action(self,p):
         action=p.get('action');pid=p.get('project_id');lid=p.get('lesson_id')
+        if action == 'save_quota_guard':
+            fields = p.get('quota_guard', p)
+            if not isinstance(fields, dict) or not {'min_5h_percent', 'min_weekly_percent'} <= fields.keys():
+                raise ValueError('请填写两个额度保护阈值')
+            guard = quota_thresholds({'quota_guard': fields})
+            return self.store.mutate(pid, action, lambda d: d.update(quota_guard=guard), p.get('expected_revision'))
         if action in {'animation_cases_build','animation_cases_review','animation_cases_status',
                       'animation_plan_preview','animation_plan_approve'}:
             from production_animation_cases import build,catalogue,prepare_plan,public_status,review

@@ -33,6 +33,9 @@ function storyboardSkinReady(){
 function storyboardFailureGuidance(job){
  const source=String(job?.raw_error||job?.error||job?.message||'');
  const saved=job?.failure_guidance;
+ if(job?.status==='budget_paused'&&job.quota_snapshot&&saved?.action_target==='queue'){
+  return {code:saved.code,summary:(job.quota_snapshot.summary||'配图额度未确认')+'。请确认额度后重试',action_target:'queue',action_label:'查看配图额度'};
+ }
  const targets=['project_skin','template_library','agent_settings','cuts','materials','design'];
   const cleanDetail=value=>typeof value==='string'&&value.length>0&&value.length<=240&&value===value.trim()&&/[\u4e00-\u9fff]/.test(value)&&!/(?:traceback|\b[A-Za-z_][\w.]*(?:Error|Exception)\s*:|[/\\:\r\n\x00-\x1f])/i.test(value);
   const fallback={code:'unknown',summary:'设计稿生成未完成，请检查本课设计稿和任务设置后重试。',action_label:'前往剪辑与文稿',action_target:'cuts'};
@@ -62,9 +65,10 @@ function storyboardFailureGuidance(job){
 }
 function goToGuidanceTarget(target){
  if(target==='agent_settings')return $('open-agent-settings')?.click();
- const destination={project_skin:'project_rules',template_library:'project_rules',cuts:'cuts',materials:'materials',design:'design'}[target];
+ const destination={output:'output',queue:'queue',project_rules:'project_rules',project_skin:'project_rules',template_library:'project_rules',cuts:'cuts',materials:'materials',design:'design'}[target];
  if(!destination)return;
  tab=destination;workbenchURL(true);render();
+ if(target==='queue')return $('quota-guard')?.scrollIntoView({block:'start'});
  if(target==='project_skin'||target==='template_library'){
   const panel=$('template-library-panel');if(panel){panel.open=true;templateLibraryOpen.add(pid)}
   (target==='project_skin'?$('template-skin-section')||$('template-study-section')||panel:$('template-study-section')||panel)?.scrollIntoView({behavior:'smooth',block:'start'});
@@ -171,7 +175,14 @@ function render(){
   content.innerHTML='<div class="empty">先在项目侧栏添加课节。</div>';
   return;
  }
- content.innerHTML=({materials:materials,cuts:cuts,design:design,output:output,project_rules:projectRules,knowledge:projectKnowledge,queue:queue}[tab])();
+ const preflight=readinessCard(l?.readiness_preflight,$('readiness-preflight')?.open);
+ content.innerHTML=preflight+({materials:materials,cuts:cuts,design:design,output:output,project_rules:projectRules,knowledge:projectKnowledge,queue:queue}[tab])();
+ if(tab==='queue'){
+  // The layered workflow keeps only sessions and jobs from the original queue markup.
+  content.insertAdjacentHTML('afterbegin',quotaPanel(state.codex_quota,state.quota_guard));
+  if(!$('call-details'))content.insertAdjacentHTML('beforeend',callDetails(d,l,d.cost_summary));
+  wireQuotaGuard();
+ }
  wire();
 }
 function assetRows(source,list){
@@ -346,13 +357,71 @@ function premiereOutput(l){
 function output(){const d=project(),l=lesson();if(d.workflow_version===2)return premiereOutput(l);return `<div class="notice">整条设计稿通过 → 正文开头三分钟样片 → 样片通过 → 完整成片。片头另计。局部调整只重审受影响段；更换整套风格须重走样片审核。</div><section class="panel"><h2>制作与导出</h2><details><summary>整项目批量任务</summary><div class="actions"><button data-batch="design">整个项目生成设计稿</button><button data-batch="sample">整个项目排队制作样片</button><button data-batch="full">整个项目排队制作成片</button></div></details><div class="actions">${buttons(['export','export_nle'])}<button disabled title="本机Adobe模板导出尚未跑通，暂不启用">PR原生文字编辑包 · 待完善</button></div><p class="muted">完整输出：1920×1080 · 30帧 · MP4，另附SRT。可编辑工程在本地画面编辑器中继续修改；PR可编辑文字需使用对应工程导出能力。</p><div class="fields"><label class="checkline"><input id="burn-subtitles" type="checkbox" ${d.output.burn_subtitles?'checked':''}>画面内嵌字幕（默认关闭）</label><label>字幕底边位置<input id="subtitle-y" type="number" value="${d.output.subtitle_y}"></label><label class="checkline"><input id="denoise" type="checkbox" ${d.output.denoise?'checked':''}>降噪</label><label>目标响度<input id="loudness" type="number" value="${d.output.loudness}"></label><label>背景音乐音量比例<input id="music-gain" type="number" step="0.01" value="${d.output.music_gain}"></label></div><div class="actions"><button id="save-output">保存输出设置</button></div></section><section class="panel"><h2>已有结果</h2>${l.artifacts.slice().reverse().map(a=>`<div class="artifact" id="workflow-artifact-${esc(a.id)}"><strong>${esc(kinds[a.kind]||a.kind)}</strong><small> · ${new Date(a.created*1000).toLocaleString()}</small>${a.kind==='sample'||a.kind==='full'?`<video controls preload="metadata" src="${a.path_url}"></video>`:''}<div class="actions"><a href="${a.path_url}" download>下载文件</a>${a.srt_url?`<a href="${a.srt_url}" download>下载独立字幕</a>`:''}${['chart','downloaded_image','ai_image'].includes(a.kind)&&sid?`<button data-use-figure="${a.id}">用作当前分镜配图</button>`:''}${a.editor_url?`<a href="${esc(a.editor_url)}" target="_blank" rel="noopener">打开可编辑工程</a>`:''}</div></div>`).join('')||'<p class="muted">生成完成的结果会显示在这里，每次输出保留独立版本。</p>'}</section>`}
 function typographyEditor(){const d=project(),typ=d.typography,measured=d.typography_measurement,shown={...measured?.roles,...typ.roles},roleNames={'title':'标题','body':'正文','label':'独立小标题','caption':'图注'};return `<details class="panel" id="project-typography-editor"><summary>校正项目字号</summary>${typographyEvidence(d,measured)}${d.workflow_version===2&&d.shared.sample?`<div class="actions"><button type="button" class="primary" id="agent-fill-fonts" ${state.jobs.some(j=>j.kind==='sample_rules'&&['queued','running'].includes(j.status))?'disabled':''}>由 ${esc(agentRouteLabel('analysis'))} 补齐字号</button></div>`:''}<p>${d.workflow_version===2?`${esc(agentRouteLabel('analysis'))} 根据项目样片填写。这里可查看结果或自行校正。`:'请按本项目样片补全各层级。'}${d.workflow_version===2?'独立小标题、图注未测到时，可留空并沿用同一版式的正文字号。':''}</p><div class="notice ${typ.confirmed?'':'warning'}">${typ.confirmed?'字号基准已确认：'+esc(typ.basis):'尚未确认字号基准。历史试排值不等于样片的精确字号，正式导出会暂停。'}</div><div class="grid-two">${['side','full'].map(mode=>`<div><h3>${mode==='side'?'侧板':'全屏'}</h3><div class="fields">${Object.entries(roleNames).map(([role,name])=>`<label>${name}字号<input data-font-role="${mode}.${role}" type="number" step="0.1" value="${shown[mode+'.'+role]??''}"></label>`).join('')}</div></div>`).join('')}</div><label>字幕字号（需要内嵌字幕时填写）<input data-font-role="subtitle" type="number" value="${shown.subtitle??''}"></label><details><summary>其他使用到的文字层级</summary><div class="fields">${[['namebar.name','人名条姓名'],['namebar.detail','人名条单位职称']].map(([r,n])=>`<label>${n}<input data-font-role="${r}" type="number" value="${shown[r]??''}"></label>`).join('')}</div></details><label>基准来源说明<input id="font-basis" value="${esc(typ.basis||measured?.basis||'')}"></label><div class="actions"><button id="confirm-fonts">保存并确认以上字号基准</button><button id="reapply-fonts">应用到当前课设计稿</button></div></details>`}
 function projectRuleTools(){const d=project();return `<details class="panel"><summary>规则包、配图与图表工具</summary><div class="panel"><h3>规则包与风格</h3><p class="muted">人工明确修改 ＞ 项目样片 ＞ 风格/课程 ＞ 通用；安全框和样片字号硬要求仍检查。</p><div class="actions"><a href="/sample/layout/排版规则审阅.html" target="_blank">查看正文排版规则</a>${buttons(['regions','bundle'])}<button id="import-bundle">导入规则包副本</button><button id="change-style">更换整套风格并重新审核</button></div>${d.artifacts.map(a=>`<p><a href="${a.path_url}" download>下载规则分享包</a></p>`).join('')}</div><section class="panel"><h2>补充配图</h2><label>找图主题<input id="image-query"></label><div class="actions"><button id="search-images">查找带来源的图片</button></div>${(lesson()?.image_search_results||[]).map((r,i)=>`<div class="artifact"><p>${esc(r.title)} · ${esc(r.license)}</p><a href="${esc(r.source)}" target="_blank" rel="noopener">查看来源与授权</a> <button data-download-image="${i}">已核对授权 下载到本地</button></div>`).join('')}</section><section class="panel"><h2>按真实数据重绘图表</h2><div class="fields"><label>图表标题<input id="chart-title"></label><label>类型<select id="chart-type"><option value="bar">柱形图</option><option value="line">折线图</option></select></label><label>标签（用逗号分隔）<input id="chart-labels"></label><label>数值（用逗号分隔）<input id="chart-values"></label></div><label>数据来源<input id="chart-source"></label><div class="actions"><button id="make-chart">生成图表</button></div></section></details>`}
+function readinessCard(report,open=false){
+ if(!report)return '';
+ const labels={ready:'可继续',needs_confirm:'需确认',blocked:'被阻断'};
+ const destinations={materials:'素材与声音',cuts:'剪辑与文稿',design:'设计稿',project_rules:'项目规则',project_skin:'项目皮肤',agent_settings:'Agent 设置',queue:'配图额度',output:'制作与导出'};
+ const badge=status=>`<strong class="${status==='blocked'?'issues':status==='ready'?'local-tag':'notice'}">${labels[status]}</strong>`;
+ const counts=Object.keys(labels).map(key=>labels[key]+' '+report.counts[key]).join(' · ');
+ return `<details class="panel" id="readiness-preflight" ${open?'open':''}>
+  <summary>开工预检摘要　${badge(report.overall_status)}　<small>${esc(counts)}</small></summary>
+  ${report.groups.map(group=>`<h3>${esc(group.title)}　${badge(group.status)}</h3>
+   ${group.items.map(item=>`<div class="actions"><b>${esc(item.label)}</b> ${badge(item.status)}
+    <span class="muted">${esc(item.detail)}</span>
+    ${item.status!=='ready'&&destinations[item.target]?`<button type="button" data-guidance-target="${esc(item.target)}">前往${destinations[item.target]}</button>`:''}</div>`).join('')}`).join('')}
+ </details>`;
+}
+
+function quotaPanel(snapshot,guard){
+ const quota=snapshot||{},status={ok:'正常',low_quota:'低于阈值自动暂停',unreadable:'日志不可读需确认'};
+ const windowText=w=>w?.remaining_percent==null?'余量未知':`剩余 ${w.remaining_percent}%`;
+ const field=(label,key,w)=>`<label>${label} · ${esc(windowText(w))}<br><small>重置时间 ${esc(w?.resets_at_local||'未知')}</small><br>
+  暂停阈值（%）<input type="number" name="${key}" required min="0" max="100" step="any" value="${esc(guard?.[key]??'')}"></label>`;
+ return `<form id="quota-guard" class="panel">
+  <h2>Codex 配图额度保护</h2><p class="${quota.ok?'muted':'issues'}">${status[quota.status]||status.unreadable} · 查询时间 ${esc(quota.checked_at||'未知')} ${esc((quota.reasons||[]).join('，'))}</p>
+  <div class="fields">${field('5 小时','min_5h_percent',quota.five_hour)}${field('每周','min_weekly_percent',quota.weekly)}</div>
+  <div class="actions"><button type="submit" id="save-quota-guard">保存项目阈值</button><small>只检查新配图。暂停后请先核对额度，再点任务行的「继续」重新检查。</small></div>
+ </form>`;
+}
+
+function wireQuotaGuard(){
+ const form=$('quota-guard');
+ if(!form)return;
+ form.oninput=()=>form.dataset.dirty='yes';
+ form.onsubmit=async event=>{
+  event.preventDefault();
+  const button=$('save-quota-guard');
+  button.disabled=true;
+  try{
+   const fields=Object.fromEntries(new FormData(form));
+   if(await act('save_quota_guard',{...fields,expected_revision:project().revision}))toast('已保存项目配图额度阈值');
+  }finally{button.disabled=false}
+ };
+}
+
+function imageCallStatus(call){
+ const outcomes={generated:'首次生成',reused:'缓存复用',retried:'重试生成',quota_paused:'额度暂停',failed:'失败'};
+ return outcomes[call.outcome]?`${outcomes[call.outcome]} · ${call.cache_hit?'缓存命中':'未命中'}`:null;
+}
+
+function storyboardJobSummary(job){
+ const summary=job.image_summary,steps=job.step_checkpoints;
+ const labels={plan_anchors:'时间锚点',layout_image_plan:'版式与配图计划',generate_images:'生成配图',render_layers:'渲染图层',visual_review:'视觉审核'};
+ const states={passed:'完成',pending:'待执行',running:'执行中',failed:'中断',quota_paused:'额度暂停'};
+ const rows=Object.keys(labels).map(key=>[labels[key],steps?.[key]]);
+ const progress=steps?rows.map(([label,row])=>label+' '+(row?.status==='passed'&&row.reused?'已复用':states[row?.status]||'待执行')).join(' · '):'';
+ return (summary?.planned!=null?`<p>规划 ${esc(summary.planned)} 张 · 缓存命中 ${esc(summary.cache_hits)} 张 · 预计新生成 ${esc(summary.to_generate)} 张 · 已生成 ${esc(summary.generated)} 张${summary.failed?' · 失败 '+esc(summary.failed)+' 张':''}</p>`:'')
+  +(steps?`<small>已完成 ${rows.filter(([,r])=>r?.status==='passed').length}/5 · ${esc(progress)}</small>`:'');
+}
+
 function queueJobFailure(j){
  if(j.kind!=='storyboard')return '';
  if(!['failed','blocked','interrupted','budget_paused','needs_fallback_confirm'].includes(j.status))return '';
  const guidance=storyboardFailureGuidance(j);
  return `<p class="issues">${esc(guidance.summary)}</p><button type="button" data-guidance-target="${guidance.action_target}">${esc(guidance.action_label)}</button>`;
 }
-function queue(){const d=project(),l=lesson(),cost=d.cost_summary;return `${codexSessionQueue()}<div id="queue-settings-root" data-queue-scope="${esc(queueSettingsScope())}"></div><div class="grid-three"><section class="panel"><p class="muted">项目已记录费用</p><div class="value">${cost.project.actual.toFixed(2)} <small>元</small></div><p class="muted">保留/待结算 ${cost.project.reserved_or_unsettled.toFixed(2)} 元</p></section><section class="panel"><p class="muted">本课已记录费用</p><div class="value">${(cost[lid]?.actual||0).toFixed(2)} <small>元</small></div><p class="muted">本地处理不计API费用</p></section><section class="panel"><label>项目额度<input id="project-budget" type="number" step="0.01" value="${d.budget??''}"></label><label>本课额度<input id="lesson-budget" type="number" step="0.01" value="${l?.budget??''}"></label><div class="actions"><button id="save-budgets">保存额度</button></div></section></div>${productionAISettings()}<details id="provider-details" open><summary>工作台共用 API · 查看与修改</summary><section class="panel"><p class="muted">仅向你配置的兼容接口发送文字。原视频、原音频不上传。密钥在本机加密保存，不放进分享包。</p><div class="fields"><label>服务类型<select id="provider-kind"><option value="text">文字</option><option value="image">生图</option></select></label><label>模型名<input id="provider-model"></label><label>HTTPS完整请求地址<input id="provider-endpoint"></label><label>API密钥<input id="provider-key" type="password" autocomplete="off"></label><label>输入价格（元/百万Token）<input id="price-in" type="number" step="0.001" value="0"></label><label>输出价格（元/百万Token）<input id="price-out" type="number" step="0.001" value="0"></label><label>生图价格（元/张，1536×1024）<input id="price-image" type="number" step="0.001" value="0"></label></div><div class="actions"><button id="save-provider">保存共用 API</button></div><label>文字请求/图片描述<textarea id="online-prompt" rows="3"></textarea></label><label>本次预计最高费用（元）<input id="online-cap" type="number" step="0.01"></label><div class="actions"><button id="run-online">按额度排队调用</button></div><p class="muted">超时不会自动重发；费用未知时继续保留额度，核对账单后处理。</p></section></details><section class="panel"><h2>调用费用明细</h2><p class="muted">金额统一为人民币；使用接口返回用量和你填写的单价记录，核对账单后可以修正。${l?.duration&&cost[lid]?.actual?'本课当前平均 '+(cost[lid].actual/(l.duration/60)).toFixed(3)+' 元/分钟。':'尚无可统计的实际每分钟费用。'}</p><div class="table-scroll"><table><tr><th>课节</th><th>调用</th><th>预计最高</th><th>已记录</th><th>状态</th><th></th></tr>${d.calls.map(c=>`<tr><td>${esc(d.lessons.find(l=>l.id===c.lesson_id)?.name||'项目')}</td><td>${esc(c.purpose)}${c.source_model?'<br><small>'+esc(c.source_model)+'</small>':''}${c.billing?.basis==='deepseek_peak_upper_bound'?'<br><small>高峰单价记录 · 待账单核对</small>':''}</td><td>${c.reserved.toFixed(4)}</td><td>${c.actual==null?'待核对':c.actual.toFixed(4)}</td><td>${esc({reserved:'已预留',sent:'请求中',unknown:'费用待核',usage_recorded:'按用量记录',reconciled:'账单已核对'}[c.status]||c.status)}</td><td><button data-reconcile="${c.id}" ${c.status==='sent'?'disabled':''}>核对实际费用</button></td></tr>`).join('')}</table></div></section><section class="panel" id="queue-jobs-panel"><h2>制作队列</h2>${queueActiveOverview()}<div class="actions"><button id="restore-version">恢复历史项目版本</button></div><p class="muted">视频重处理串行执行。暂停在当前可恢复步骤后生效；技术失败可继续。等待审核和费用暂停不会自动通过。</p>${visibleQueueJobs().map(j=>`<div class="queue-row"><div><strong>${esc(kinds[j.kind]||j.kind)}</strong><p>${esc(statuses[j.status]||j.status)}</p><small>${new Date(j.created*1000).toLocaleString()}</small></div><div>${queueTaskContext(j)}${j.kind==='storyboard'&&['failed','blocked','interrupted','budget_paused','needs_fallback_confirm'].includes(j.status)?'':j.message&&j.message!==j.error?`<p>${esc(j.message)}</p>`:''}${j.status!=='done'?queueTaskProgress(j):''}${j.kind==='storyboard'?queueJobFailure(j):j.error&&j.status!=='needs_fallback_confirm'&&!(j.fallback_reason&&!j.allow_fallback)?`<p class="issues">${esc(j.error)}</p>`:''}${j.kind==='voice_instruction'&&j.result?`<p>识别文字：${esc(j.result.text)}</p><button data-use-voice="${j.id}">放入修改描述框</button>`:''}</div><div class="actions">${['queued','running'].includes(j.status)?`<button data-job="${j.id}" data-op="pause">暂停</button>`:''}${['failed','blocked','paused','interrupted','budget_paused'].includes(j.status)&&!(j.fallback_reason&&!j.allow_fallback)?`<button data-job="${j.id}" data-op="resume">继续</button>`:''}${!['done','cancelled','cancelling','superseded'].includes(j.status)?`<button data-job="${j.id}" data-op="cancel">取消</button>`:''}${(j.status==='needs_fallback_confirm'||(j.fallback_reason&&!j.allow_fallback&&['failed','blocked'].includes(j.status)))?`<div class="fallback-confirm"><p class="notice">${esc(j.fallback_prompt||j.message||'本机 Agent 未能完成任务，是否改用在线 DeepSeek 和本机 Qwen？')}</p><button type="button" data-fallback-job="${j.id}" data-fallback-decision="allow">使用回退</button><button type="button" data-fallback-job="${j.id}" data-fallback-decision="decline" ${j.fallback_declined?'disabled':''}>暂不</button></div>`:''}</div></div>`).join('')||'<p class="muted">尚无任务</p>'}</section>${supersededQueueHistory()}`}
+function callDetails(d,l,cost){return `<section class="panel" id="call-details"><h2>调用费用明细</h2><p class="muted">金额统一为人民币；使用接口返回用量和你填写的单价记录，核对账单后可以修正。${l?.duration&&cost[lid]?.actual?'本课当前平均 '+(cost[lid].actual/(l.duration/60)).toFixed(3)+' 元/分钟。':'尚无可统计的实际每分钟费用。'}</p><div class="table-scroll"><table><tr><th>课节</th><th>调用</th><th>预计最高</th><th>已记录</th><th>状态</th><th></th></tr>${d.calls.map(c=>`<tr><td>${esc(d.lessons.find(l=>l.id===c.lesson_id)?.name||'项目')}</td><td>${esc(c.purpose)}${c.source_model?'<br><small>'+esc(c.source_model)+'</small>':''}${c.billing?.basis==='deepseek_peak_upper_bound'?'<br><small>高峰单价记录 · 待账单核对</small>':''}</td><td>${c.reserved.toFixed(4)}</td><td>${c.actual==null?'待核对':c.actual.toFixed(4)}</td><td>${esc(imageCallStatus(c)||{reserved:'已预留',sent:'请求中',unknown:'费用待核',usage_recorded:'按用量记录',reconciled:'账单已核对'}[c.status]||c.status)}</td><td><button ${c.step==='generate_images'?'hidden':''} data-reconcile="${c.id}" ${c.status==='sent'?'disabled':''}>核对实际费用</button></td></tr>`).join('')}</table></div></section>`}
+function queue(){const d=project(),l=lesson(),cost=d.cost_summary;return `${codexSessionQueue()}<div id="queue-settings-root" data-queue-scope="${esc(queueSettingsScope())}"></div><div class="grid-three"><section class="panel"><p class="muted">项目已记录费用</p><div class="value">${cost.project.actual.toFixed(2)} <small>元</small></div><p class="muted">保留/待结算 ${cost.project.reserved_or_unsettled.toFixed(2)} 元</p></section><section class="panel"><p class="muted">本课已记录费用</p><div class="value">${(cost[lid]?.actual||0).toFixed(2)} <small>元</small></div><p class="muted">本地处理不计API费用</p></section><section class="panel"><label>项目额度<input id="project-budget" type="number" step="0.01" value="${d.budget??''}"></label><label>本课额度<input id="lesson-budget" type="number" step="0.01" value="${l?.budget??''}"></label><div class="actions"><button id="save-budgets">保存额度</button></div></section></div>${productionAISettings()}<details id="provider-details" open><summary>工作台共用 API · 查看与修改</summary><section class="panel"><p class="muted">仅向你配置的兼容接口发送文字。原视频、原音频不上传。密钥在本机加密保存，不放进分享包。</p><div class="fields"><label>服务类型<select id="provider-kind"><option value="text">文字</option><option value="image">生图</option></select></label><label>模型名<input id="provider-model"></label><label>HTTPS完整请求地址<input id="provider-endpoint"></label><label>API密钥<input id="provider-key" type="password" autocomplete="off"></label><label>输入价格（元/百万Token）<input id="price-in" type="number" step="0.001" value="0"></label><label>输出价格（元/百万Token）<input id="price-out" type="number" step="0.001" value="0"></label><label>生图价格（元/张，1536×1024）<input id="price-image" type="number" step="0.001" value="0"></label></div><div class="actions"><button id="save-provider">保存共用 API</button></div><label>文字请求/图片描述<textarea id="online-prompt" rows="3"></textarea></label><label>本次预计最高费用（元）<input id="online-cap" type="number" step="0.01"></label><div class="actions"><button id="run-online">按额度排队调用</button></div><p class="muted">超时不会自动重发；费用未知时继续保留额度，核对账单后处理。</p></section></details>${callDetails(d,l,cost)}<section class="panel" id="queue-jobs-panel"><h2>制作队列</h2>${queueActiveOverview()}<div class="actions"><button id="restore-version">恢复历史项目版本</button></div><p class="muted">视频重处理串行执行。暂停在当前可恢复步骤后生效；技术失败可继续。等待审核和费用暂停不会自动通过。</p>${visibleQueueJobs().map(j=>`<div class="queue-row"><div><strong>${esc(kinds[j.kind]||j.kind)}</strong><p>${esc(statuses[j.status]||j.status)}</p><small>${new Date(j.created*1000).toLocaleString()}</small></div><div>${queueTaskContext(j)}${storyboardJobSummary(j)}${j.kind==='storyboard'&&['failed','blocked','interrupted','budget_paused','needs_fallback_confirm'].includes(j.status)?'':j.message&&j.message!==j.error?`<p>${esc(j.message)}</p>`:''}${j.status!=='done'?queueTaskProgress(j):''}${j.kind==='storyboard'?queueJobFailure(j):j.error&&j.status!=='needs_fallback_confirm'&&!(j.fallback_reason&&!j.allow_fallback)?`<p class="issues">${esc(j.error)}</p>`:''}${j.kind==='voice_instruction'&&j.result?`<p>识别文字：${esc(j.result.text)}</p><button data-use-voice="${j.id}">放入修改描述框</button>`:''}</div><div class="actions">${['queued','running'].includes(j.status)?`<button data-job="${j.id}" data-op="pause">暂停</button>`:''}${['failed','blocked','paused','interrupted','budget_paused'].includes(j.status)&&!(j.fallback_reason&&!j.allow_fallback)?`<button data-job="${j.id}" data-op="resume">继续</button>`:''}${!['done','cancelled','cancelling','superseded'].includes(j.status)?`<button data-job="${j.id}" data-op="cancel">取消</button>`:''}${(j.status==='needs_fallback_confirm'||(j.fallback_reason&&!j.allow_fallback&&['failed','blocked'].includes(j.status)))?`<div class="fallback-confirm"><p class="notice">${esc(j.fallback_prompt||j.message||'本机 Agent 未能完成任务，是否改用在线 DeepSeek 和本机 Qwen？')}</p><button type="button" data-fallback-job="${j.id}" data-fallback-decision="allow">使用回退</button><button type="button" data-fallback-job="${j.id}" data-fallback-decision="decline" ${j.fallback_declined?'disabled':''}>暂不</button></div>`:''}</div></div>`).join('')||'<p class="muted">尚无任务</p>'}</section>${supersededQueueHistory()}`}
 function wire(){
  wireSessionQueue();wireProjectKnowledge();wireGuidanceLinks();
  document.querySelectorAll('[data-movie-retry]').forEach(button=>button.onclick=()=>{
@@ -449,8 +518,18 @@ async function pollProductionState(){
   state.jobs=fresh.jobs;
   if($('rough-job-status')&&lesson())$('rough-job-status').textContent=roughJobStatus(lesson());
   state.agent_settings=fresh.agent_settings;
+  state.codex_quota=fresh.codex_quota;
+  state.quota_guard=fresh.quota_guard;
+  const card=$('readiness-preflight'),report=fresh.project.lessons.find(row=>row.id===lid)?.readiness_preflight;
+  if(card&&report&&!changed&&lesson()){
+   lesson().readiness_preflight=report;
+   if(tab!=='queue'&&!card.contains(document.activeElement)){
+    const next=readinessCard(report,card.open);
+    if(next){card.outerHTML=next;wireGuidanceLinks($('readiness-preflight'))}
+   }
+  }
   refreshWorkflowPanel();
-  const editing=document.activeElement?.matches('input,textarea,select,[contenteditable]')||hasQueueSettingsDraft()||(tab==='materials'&&assetImportBusy());
+  const editing=document.activeElement?.matches('input,textarea,select,[contenteditable]')||$('quota-guard')?.dataset.dirty==='yes'||hasQueueSettingsDraft()||(tab==='materials'&&assetImportBusy());
   if(tab==='queue'&&editing)refreshQueueTasksWhileEditing();
   if(changed||pendingState){
    if(!editing){state=fresh;pendingState=null;syncLessonSelection();render()}

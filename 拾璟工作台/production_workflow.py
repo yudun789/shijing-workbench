@@ -50,6 +50,129 @@ def material_checklist(project,lesson):
 def materials_ready(checks):
     return not checks['missing_shared'] and checks['main']
 
+def data_disk_free_gb(store):
+    from shutil import disk_usage
+    if store is not None:
+        try:
+            return disk_usage(store.directory).free / 1024**3
+        except OSError:
+            pass
+    return None
+
+
+def lesson_readiness_preflight(project, lesson, store=None, *, quota_snapshot=None,
+                               encoder_status=None, disk_free_gb=None):
+    '''Describe local prerequisites without invoking a model, probing media or changing workflow gates.'''
+    from production_agent_flow import require_sample_typography
+    from production_agent_keying import ready as keying_ready
+    from production_background_variants import keying_settings
+    from production_media import fingerprint
+    from production_namebars import resolve_namebar_spec
+    from production_premiere_layers import resolve_project_fps
+    from production_storyboard_p1 import style_identity
+    from production_template_library import project_library
+
+    groups = []
+    counts = dict(ready=0, needs_confirm=0, blocked=0)
+    blocked = set()
+    items = []
+
+    def check(key, label, ready, detail, target, *steps, severity='blocked', success='已就绪'):
+        status = 'ready' if ready else severity
+        counts[status] += 1
+        if status == 'blocked':
+            blocked.update(steps)
+        items.append(dict(key=key, label=label, status=status, detail=success if ready else detail,
+                          target=target, blocks_steps=[] if ready else list(steps)))
+
+    def finish(key, title):
+        issues = [item for item in items if item['status'] != 'ready']
+        status = 'blocked' if any(item['status'] == 'blocked' for item in issues) else (
+            'needs_confirm' if issues else 'ready')
+        groups.append(dict(id=key, title=title, status=status, items=items.copy(),
+                           summary='、'.join(item['label'] for item in issues) or '全部就绪'))
+        items.clear()
+
+    shared = project.get('shared') or {}
+    missing = [title for key, title in REQUIRED_MATERIALS.items() if not shared.get(key)]
+    check('packaging', '共享包装', not missing, '缺少' + '、'.join(missing), 'materials',
+          'render_layers', 'premiere_produce')
+    check('main_video', '主视频', (lesson.get('assets') or {}).get('main_video') or recording_groups(lesson),
+          '请导入主机位视频', 'materials', 'cuts', 'plan_anchors')
+    check('main_audio', '主收音与同步', main_audio_ready(lesson), '请试听主收音并确认同步偏移',
+          'cuts', 'transcribe', 'rough_audio', 'plan_anchors')
+    try:
+        fps = resolve_project_fps(project, require_confirmed=True)
+    except ValueError:
+        fps = None
+    check('fps', '输出帧率', fps, '生成工程前请确认本次帧率', 'output', 'premiere_produce',
+          severity='needs_confirm', success=f'{fps} fps，出工程前再次确认')
+    finish('materials_audio', '素材与声音')
+
+    roles = document_roles(lesson)
+    docs = lesson.get('documents') or {}
+    for key, label in [('script', '文稿'), ('ppt', 'PPT')]:
+        parsed = (key in docs and lesson.get('documents_ready') is not False) if docs else documents_ready(lesson)
+        check(key, label, key not in roles or parsed, '已导入，解析待完成',
+              'cuts', 'plan_anchors', success='已解析' if key in roles else '未提供，可选')
+    check('script_diff', '口播差异', not lesson.get('script_diff_dirty') or ('script' not in roles and 'script' not in docs),
+          '口播或文稿已变化，请重算差异', 'cuts', 'script_diff', severity='needs_confirm')
+    finish('script_docs', '脚本与课件')
+
+    try:
+        require_sample_typography(project)
+        typography = True
+    except (ValueError, KeyError):
+        typography = False
+    check('typography', '字号基准', typography, '请确认当前样片字号', 'project_rules',
+          'layout_image_plan', severity='needs_confirm')
+    check('namebar', '讲师人名条', resolve_namebar_spec(project, lesson)['status'] == 'ready',
+          '请补齐人名条或核对讲师姓名', 'materials', 'render_layers', severity='needs_confirm')
+    keyed = keying_ready(project, lesson) if lesson.get('agent_keying') else bool(keying_settings(project, lesson))
+    check('keying', '抠像参数', keyed, '请核对当前主视频的抠像参数', 'design',
+          'render_layers', severity='needs_confirm')
+    library = project.get('template_library')
+    if library is None and store is not None and hasattr(store, 'folder'):
+        library = project_library(store, project['id'])
+    skin = (library or {}).get('approved_skin') if library is not None else project.get('approved_skin')
+    try:
+        style_identity(skin)
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        check('skin', '项目皮肤与配图', False, str(exc) if isinstance(exc, ValueError) else '项目皮肤资料不完整',
+              'project_skin', 'layout_image_plan', 'generate_images')
+    else:
+        check('skin', '项目皮肤与配图', True, '', 'project_skin', success=skin['image_style'])
+    finish('design_lecturer', '设计与讲师')
+
+    sample = shared.get('sample_project') or {}
+    try:
+        path = Path(sample.get('path') or '')
+        current = path.is_file() and fingerprint(path) == sample.get('fingerprint')
+    except (OSError, ValueError, TypeError):
+        current = False
+    check('sample_project', '样片工程', current, '请登记样片工程并核对文件指纹', 'materials', 'premiere_produce')
+    encoder = encoder_status or {}
+    actual = encoder.get('actual')
+    check('encoder', '成片编码器', actual or encoder.get('ok') or encoder.get('status') == 'ready',
+          '编码器尚未确认', 'output', 'premiere_movie', severity='needs_confirm',
+          success=(actual or '可用') + ('（硬件编码不可用，使用软件编码）' if encoder.get('fallback_reason') else ''))
+    if disk_free_gb is None:
+        disk_free_gb = data_disk_free_gb(store)
+    free = '余量未知' if disk_free_gb is None else f'剩余 {disk_free_gb:.2f} GB'
+    check('disk', '数据盘空间', disk_free_gb is not None and disk_free_gb >= 5, free + '，请检查可用空间',
+          'output', 'generate_images', 'render_layers', 'premiere_produce', 'premiere_movie',
+          severity='blocked' if disk_free_gb is not None and disk_free_gb < 1 else 'needs_confirm', success=free)
+    if quota_snapshot is None and store is not None:
+        from production_quota import check_codex_quota
+        quota_snapshot = check_codex_quota(project=project, settings_dir=store.directory)
+    quota = quota_snapshot or {}
+    check('codex_quota', 'Codex 额度', quota.get('status') == 'ok', quota.get('summary') or '请核对配图额度',
+          'queue', 'generate_images', severity='needs_confirm', success=quota.get('summary') or '可派发')
+    finish('output_runtime', '输出条件')
+    status = 'blocked' if counts['blocked'] else 'needs_confirm' if counts['needs_confirm'] else 'ready'
+    return dict(overall_status=status, counts=counts, blocked_steps=sorted(blocked), groups=groups)
+
+
 def started(lesson):
     return lesson.get('workflow_started',bool(lesson.get('composition') or lesson.get('scenes') or lesson.get('transcript') or lesson.get('selected_audio')))
 
