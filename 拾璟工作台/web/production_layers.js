@@ -73,7 +73,7 @@ function storyboardWorkspace(s){
  <aside class="panel storyboard-inspector" aria-label="分镜审核与依据">
   <section class="storyboard-manual-editor" aria-label="手动微调"><h3>手动微调</h3>
   <label>选择图层<select id="layer-picker" ${s.locked||lessonState.storyboard_rework?'disabled':''}>${plan.layers.map(layer=>`<option value="${layer.id}">${esc(layerName(layer))}</option>`).reverse().join('')}</select></label>
-   ${layerSelectionTools()}<div id="layer-fields"></div><button type="button" id="layer-undo" ${s.locked||lessonState.storyboard_rework||!s.history?.length?'disabled':''}>撤销上一步</button></section>
+   ${layerSelectionTools()}<div id="layer-fields"></div><ul id="layer-validation-issues" class="issues" role="alert" hidden></ul><button type="button" id="layer-undo" ${s.locked||lessonState.storyboard_rework||!s.history?.length?'disabled':''}>撤销上一步</button></section>
  ${visualChangePanel(s)}
  <h3>审核当前画面</h3>
  <div class="actions">
@@ -149,7 +149,7 @@ function layerSelectionTools(){return `<section class="layer-selection-tools" ar
 function layerWorkspace(s){
  return '<div class="review-editor-heading"><div><button id="review-back">返回整课总览</button><span>'+esc(s.id+' · '+reviewState(s))+'</span></div><h2>'+esc(s.plan.scene.title)+'</h2><div class="review-skip"><button id="review-prev">上一画面</button><button id="review-next">下一画面</button></div></div>'+
  '<div class="review-editor-grid"><section class="review-stage"><div id="layered-canvas" class="canvas" aria-label="可编辑分镜画布">'+s.preview_svg+'</div>'+reviewTranscriptPanel(s)+'</section>'+
-  '<aside class="review-inspector panel" aria-label="图层属性"><h3>图层与属性</h3><label>选择图层<select id="layer-picker">'+s.plan.layers.map(layer=>'<option value="'+layer.id+'">'+esc(layerName(layer))+'</option>').reverse().join('')+'</select></label>'+layerSelectionTools()+'<div id="layer-fields"></div>'+
+  '<aside class="review-inspector panel" aria-label="图层属性"><h3>图层与属性</h3><label>选择图层<select id="layer-picker">'+s.plan.layers.map(layer=>'<option value="'+layer.id+'">'+esc(layerName(layer))+'</option>').reverse().join('')+'</select></label>'+layerSelectionTools()+'<div id="layer-fields"></div><ul id="layer-validation-issues" class="issues" role="alert" hidden></ul>'+
  '<div class="actions"><button id="layer-undo" '+(s.locked||!s.history?.length?'disabled':'')+'>撤销上一步</button><button id="layer-approve" class="primary" '+(s.review_current||reviewIssues(s)?'disabled':'')+'>'+(s.review_current?'画面已通过':'通过当前画面')+'</button></div>'+
  (s.review_blockers?.length?'<ul class="issues">'+s.review_blockers.map(issue=>'<li>'+esc(issue)+'</li>').join('')+'</ul>':'')+
  '</aside><aside class="review-agent" aria-label="当前画面修改意见">'+reviewLayoutPanel(s)+
@@ -173,16 +173,12 @@ wire=function(){
    await act('confirm_visual_change',{...params,current_sha256:row.current_sha256,note:note.value.trim()});
   };
  });
- const approve=document.querySelector('[data-approve-storyboard]');
- if(approve)approve.onclick=async()=>{
-  const s=scene();approve.disabled=true;
-  if(!await act('approve_scene',{scene_id:s.id,expected_revision:project().revision,expected_signature:s.review_signature}))approve.disabled=false;
- };
  wirePremiereFeedback();
  const history=$('download-design-history');
  if(history)history.onclick=()=>downloadDesignHistory(history);
 };
 
+const layerValidation=new Map();
 const layerDrafts=new Map();
 // A lesson can reuse scene and layer IDs from another lesson.
 const otherLessonDrafts=new Map();
@@ -201,7 +197,7 @@ function hasUnsavedLayerDrafts(sceneId){
 }
 function isEditingLayerFields(){
  const canvas=$('layered-canvas');
- return !!(canvas?.layerBusy||document.activeElement?.matches('#layer-fields input,#layer-fields textarea,#layer-fields select'));
+ return !!(canvas?.layerBusy||canvas?.layerSaving||document.activeElement?.matches('#layer-fields input,#layer-fields textarea,#layer-fields select'));
 }
 
 function computeAlignOperations(picked,key,alignRef='selection',selectedLayer=null){
@@ -284,7 +280,7 @@ function wireLayers(){
   $('layer-text-align-tools').querySelectorAll('button').forEach(button=>button.onclick=async()=>{
    if(!allowDiscard())return;
    const align=button.dataset.layerTextAlign;
-   await saveOperations(texts.map(layer=>({id:layer.id,patch:{align}})),'批量文字对齐');
+   await saveInteractiveOperations(texts.map(layer=>({id:layer.id,patch:{align}})),'批量文字对齐');
   });
   $('layer-box-align-tools').querySelectorAll('button').forEach(button=>button.onclick=()=>alignLayers(button.dataset.layerBoxAlign,picked));
  }
@@ -324,6 +320,11 @@ function wireLayers(){
  fields.onfocusout=()=>setTimeout(applyPendingLayerState,0);
  document.querySelectorAll('#review-prev,#review-next,#review-back,[data-review-scene],#layer-undo,#layer-approve,[data-approve-storyboard]').forEach(button=>{
   button.addEventListener('click',event=>{
+   if(canvas.layerSaving){
+    event.preventDefault();event.stopImmediatePropagation();
+    flushInteractive().then(ok=>{if(ok&&button.isConnected)button.click()});
+    return;
+   }
    if(!allowDiscard()){event.preventDefault();event.stopImmediatePropagation()}
   },true);
  });
@@ -336,7 +337,7 @@ function wireLayers(){
    if(result.hasOverlap&&!confirm(`当前选区空间不足，等距分布将产生约 ${Math.abs(Math.round(result.gap))} px 重叠（负间距）。是否仍要执行？`))return;
    operations=result.operations;
   }else operations=computeAlignOperations(picked,key,alignRef.value,selectedLayer);
-  await saveOperations(operations,{'left':'图层左对齐','center':'图层水平居中','right':'图层右对齐','top':'图层顶对齐','middle':'图层垂直居中','bottom':'图层底对齐','distribute_h':'图层水平等距分布','distribute_v':'图层垂直等距分布'}[key]);
+  await saveInteractiveOperations(operations,{'left':'图层左对齐','center':'图层水平居中','right':'图层右对齐','top':'图层顶对齐','middle':'图层垂直居中','bottom':'图层底对齐','distribute_h':'图层水平等距分布','distribute_v':'图层垂直等距分布'}[key]);
  }
  function choose(id,mode='single',primary=null){
   const ids=mode==='set'?id:mode==='toggle'?
@@ -408,6 +409,7 @@ function wireLayers(){
   restoreFields();
   $('layer-save').onclick=async()=>{
    if(canvas.layerBusy)return;
+   if(canvas.layerSaving&&!await flushInteractive())return;
    const patch=Object.fromEntries(readNumbers.map(key=>[key,$('layer-'+key).valueAsNumber]));
    if(Object.values(patch).some(value=>!Number.isFinite(value)))return toast('请填写有效的图层坐标');
    if(l.kind==='text')Object.assign(patch,{text:$('layer-text').value,size:$('layer-size').valueAsNumber,align:$('layer-align').value});
@@ -442,37 +444,157 @@ function wireLayers(){
  }
  async function save(patch,onCommitted){
   return act('edit_layer',{scene_id:s.id,layer_id:selectedLayer.id,expected_revision:editRevision(),
-   expected_signature:s.review_signature,patch},null,onCommitted);
+   expected_signature:s.review_signature,patch},validationError,()=>{
+    layerValidation.delete(scopeKey);
+    onCommitted();
+   });
  }
- async function saveOperations(operations,label,revision=editRevision()){
-  if(!operations.length)return false;
-  layerPicks.set(scopeKey,selectedLayer.id);
-  return act('edit_layer',{scene_id:s.id,operations,label,expected_revision:revision,expected_signature:s.review_signature});
+ const approve=$('layer-approve')||document.querySelector('[data-approve-storyboard]');
+ const issues=$('layer-validation-issues');
+ function showIssues(message){
+  if(!issues)return;
+  issues.hidden=!message;
+  issues.innerHTML=(message||'').split(/[；;\n]+/).filter(Boolean).map(item=>'<li>'+esc(item)+'</li>').join('');
  }
- let nudge=null;
- canvas.nudge=(dx,dy)=>{
-  if(locked||moving||!selectedIds.length||hasUnsavedLayerDrafts(s.id)||canvas.layerBusy&&!nudge)return false;
-  if(!nudge){
-   nudge={dx:0,dy:0,items:layers.filter(l=>selectedIds.includes(l.id)),revision:editRevision(),
-    groups:[...svg.querySelectorAll('g[data-layer-id]')].filter(g=>selectedIds.includes(Number(g.dataset.layerId)))};
-   canvas.layerBusy=true;
+ const savedIssue=layerValidation.get(scopeKey);
+ if(savedIssue?.signature===s.review_signature)showIssues(savedIssue?.message);
+ const conflict=(message,status)=>status===409||/已有新修改|发生更新|已有变化|签名变化/.test(message);
+ async function validationError(message,status){
+  if(conflict(message,status))return refresh();
+  layerValidation.set(scopeKey,{signature:s.review_signature,message});
+  showIssues(message);
+  issues?.scrollIntoView?.({block:'nearest'});
+  // A failed review may itself append an audit event and advance the revision.
+  try{
+   const fresh=await projectState(pid);
+   if(scene()===s&&fresh.project?.revision>project().revision)pendingState=fresh;
+  }catch{/* The regular poll can recover the audit revision. */}
+ }
+
+ const groups=new Map([...svg.querySelectorAll('g[data-layer-id]')].map(g=>[Number(g.dataset.layerId),g]));
+ const origins=new Map(layers.map(l=>{
+  const group=groups.get(l.id);
+  if(group){
+   group.dataset.originX??=String(l.x);
+   group.dataset.originY??=String(l.y);
   }
-  nudge.dx+=dx;nudge.dy+=dy;
-  for(const group of nudge.groups)group.setAttribute('transform',`translate(${nudge.dx} ${nudge.dy})`);
-  clearTimeout(nudge.timer);
-  nudge.timer=setTimeout(async()=>{
-   const {items,groups,dx,dy,revision}=nudge;
-   nudge=null;
-   try{
-    if((dx||dy)&&workbenchKey()+':'+sid===scopeKey){
-     const operations=items.map(l=>({id:l.id,patch:{x:l.x+dx,y:l.y+dy}}));
-     await saveOperations(operations,'键盘微移',revision);
+  return [l.id,{x:Number(group?.dataset.originX),y:Number(group?.dataset.originY)}];
+ }));
+ function positionGroup(group,dx=0,dy=0){
+  const id=Number(group.dataset.layerId),layer=layers.find(l=>l.id===id),origin=origins.get(id);
+  group.setAttribute('transform',`translate(${layer.x-origin.x+dx} ${layer.y-origin.y+dy})`);
+ }
+ function applyLocal(operations){
+  for(const {id,patch} of operations){
+   const layer=layers.find(l=>l.id===id),group=groups.get(id);
+   Object.assign(layer,patch);
+   if(group){
+    positionGroup(group);
+    if(patch.align){
+     const textBox=group.querySelector?.('div');
+     if(textBox)textBox.style.textAlign=patch.align;
     }
-   }finally{
-    groups.forEach(g=>g.removeAttribute('transform'));
-    canvas.layerBusy=false;
-    applyPendingLayerState();
    }
+   if(layer===selectedLayer){
+    for(const key of ['x','y','align']){
+     if(!(key in patch))continue;
+     const control=$('layer-'+key);
+     if(control){
+      if(!layerDrafts.has(draftKey(id)))control.value=String(layer[key]);
+      original[control.id]=String(layer[key]);
+     }
+    }
+   }
+  }
+  if(operations.some(op=>op.patch.align))updateTools();
+ }
+ function reflectCommit(result){
+  project().revision=result.revision;
+  if(pendingState?.project?.revision<=result.revision)pendingState=null;
+  s.review_signature=result.scene_signature;
+  s.approval=lesson().design_approval=null;
+  s.review_current=false;
+  s.history=result.history||s.history||[];
+  if(result.history_count!=null)s.history.length=result.history_count;
+  s.edit_log=result.edit_log;
+  layerValidation.delete(scopeKey);
+  showIssues('');
+  for(const id of ['layer-undo','undo-scene-history']){
+   if($(id))$(id).disabled=locked||!s.history.length;
+  }
+  if(approve){
+   approve.disabled=locked||!!visualChanges(s).length;
+   approve.textContent='通过当前画面';
+  }
+  const heading=document.querySelector('.review-editor-heading span');
+  if(heading)heading.textContent=heading.textContent.split(' · ')[0]+' · 待审核';
+ }
+
+ // Keep absolute positions in each batch. Acknowledgements must never rewind newer local moves.
+ let pendingNudge=null,nudgeInFlight=null,nudgeTimer=null;
+ const queue=[];
+ let confirmed=layers.map(l=>({...l}));
+ function enqueueNudge(){
+  clearTimeout(nudgeTimer);
+  if(!pendingNudge)return;
+  queue.push({operations:[...pendingNudge.values()],label:'键盘微移'});
+  pendingNudge=null;
+ }
+ async function drain(){
+  while(queue.length){
+   const {operations,label}=queue.shift();
+   let error='',status;
+   const result=await act('edit_layer',{scene_id:s.id,operations,label,interactive:true,
+    expected_revision:editRevision(),expected_signature:s.review_signature},
+    (message,code)=>{error=message;status=code});
+   if(scene()!==s)return false;
+   if(!result||result.scene_id!==s.id||!result.scene_signature){
+    queue.length=0;
+    pendingNudge=null;
+    applyLocal(confirmed.map(({id,x,y,align})=>({id,patch:{x,y,...(align?{align}:{})}})));
+    renderSaveState(error||'位置保存失败，请刷新核对');
+    if(!result&&!conflict(error,status))await validationError(error||'位置保存失败',status);
+    else await refresh();
+    return false;
+   }
+   confirmed=result.layers;
+   reflectCommit(result);
+   enqueueNudge();
+   if(!queue.length){
+    if(!moving)s.preview_svg=svg.outerHTML;
+    renderSaveState(label==='键盘微移'?'微移已保存':`已执行${label}（${operations.length} 个图层）`);
+   }
+  }
+  return true;
+ }
+ function flushInteractive(){
+  enqueueNudge();
+  if(!nudgeInFlight){
+   nudgeInFlight=drain().finally(()=>{
+    nudgeInFlight=null;
+    canvas.layerSaving=false;
+   });
+  }
+  return nudgeInFlight;
+ }
+ function saveInteractiveOperations(operations,label){
+  if(!operations.length)return false;
+  enqueueNudge();
+  applyLocal(operations);
+  canvas.layerSaving=true;
+  queue.push({operations,label});
+  return flushInteractive();
+ }
+ canvas.nudge=(dx,dy)=>{
+  if(locked||moving||canvas.layerBusy||!selectedIds.length||hasUnsavedLayerDrafts(s.id))return false;
+  const operations=layers.filter(l=>selectedIds.includes(l.id)).map(l=>({id:l.id,patch:{x:l.x+dx,y:l.y+dy}}));
+  applyLocal(operations);
+  canvas.layerSaving=true;
+  pendingNudge??=new Map();
+  for(const op of operations)pendingNudge.set(op.id,op);
+  clearTimeout(nudgeTimer);
+  nudgeTimer=setTimeout(async()=>{
+   if(!nudgeInFlight&&pendingNudge)await flushInteractive();
   },250);
   return true;
  };
@@ -496,24 +618,29 @@ function wireLayers(){
   const point=frame(event.clientX,event.clientY);
   moving.dx=Math.round(point.x-moving.origin.x);
   moving.dy=Math.round(point.y-moving.origin.y);
-  moving.groups.forEach(group=>group.setAttribute('transform','translate('+moving.dx+' '+moving.dy+')'));
+  moving.groups.forEach(group=>positionGroup(group,moving.dx,moving.dy));
  });
  const stop=async event=>{
   if(!moving)return;
   const {ids,groups,dx,dy}=moving;
   moving=null;
   canvas.layerBusy=false;
-  groups.forEach(group=>group.removeAttribute('transform'));
+  groups.forEach(group=>positionGroup(group));
   if(event.type==='pointerup'&&(Math.abs(dx)>3||Math.abs(dy)>3)){
    if(!allowDiscard())return;
-   if(ids.length>1)await saveOperations(ids.map(value=>{const layer=layers.find(item=>item.id===value);return {id:value,patch:{x:layer.x+dx,y:layer.y+dy}}}),'整体移动图层');
-   else await save({x:selectedLayer.x+dx,y:selectedLayer.y+dy});
+   await saveInteractiveOperations(ids.map(value=>{const layer=layers.find(item=>item.id===value);return {id:value,patch:{x:layer.x+dx,y:layer.y+dy}}}),ids.length>1?'整体移动图层':'移动图层');
   }
  };
  svg.addEventListener('pointerup',stop);
  svg.addEventListener('pointercancel',stop);
   if($('layer-undo'))$('layer-undo').onclick=()=>act('undo',{scene_id:s.id,expected_revision:project().revision});
-  if($('layer-approve'))$('layer-approve').onclick=()=>act('approve_scene',{scene_id:s.id,expected_revision:project().revision,expected_signature:s.review_signature});
+  if(approve)approve.onclick=async()=>{
+   approve.disabled=canvas.layerBusy=true;
+   try{
+    await act('approve_scene',{scene_id:s.id,expected_revision:editRevision(),expected_signature:s.review_signature},
+     validationError,()=>layerValidation.delete(scopeKey));
+   }finally{approve.disabled=canvas.layerBusy=false}
+  };
   if($('layer-copy-session'))$('layer-copy-session').onclick=async()=>{
   const data=lesson().layered_design;
   if(!data?.folder)return;

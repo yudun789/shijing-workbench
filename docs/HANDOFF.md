@@ -61,7 +61,8 @@ V2 任务书 §11 共 9 项，当前进度约 75%：
   - 批次 4A（`BUG-15, BUG-20, BUG-22` + §7.4 高优项）：项目皮肤选择「统一插画」时提供结构化表单（媒介/线条/用色必填，材质/透视/参考图/禁用项可选）并在保存入口复用 `style_identity()` 校验与合成 `image_style_description`；`ProjectStore.save()` 与 `制作修改复盘.md` 同步解耦（占用失败不回滚、记录 `memory_sync: pending` 并在下次读/写自动补同步）并支持 `client_op_id` 幂等去重；前端按 `(scene_id, layer_id)` 保护未保存精修草稿抗 4 秒轮询覆盖、切层/切幕/对齐前确认、支持选区/关键对象/画板三类对齐参照、多选拖动保持选区、负间距分布预警与方向键 `1 px` / `Shift+10 px` 微移。
   - 批次 4B（§7.3、§9、§7.1）：新增 `production_quota.py` 在每次实际派发 Codex 生图前基于本机日志复检 5 小时（默认 `< 20%`）与每周（默认 `< 10%`）余量，低额度或日志不可读 fail-closed 自动暂停并支持 `save_quota_guard` 阈值配置；配图缓存升级 7 维复合键 `image_cache_key`；设计任务显式落盘 5 步检查点 `step_checkpoints.json` 实现断点按摘要复用，全量配图记录写入 `project['calls']` 台账；新增 `lesson_readiness_preflight()` 在课节顶部展示 4 组三态「开工预检摘要」并在 `ProductionService.state()` 中先于 `add_urls(d)` 执行避免 `path_url` 注入干扰指纹/音频身份比对。
   - 在 8-4 只读隔离副本完成 4A + 4B 全项实测（生产库 SHA-256 零变动、8-4 不结项），并同步运行目录供 Harris 按浏览器核对清单实机检验。
-- **全量测试**：764 项，763 通过，1 项按批准跳过（`test_reference_case_replay_is_calibration_not_accuracy_claim`，历史校准夹具已退役）。
+  - **2026-12-15 阶段四浏览器复核 3 项专项修复**：① 将交互式对齐/等距分布/拖动/键盘微移改为 `interactive: true` 毫秒级轻量提交（不启动无头 Chromium、不弹整幕校验弹窗，显式「保存图层」/「通过当前画面」仍在属性面板 `#layer-validation-issues` 列表完整校验），同时校准 `measure_skin()` 仅统计不透明像素（`alpha >= 128`）、`check_states()` 对官方登记包装底板保 Alpha 中性化、`text_ink_box()` 按真实字形墨迹判遮挡及 `added_layer_issues()` 百分比抖动归一化；② 方向键微移改为本地 0 ms 乐观移动 + 250 ms 防抖合并队列与原地状态更新（按键永不阻塞、不逐键整页重绘）；③ 项目规则/皮肤页各区块补齐白话引导、待确认皮肤自动展开模板库、「统一插画」模式直达按钮与 `#illustration-error` 内联必填拦截及候选骨架通过/修正/否决说明。已落盘批准后的阶段五计划 `docs/plans/feat-stage5-multilesson-and-governance.md`（待 3 项复验通过后启动 5A）。
+- **全量测试**：771 项，770 通过，1 项按批准跳过（`test_reference_case_replay_is_calibration_not_accuracy_claim`，历史校准夹具已退役）。
 - **6.6 V4**：按确认的 30 fps 离线生成，`课节-V4.prproj` SHA-256 `d8661918…`；三序列回读 30 fps；蒙版圆形/圆角/方形 4/8/4 点，声明与实长 121/233/121 字节一致，路径指纹与 V3 一致；Harris 已在 Premiere 人工核对通过（裁切、字体显示、媒体链接、有声导出）。
 
 **待办**：
@@ -82,7 +83,7 @@ V2 任务书 §11 共 9 项，当前进度约 75%：
 
 ## 5. 运行与测试命令
 
-- **全量测试**（工作台目录下）：`python -B -m unittest discover -s tests -v`（当前 764 项：763 通过，1 项跳过）。
+- **全量测试**（工作台目录下）：`python -B -m unittest discover -s tests -v`（当前 771 项：770 通过，1 项跳过）。
 - **离线生成**：本机后台生成 `.prproj`，不需要 Premiere 打开、不走 PPMCP。
 - **人工验收**：Harris 在 Premiere（26.0）里打开工程，核对媒体链接、插件/效果、轮廓与裁切、图层可编辑性，导出一段有声预览。
 - **每步规矩**：先交实施方案（范围、改动文件、数据结构、证据、自测计划）经 Harris 确认后再动手；交付报告 + 证据包后停下等审核；测试不许改断言凑绿；缺失就写缺失，标 `source: fallback`，不许写回观测或基线。

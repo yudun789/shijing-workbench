@@ -53,9 +53,17 @@ def sample_skin(path):
 
 
 def measure_skin(path, profile):
-    pixels = rgb_pixels(path)
-    dark = float(np.mean(luminance(pixels) < profile['dark_threshold']))
-    off_palette = float(np.mean(palette_distance(pixels, profile['palette'])))
+    with Image.open(path) as image:
+        rgba = image.convert('RGBA')
+        if rgba.getchannel('A').getextrema()[0] >= 128:
+            # Preserve the original sampling and median filtering for opaque frames.
+            pixels = rgb_pixels(path)
+        else:
+            data = np.asarray(rgba)
+            visible = data[data[:, :, 3] >= 128, :3]
+            pixels = visible.reshape(-1, 1, 3).astype(np.float32)
+    dark = float(np.mean(luminance(pixels) < profile['dark_threshold'])) if pixels.size else 0.0
+    off_palette = float(np.mean(palette_distance(pixels, profile['palette']))) if pixels.size else 0.0
     return {'dark_share': dark, 'off_palette_share': off_palette,
             'dark_passed': dark <= profile['dark_limit'], 'palette_passed': off_palette <= profile['palette_limit']}
 
@@ -220,7 +228,9 @@ def check_states(project, entries, context, folder, capture, issues):
                     if (layer['kind'] == 'person' or layer['id'] in actual_teaching
                             or (layer.get('kind') == 'image' and layer.get('path')
                                 and (source_role(layer.get('source')) in {'namebar', 'teacher_namebar'}
-                                     or layer.get('namebar_role') == 'bar'))):
+                                     or layer.get('namebar_role') == 'bar'
+                                     or (not layer.get('decoration') and source_role(layer.get('source'))
+                                         in {'full', 'side', 'person_background'})))):
                         layer = {**layer, 'path': neutral_picture(layer['path'], profile['palette'][0], root)}
                     packaging.append(layer)
                 view = {'id': f'{sid}-f{frame}-skin', 'plan': {'layers': packaging, 'scene': {'start':frame/30}}}

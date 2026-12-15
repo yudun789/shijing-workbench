@@ -249,6 +249,55 @@ def clipped_box(layer, source_size=None):
     return max(0, x), max(0, y), max(0, min(x + w, WIDTH) - max(x, 0)), max(0, min(y + h, HEIGHT) - max(y, 0))
 
 
+def text_ink_box(layer):
+    """Bound visible glyphs in a pre-wrapped, top-aligned SVG foreignObject."""
+    from decision_engine import wrap_text
+    from semantic_layout_feedback import font_at
+
+    x, y, w, h = (layer[key] for key in ('x', 'y', 'w', 'h'))
+    size = layer.get('size', 32)
+    step = size * layer.get('line_height', 1.2)
+    align = {'center': .5, 'right': 1}.get(layer.get('align'), 0)
+    text = layer.get('text', '')
+
+    class EstimatedFont:
+        def getlength(self, value):
+            return sum(.55 if c.isascii() else 1 for c in value) * size
+
+        def getbbox(self, value):
+            return 0, 0, self.getlength(value), size
+
+        def getmetrics(self):
+            return size, 0
+
+    def measure(font):
+        ascent, descent = font.getmetrics()
+        top = (step - ascent - descent) / 2
+        boxes = []
+        for index, line in enumerate(wrap_text(text, w, font)):
+            if index * step >= h:
+                break
+            if not line.strip():
+                continue
+            left = (w - font.getlength(line)) * align + font.getlength(line[:len(line)-len(line.lstrip())])
+            a, b, c, d = font.getbbox(line.strip())
+            row = top + index * step
+            boxes.append((left + a, row + b, left + c, row + d))
+        if not boxes:
+            return 0, 0, 0, 0
+        x1 = max(0, min(box[0] for box in boxes))
+        y1 = max(0, min(box[1] for box in boxes))
+        x2 = min(w, max(box[2] for box in boxes))
+        y2 = min(h, max(box[3] for box in boxes))
+        return clipped_box(dict(x=x+x1, y=y+y1, w=max(0, x2-x1), h=max(0, y2-y1)))
+
+    try:
+        role = 'title' if layer.get('role') == 'title' else 'body'
+        return measure(font_at(round(size), layer.get('weight', 500), role))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return measure(EstimatedFont())
+
+
 def bounds_area(boxes):
     if not boxes:
         return 0
@@ -579,17 +628,21 @@ def check_edit_states(project, lesson, scene):
     for visible in states.values():
         problems.extend(validate_layers(project, visible))
         teaching = teaching_layers(visible)
+        ink = {layer['id']: text_ink_box(layer) for layer in visible if layer['kind'] == 'text'}
         for i, layer in enumerate(visible):
             if layer['kind'] == 'person' and layer['y'] < 0 and not layer.get('source_alpha'):
                 problems.append(f'图层 {layer["id"]} 讲师头顶越出画布')
             if layer['kind'] != 'text' and layer not in teaching:
                 continue
-            box = clipped_box(layer) if layer['kind'] == 'text' else content_box(layer, *decoded_image(layer))
+            box = ink[layer['id']] if layer['kind'] == 'text' else content_box(layer, *decoded_image(layer))
             for above in visible[i + 1:]:
                 if above['kind'] != 'text' and above not in teaching and not (
                         above['kind'] == 'rect' and above['opacity'] == 1):
                     continue
-                other = content_box(above, *decoded_image(above)) if above in teaching else clipped_box(above)
+                if above['kind'] == 'text':
+                    other = ink[above['id']]
+                else:
+                    other = content_box(above, *decoded_image(above)) if above in teaching else clipped_box(above)
                 if overlap(box, other):
                     problems.append(f'图层 {layer["id"]} 与图层 {above["id"]} 的文字或关键元素遮挡')
     for key, image in planned.items():

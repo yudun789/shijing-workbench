@@ -4,7 +4,7 @@ let projectRuleView={project:null,ruleId:null,form:null,preview:null,busy:false}
 function initProjectRules(){if(projectRuleView.project!==pid)projectRuleView={project:pid,ruleId:null,form:null,preview:null,busy:false};if(!projectRuleView.form)projectRuleView.form={description:'',kind:'title_gap',scope:'project',modes:['side','full'],values:{side:80,full:80},lesson_id:lid,scene_id:sid};return projectRuleView}
 function projectRuleSummary(s){const names={left:'左对齐',center:'居中',right:'右对齐'};return projectRuleKinds[s.kind]+'：'+s.modes.map(m=>(m==='side'?'侧板 ':'全屏 ')+(s.kind==='text_align'?names[s.values[m]]:s.values[m]+(s.kind==='line_height'?'倍':'像素'))).join('；')}
 function projectRuleScope(s){const l=project()?.lessons.find(x=>x.id===s.lesson_id);return s.scope==='project'?'整个项目':s.scope==='lesson'?(l?.name||'本课'):(l?.name||'本课')+' · '+s.scene_id}
-function projectRules(){const v=initProjectRules(),f=v.form,align=f.kind==='text_align',lessonForScope=project().lessons.find(l=>l.id===(f.lesson_id||lid));const agent=project().workflow_version===2;return `${agent?agentSampleRulesMarkup():visualRepairMarkup()+designPreflightMarkup()+sampleRulesMarkup()+typographyEditor()+sampleVisualMarkup()}${typeof regionReview==='function'?regionReview(project()):''}${projectFeedbackMarkup()}<section class="panel project-rule-editor"><p class="eyebrow">项目排版规则</p><h2>把一次要求保存为持续遵守的规则</h2><p class="muted">填写或描述要求 → 保存草稿 → 批量预览 → 选择画面并应用。保存草稿不会修改设计稿；字号和标题样式继续沿用项目基准。</p><label>用一句话描述要求<textarea id="project-rule-description" rows="2" placeholder="例如：标题与正文的间距增大一点">${esc(f.description)}</textarea></label><div class="actions"><button id="project-rule-interpret">把描述整理为下面的规则</button><button id="project-rule-new">新建另一条规则</button></div><p id="project-rule-explanation" class="muted"></p><div class="fields"><label>规则类型<select id="project-rule-kind">${Object.entries(projectRuleKinds).map(([k,n])=>`<option value="${k}" ${f.kind===k?'selected':''}>${n}</option>`).join('')}</select></label><label>作用范围<select id="project-rule-scope">${[['project','整个项目'],['lesson','指定课节'],['scene','指定画面']].map(([k,n])=>`<option value="${k}" ${f.scope===k?'selected':''}>${n}</option>`).join('')}</select></label>${f.scope!=='project'?`<label>课节<select id="project-rule-lesson">${project().lessons.map(l=>`<option value="${l.id}" ${lessonForScope?.id===l.id?'selected':''}>${esc(l.name)}</option>`).join('')}</select></label>`:''}${f.scope==='scene'?`<label>画面<select id="project-rule-scene">${(lessonForScope?.scenes||[]).map(s=>`<option value="${s.id}" ${f.scene_id===s.id?'selected':''}>${esc(s.id+' · '+s.plan.scene.title)}</option>`).join('')}</select></label>`:''}${['side','full'].map(m=>`<div><label class="checkline"><input type="checkbox" id="project-rule-mode-${m}" ${f.modes.includes(m)?'checked':''}>用于${m==='side'?'侧板':'全屏'}</label><label>${m==='side'?'侧板':'全屏'}${align?'对齐方式':f.kind==='line_height'?'行距（倍）':'数值（像素）'}${align?`<select id="project-rule-value-${m}">${[['left','左对齐'],['center','居中'],['right','右对齐']].map(([k,n])=>`<option value="${k}" ${f.values[m]===k?'selected':''}>${n}</option>`).join('')}</select>`:`<input id="project-rule-value-${m}" type="number" step="${f.kind==='line_height'?'.05':'.5'}" value="${esc(f.values[m])}">`}</label></div>`).join('')}</div><p class="muted">标题间距是标题底部到正文顶部的最小距离，只在距离不足时下移正文。对齐作用于框内文字。相对描述会转为固定候选值，重复生成不会累加。</p><div class="actions"><button id="project-rule-save" class="primary">保存规则草稿</button></div><p class="muted">${v.ruleId?'正在编辑已保存规则；再次保存会保留原启用版本，待预览应用后更新。':'尚未保存。'}</p></section><section class="panel"><h2>本项目已保存规则</h2>${(project().project_layout_rules||[]).map(r=>{const s=r.draft||r.spec;return `<div class="project-rule-row"><div><strong>${esc(projectRuleSummary(s))}</strong><p class="muted">${esc(projectRuleScope(s))} · ${r.enabled?'已启用':'未启用'}${r.draft?' · 有待应用草稿':''}</p>${r.enabled&&r.draft?`<p class="muted">当前生效：${esc(projectRuleSummary(r.spec))}；上方数值为待应用草稿。</p>`:''}<p>${esc(s.description||'按所选数值执行')}</p></div><div class="actions"><button data-project-rule-edit="${r.id}">查看／编辑</button><button data-project-rule-preview="${r.id}" class="primary">批量预览</button>${r.enabled?`<button data-project-rule-pause="${r.id}">停用后续执行</button>`:''}</div></div>`}).join('')||'<p class="muted">暂无规则。先保存一条草稿，再查看影响范围。</p>'}<label class="checkline"><input type="checkbox" id="project-rule-override">本次允许按规则调整已有人工排版（仍跳过锁定画面）</label><p class="muted">默认人工调整优先。停用不会还原已经改过的画面；可在设计稿逐段撤销，或在队列中恢复历史项目版本。已启用规则会用于后续匹配画面的生成。</p></section><div id="project-rule-preview-result">${projectRulePreviewMarkup()}</div>${projectRuleTools()}`}
+function projectRules(){const v=initProjectRules(),f=v.form,align=f.kind==='text_align',lessonForScope=project().lessons.find(l=>l.id===(f.lesson_id||lid));const agent=project().workflow_version===2;return `${agent?agentSampleRulesMarkup():visualRepairMarkup()+designPreflightMarkup()+sampleRulesMarkup()+typographyEditor()+sampleVisualMarkup()}${typeof regionReview==='function'?regionReview(project()):''}${projectFeedbackMarkup()}<section class="panel project-rule-editor"><p class="eyebrow">项目排版规则</p><h2>把一次要求保存为持续遵守的规则</h2><p class="muted">想让多张画面遵守同一条排版要求时再填写。先保存草稿，批量预览后选择画面应用。保存草稿不会修改设计稿。</p><label>用一句话描述要求<textarea id="project-rule-description" rows="2" placeholder="例如：标题与正文的间距增大一点">${esc(f.description)}</textarea></label><div class="actions"><button id="project-rule-interpret">把描述整理为下面的规则</button><button id="project-rule-new">新建另一条规则</button></div><p id="project-rule-explanation" class="muted"></p><div class="fields"><label>规则类型<select id="project-rule-kind">${Object.entries(projectRuleKinds).map(([k,n])=>`<option value="${k}" ${f.kind===k?'selected':''}>${n}</option>`).join('')}</select></label><label>作用范围<select id="project-rule-scope">${[['project','整个项目'],['lesson','指定课节'],['scene','指定画面']].map(([k,n])=>`<option value="${k}" ${f.scope===k?'selected':''}>${n}</option>`).join('')}</select></label>${f.scope!=='project'?`<label>课节<select id="project-rule-lesson">${project().lessons.map(l=>`<option value="${l.id}" ${lessonForScope?.id===l.id?'selected':''}>${esc(l.name)}</option>`).join('')}</select></label>`:''}${f.scope==='scene'?`<label>画面<select id="project-rule-scene">${(lessonForScope?.scenes||[]).map(s=>`<option value="${s.id}" ${f.scene_id===s.id?'selected':''}>${esc(s.id+' · '+s.plan.scene.title)}</option>`).join('')}</select></label>`:''}${['side','full'].map(m=>`<div><label class="checkline"><input type="checkbox" id="project-rule-mode-${m}" ${f.modes.includes(m)?'checked':''}>用于${m==='side'?'侧板':'全屏'}</label><label>${m==='side'?'侧板':'全屏'}${align?'对齐方式':f.kind==='line_height'?'行距（倍）':'数值（像素）'}${align?`<select id="project-rule-value-${m}">${[['left','左对齐'],['center','居中'],['right','右对齐']].map(([k,n])=>`<option value="${k}" ${f.values[m]===k?'selected':''}>${n}</option>`).join('')}</select>`:`<input id="project-rule-value-${m}" type="number" step="${f.kind==='line_height'?'.05':'.5'}" value="${esc(f.values[m])}">`}</label></div>`).join('')}</div><p class="muted">标题间距是标题底部到正文顶部的最小距离，只在距离不足时下移正文。对齐作用于框内文字。相对描述会转为固定候选值，重复生成不会累加。</p><div class="actions"><button id="project-rule-save" class="primary">保存规则草稿</button></div><p class="muted">${v.ruleId?'正在编辑已保存规则；再次保存会保留原启用版本，待预览应用后更新。':'尚未保存。'}</p></section><section class="panel"><h2>本项目已保存规则</h2><p class="muted">已启用 ${(project().project_layout_rules||[]).filter(r=>r.enabled).length} 条，后续排版会自动沿用。有草稿时请先预览，再决定是否应用。</p>${(project().project_layout_rules||[]).map(r=>{const s=r.draft||r.spec;return `<div class="project-rule-row"><div><strong>${esc(projectRuleSummary(s))}</strong><p class="muted">${esc(projectRuleScope(s))} · ${r.enabled?'已启用':'未启用'}${r.draft?' · 有待应用草稿':''}</p>${r.enabled&&r.draft?`<p class="muted">当前生效：${esc(projectRuleSummary(r.spec))}；上方数值为待应用草稿。</p>`:''}<p>${esc(s.description||'按所选数值执行')}</p></div><div class="actions"><button data-project-rule-edit="${r.id}">查看／编辑</button><button data-project-rule-preview="${r.id}" class="primary">批量预览</button>${r.enabled?`<button data-project-rule-pause="${r.id}">停用后续执行</button>`:''}</div></div>`}).join('')||'<p class="muted">暂无规则。先保存一条草稿，再查看影响范围。</p>'}<label class="checkline"><input type="checkbox" id="project-rule-override">本次允许按规则调整已有人工排版（仍跳过锁定画面）</label><p class="muted">默认人工调整优先。停用不会还原已经改过的画面；可在设计稿逐段撤销，或在队列中恢复历史项目版本。已启用规则会用于后续匹配画面的生成。</p></section><div id="project-rule-preview-result">${projectRulePreviewMarkup()}</div>${projectRuleTools()}`}
 function projectRulePreviewMarkup(){const p=projectRuleView.preview;if(!p)return '<p class="muted">保存后点击某条规则的“批量预览”，查看修改前后效果。</p>';const statuses={ready:'可应用',unchanged:'已符合',locked:'锁定保留',manual:'人工排版保留',blocked:'需先调整',empty:'无正文'};const stale=p.revision!==project().revision;return `<section class="panel"><h2>批量预览 · ${esc(p.summary)}</h2><p>共 ${p.rows.length} 个匹配画面：${Object.entries(p.counts).filter(([,n])=>n).map(([k,n])=>statuses[k]+' '+n).join('，')}。</p><p class="muted">${p.override_manual?'本次允许调整人工排版。':'人工排版优先保留。'}锁定画面保留。越框或重叠的画面不能勾选。</p>${stale?'<div class="notice warning">项目已有新版本，请重新预览后再应用。</div>':''}<div class="actions"><button id="project-rule-select-all">全选可应用</button><button id="project-rule-clear">清空选择</button><button id="project-rule-apply" class="primary" ${stale?'disabled':''}>应用所选画面并启用规则</button></div><p class="muted">未勾选画面这次不改；启用后，后续重新生成的匹配画面会遵守规则。应用后仅实际改动的画面重新待审，已有样片记录保留。</p>${p.rows.map(r=>`<article class="project-rule-preview-row"><label class="checkline"><input type="checkbox" data-rule-scene="${esc(r.key)}" ${r.status==='ready'?'checked':'disabled'}><strong>${esc(r.scene_id)} · ${esc(r.title)}</strong></label><p class="muted">${esc(r.lesson_name)} · ${statuses[r.status]}${r.before_value!=null?' · '+esc(ruleMetric(r.before_value))+' → '+esc(ruleMetric(r.after_value)):''}</p>${r.reason?`<p class="issues">${esc(r.reason)}</p>`:''}${r.issues.length?`<details><summary>本画面还有 ${r.issues.length} 项审核提示</summary><p class="issues">${r.issues.map(esc).join('<br>')}</p></details>`:''}<details class="rule-compare"><summary>展开修改前后画面</summary><div class="rule-compare-grid"><div><p class="muted">修改前</p><div class="rule-thumbnail">${r.before_svg}</div></div><div><p class="muted">预览效果</p><div class="rule-thumbnail">${r.after_svg}</div></div></div></details></article>`).join('')||'<p class="notice">此范围内没有匹配设计稿，可以启用后用于未来生成，或检查课节、画面类型设置。</p>'}</section>`}
 function ruleMetric(v){return typeof v==='number'?Math.round(v*100)/100:({left:'左对齐',center:'居中',right:'右对齐'}[v]||v)}
 function captureProjectRuleForm(){const f=initProjectRules().form;if(!$('project-rule-kind'))return f;f.description=$('project-rule-description').value;f.kind=$('project-rule-kind').value;f.scope=$('project-rule-scope').value;f.lesson_id=$('project-rule-lesson')?.value||f.lesson_id||lid;f.scene_id=$('project-rule-scene')?.value||f.scene_id||sid;f.modes=['side','full'].filter(m=>$('project-rule-mode-'+m).checked);for(const m of ['side','full'])f.values[m]=$('project-rule-value-'+m).value;return f}
@@ -149,9 +149,9 @@ function agentSampleRulesMarkup(){
  const d=project(),report=d.sample_design_rules;
  const busy=state.jobs.some(j=>j.project_id===pid&&['design','sample_rules'].includes(j.kind)&&j.phase==='sample_rules'&&['queued','running'].includes(j.status));
  const heading='本项目样片规则';
- if(!d.shared.sample)return `<section class="panel"><h2>${heading}</h2><p>请在素材准备关联本项目样片。</p></section>`;
+ if(!d.shared.sample)return `<section class="panel"><h2>${heading}</h2><p>还没有样片。请在素材准备关联样片，用它确定后续画面的字号和排版。</p></section>`;
  const current=Boolean(d.sample_rules_review?.ready&&report);
- return `<section class="panel" id="sample-rule-review"><h2>${heading}</h2><p>${busy?`${esc(agentRouteLabel('analysis'))} 正在分析本项目样片。`:current?'本项目后续课节会自动沿用已分析的样片规则。':`首次确认粗剪后，${esc(agentRouteLabel('analysis'))} 会分析样片并接着生成设计稿。`}</p>
+ return `<section class="panel" id="sample-rule-review"><h2>${heading}</h2><p class="muted">这里记录样片的字号和排版习惯，通常无需手动设置。</p><p>${busy?`${esc(agentRouteLabel('analysis'))} 正在分析本项目样片。`:current?'本项目后续课节会自动沿用已分析的样片规则。':`首次确认粗剪后，${esc(agentRouteLabel('analysis'))} 会分析样片并接着生成设计稿。`}</p>
  ${current?`<details><summary>查看分析结果与字号</summary>${sampleTypographyMarkup(d,busy)}<ul>${(report.rules||[]).map(r=>`<li><strong>${esc(r.title)}</strong> · ${esc(r.detail)}</li>`).join('')}</ul>${(report.frames||[]).map(f=>f.frame?.path_url?`<p><a href="${esc(f.frame.path_url)}" target="_blank" rel="noopener">样片 ${esc(f.second)} 秒</a> · ${esc(f.observation)}</p>`:'').join('')}</details>`:''}</section>`;
 }
 
@@ -237,6 +237,7 @@ function templateName(row){
  return [templateMode[row.mode], templateContent[row.content_type]].filter(Boolean).join(' · ');
 }
 
+const candidateHelp='<p class="muted">「通过」把认可的版式收入可用骨架库，供后续排版参考。「修正」适合版式可用、适用或例外说明不准的情况，改完说明后保留。「否决」需填写原因，排除后不再推荐。</p>';
 function templateCard(row, scope){
  const status = {pending:'待审', approve:'已通过', reject:'已否决'};
  const relation = {duplicate:'已有骨架，可合并新证据', variant:'版式变体', new:'新候选'};
@@ -260,7 +261,7 @@ function templateCard(row, scope){
    <ul>${Object.entries(row.layout).map(([role,box])=>`<li>${esc(roleNames[role])} · ${esc(JSON.stringify(box))}</li>`).join('')}</ul>
    <ul>${sources}</ul>
   </details>
-  ${row.status==='pending'?`<div class="actions">${[['approve','通过'],['correct','修正'],['reject','否决']].map(
+  ${row.status==='pending'?`${candidateHelp}<div class="actions">${[['approve','通过'],['correct','修正'],['reject','否决']].map(
   ([decision,label])=>`<button type="button" data-template-review="${esc(row.id)}" data-token="${esc(row.token)}"
    data-scope="${scope}" data-decision="${decision}">${label}</button>`).join('')}</div>`:''}
   ${scope==='approved'?`<button type="button" data-template-use="${esc(row.id)}" data-version="${row.version}">
@@ -268,6 +269,7 @@ function templateCard(row, scope){
  </article>`;
 }
 
+const imageStyleModes=['待后续确认','写实为主','统一插画','以现有课件或实拍为主'];
 const illustrationFields=[
  ['medium','媒介','如扁平矢量、扁平科技插画',true],
  ['line_style','线条','如细均匀描边、无线条色块',true],
@@ -279,11 +281,12 @@ function illustrationMarkup(approved){
  const spec=approved?.image_style_spec||{};
  return `<fieldset id="illustration-style" hidden disabled>
   <legend>统一插画 · 全课共用</legend>
+  <p id="illustration-error" class="issues" role="alert" hidden></p>
   <button type="button" id="illustration-suggest">带入样片建议</button>
   <p class="muted" id="illustration-source">建议会填入草稿。请审阅后点击「确认项目皮肤」保存。</p>
   <div class="fields">${illustrationFields.map(([key,label,hint,required])=>
    `<label>${key==='references'?'参考图说明':label}${required?' *':''}<input id="illustration-${key}" maxlength="200"
-    placeholder="${hint}" value="${esc(spec[key]||'')}" ${required?'required':''}></label>`).join('')}</div>
+    placeholder="${hint}" value="${esc(spec[key]||'')}" ${required?'required aria-describedby="illustration-error"':''}></label>`).join('')}</div>
   <p>保存预览 · <output id="illustration-preview"></output></p>
   ${approved?.image_style_description?`<p class="muted">已保存 · ${esc(approved.image_style_description)}</p>`:''}
  </fieldset>`;
@@ -291,7 +294,23 @@ function illustrationMarkup(approved){
 function wireIllustrationStyle(button,skin){
  const mode=$('template-image-style'),fields=$('illustration-style');
  const input=key=>$('illustration-'+key);
+ const shortcuts=document.querySelectorAll('[data-image-style]');
+ const error=$('illustration-error');
+ let attempted=false;
+ function validate(){
+  const missing=[];
+  for(const [key,label,,required] of illustrationFields){
+   if(!required)continue;
+   const invalid=attempted&&!input(key).value.trim();
+   input(key).setAttribute('aria-invalid',String(invalid));
+   if(invalid)missing.push({key,label});
+  }
+  error.hidden=!missing.length;
+  error.textContent=missing.length?'保存已拦截：请填写'+missing.map(item=>'插画'+item.label).join('、'):'';
+  return missing[0];
+ }
  function preview(){
+  validate();
   const spec={},parts=[];
   for(const [key,label] of illustrationFields){
    const value=input(key).value.trim();
@@ -301,7 +320,17 @@ function wireIllustrationStyle(button,skin){
   $('illustration-preview').textContent=description||'请填写媒介、线条和用色';
   return {image_style_spec:spec,image_style_description:description};
  }
- mode.onchange=()=>{fields.hidden=fields.disabled=mode.value!=='统一插画';preview()};
+ mode.onchange=()=>{
+  fields.hidden=fields.disabled=mode.value!=='统一插画';
+  if(fields.hidden)attempted=false;
+  for(const item of shortcuts)item.setAttribute('aria-pressed',String(item.dataset.imageStyle===mode.value));
+  preview();
+ };
+ for(const item of shortcuts)item.onclick=()=>{
+  mode.value=item.dataset.imageStyle;
+  mode.onchange();
+  if(!fields.hidden)input('medium').focus();
+ };
  fields.oninput=preview;
  mode.onchange();
  $('illustration-suggest').onclick=()=>{
@@ -316,11 +345,9 @@ function wireIllustrationStyle(button,skin){
  button.onclick=()=>{
   const payload={token:button.dataset.token,image_style:mode.value};
   if(mode.value==='统一插画'){
-   for(const [key,label,,required] of illustrationFields){
-    if(required&&!input(key).value.trim()){
-     input(key).focus();toast('请填写插画'+label);return;
-    }
-   }
+   attempted=true;
+   const missing=validate();
+   if(missing){input(missing.key).focus();toast(error.textContent);return}
    Object.assign(payload,preview());
   }
   return act('template_approve_skin',payload);
@@ -335,10 +362,13 @@ function templateLibraryMarkup(){
  const draft = templateLibraryDrafts.has(pid)?templateLibraryDrafts.get(pid):(library.samples.length?'':importedLine);
  const busy = state.jobs.find(j=>j.kind==='template_study'&&['queued','running'].includes(j.status));
  const skin = library.skin_candidate;
- return `<details class="panel" id="template-library-panel" ${templateLibraryOpen.has(pid)?'open':''}>
+ const pending=skin&&(!library.approved_skin||library.approved_skin.token!==skin.token||
+  !library.approved_skin.image_style||library.approved_skin.image_style==='待后续确认');
+ return `<details class="panel" id="template-library-panel" ${pending||templateLibraryOpen.has(pid)?'open':''}>
   <summary>两层模板库</summary>
   <section id="template-study-section">
    <h2>批量提炼</h2>
+   <p class="muted">从成片和对应工程中提取版式、字体和配色。已有 ${library.samples.length} 节样品，${busy?'正在提炼，请等待完成。':'只在首次建立模板或补充样品时操作。'}</p>
    ${pair.ready?`<div class="actions"><button type="button" id="template-study-use-imported" ${busy?'disabled':''}>一键使用本项目已导入样片提炼</button><button type="button" id="template-study-prefill">带入下方批量框</button></div>`:''}
    ${pair.has_video!==pair.has_project_file?`<p class="muted">已导入样片${pair.has_video?'成片，尚缺样片工程':'工程，尚缺样片成片'}。补齐后可一键提炼。</p>`:''}
    <label>同课样品路径<textarea rows="3" id="template-study-input" placeholder="课节名 | 成片路径 | Premiere 工程路径 | 主序列 UID（可选）">${esc(draft)}</textarea></label>
@@ -348,23 +378,27 @@ function templateLibraryMarkup(){
    <ul>${library.samples.map(s=>`<li>${esc(s.label)} · ${esc(s.sequence_name)} · ${s.frame_count} 帧</li>`).join('')}</ul>
   </section>
   ${skin?`<section id="template-skin-section"><h2>项目皮肤</h2>
-   <p>${library.approved_skin?.token===skin.token?'当前样品的皮肤已确认':'待确认样片皮肤'}</p>
+   <p>${pending?'待确认样片皮肤，请核对字体和配色，选好配图风格后点击「确认项目皮肤」。':'当前样品的皮肤已确认。全课沿用这套字体、配色和配图风格，无需重复确认。'}</p>
    <details><summary>标题样式与包装索引</summary>
     <ul>${Object.entries(skin.title_roles).map(([key,values])=>`<li>${esc(key)} · ${esc(values.map(v=>v.join(' × ')).join('、'))}</li>`).join('')}</ul>
     <ul>${skin.media_index.map(a=>`<li>${esc(a.name)} · ${a.relative_path?'本地候选':'工程引用待宿主复核'}</li>`).join('')}</ul>
    </details>
-   <label>项目配图风格<select id="template-image-style">${['待后续确认','写实为主','统一插画','以现有课件或实拍为主'].map(
+   <label>项目配图风格<select id="template-image-style">${imageStyleModes.map(
     label=>`<option ${library.approved_skin?.image_style===label?'selected':''}>${label}</option>`).join('')}</select></label>
+   <div class="actions image-style-modes" role="group" aria-label="快速切换配图风格">
+    ${imageStyleModes.map(label=>`<button type="button" data-image-style="${label}" aria-controls="illustration-style">${label}${label==='统一插画'?'（需填写媒介/线条/用色）':''}</button>`).join('')}
+   </div>
    ${illustrationMarkup(library.approved_skin)}
    <button type="button" id="template-approve-skin" data-token="${esc(skin.token)}">确认项目皮肤</button>
-  </section>`:''}
-  <section><h2>项目候选</h2>${library.project_candidates.map(row=>templateCard(row,'project')).join('')||'<p>暂无候选</p>'}</section>
+  </section>`:'<section id="template-skin-section"><h2>项目皮肤</h2><p>还没有可确认的字体和配色，请先提炼一对样品。</p></section>'}
+  <section><h2>项目候选</h2><p>从本项目样片提取的版式，仅供本项目使用。待审 ${library.project_candidates.filter(r=>r.status==='pending').length} 项。</p>${candidateHelp}${library.project_candidates.map(row=>templateCard(row,'project')).join('')||'<p>暂无候选</p>'}</section>
   <section><h2>公共候选</h2>
+   <p>从已交付课节中挑选可跨项目复用的版式。待审 ${library.public_candidates.filter(r=>r.status==='pending').length} 项，需要补充时再提炼。</p>${candidateHelp}
    <button type="button" id="template-close">提炼已交付课节</button>
    ${library.closure?`<p>结项候选来自 ${library.closure.length} 个已批准交付。</p>`:''}
    ${library.public_candidates.map(row=>templateCard(row,'public')).join('')||'<p>暂无候选</p>'}
   </section>
-  <section><h2>已批准公共骨架</h2>${library.approved.map(row=>templateCard(row,'approved')).join('')||'<p>暂无批准版本</p>'}</section>
+  <section><h2>已批准公共骨架</h2><p>已有 ${library.approved.length} 个通用版式。点击「加入本项目」后，本项目排版会优先参考该版式，不改动字体和配色。</p>${library.approved.map(row=>templateCard(row,'approved')).join('')||'<p>暂无批准版本</p>'}</section>
  </details>`;
 }
 

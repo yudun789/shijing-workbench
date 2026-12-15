@@ -1662,7 +1662,10 @@ def added_layer_issues(project,scene,layers,lesson=None,*,restored=None):
     after=validate_scene_deterministic(project,lesson or {},candidate)
     if not after:return []
     before=validate_scene_deterministic(project,lesson or {},scene)
-    return sorted(set(after)-set(before))
+    def issue_key(message):
+        return re.sub(r'\d+(?:\.\d+)?%', '<percent>', message)
+    existing={issue_key(message) for message in before}
+    return sorted({message for message in after if issue_key(message) not in existing})
 
 
 def check_layer_restore(project,lesson,scene,previous):
@@ -1696,6 +1699,9 @@ def apply_edit(store,project,lesson,scene,payload):
         operations=[{'id':payload.get('layer_id'),'patch':payload.get('patch')}]
         label='修改可编辑图层'
     layers=patched_layers(store,project,lesson,scene,operations)
+    if payload.get('interactive') is True:
+        commit_layer_edit(project,lesson,scene,layers,label)
+        return
     added=added_layer_issues(project,scene,layers,lesson)
     if added:
         raise ValueError('；'.join(added))

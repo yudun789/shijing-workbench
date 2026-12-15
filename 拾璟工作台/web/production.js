@@ -8,7 +8,7 @@ const statuses={queued:'排队中',running:'处理中',done:'已完成',blocked:
 kinds.local_instruction='本机理解修改意见';
 kinds.template_study='提炼两层模板库';
 function toast(t){$('toast').textContent=t;$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,10000)}
-async function api(url,data){let r=await fetch(url,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{}),v=await r.json();if(!r.ok)throw Error(v.error||'操作未完成');return v}
+async function api(url,data){let r=await fetch(url,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{}),v=await r.json();if(!r.ok)throw Object.assign(Error(v.error||'操作未完成'),{status:r.status});return v}
 let refreshTicket=0,scopeVersion=0;
 let pickLessonStage=!new URL(location.href).searchParams.has('tab');
 const lessonStageText={materials:'素材准备',design_review:'待审核',design:'待审核',
@@ -91,11 +91,12 @@ async function act(action,extra={},reportError=null,onCommitted=null){
   onCommitted?.();
   if(result?.memory_sync?.status==='pending')toast(result.notice||'项目已保存，复盘文件待同步');
   if(['create','import_existing'].includes(action)){changeScope(result.id);localStorage.setItem('shijing-project',pid)}
+  if(action==='edit_layer'&&extra.interactive===true)return result;
   await refresh();
   return result;
  }catch(e){
   if(scope===scopeVersion){
-   if(reportError)reportError(e.message);else toast(e.message);
+   if(reportError)await reportError(e.message,e.status);else toast(e.message);
    if(action==='edit'&&document.querySelector('#design-canvas [transform]'))render();
   }
   return null;

@@ -860,6 +860,12 @@ class ProductionService:
                 require_active_project(project)
             with using_project_font(project), self.store.client_operation(scoped_pid, op_id):
                 result=self._action(p)
+        if action=='edit_layer' and p.get('interactive') is True:
+            lesson=self.store.lesson(result,p['lesson_id'])
+            scene=next(s for s in lesson['scenes'] if s['id']==p['scene_id'])
+            result={'revision':result['revision'], 'scene_id':scene['id'], 'scene_signature':scene_signature(scene),
+                    'layers':scene['plan']['layers'], 'history_count':len(scene.get('history',[])),
+                    'edit_log':scene.get('edit_log',[]), 'approval':scene.get('approval')}
         if isinstance(result,dict):
             status = self.store.memory_sync_status(result.get('id') if action == 'create' else scoped_pid)
             if status.get('status') == 'pending':
