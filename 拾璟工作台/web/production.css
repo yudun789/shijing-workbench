@@ -31,3 +31,15 @@
 #template-library-panel [data-image-style][aria-pressed="true"]{border-color:#155d56;background:#155d56;color:white}
 #illustration-error:not([hidden]){padding:10px 12px;background:#fff1ed;color:#922911;border-left:3px solid #b53e22;line-height:1.6}
 #illustration-style input[aria-invalid="true"]{border-color:#b53e22;box-shadow:0 0 0 1px #b53e22;background:#fff8f6}
+
+#multilesson-board {margin: 0 0 12px; padding: 12px 16px}
+#multilesson-board summary {font-weight: 650; cursor: pointer}
+#multilesson-board .table-scroll {overflow-x: auto}
+#multilesson-board table {width: 100%; min-width: 760px; text-align: left}
+#multilesson-board td, #multilesson-board th {padding: 9px; vertical-align: top; overflow-wrap: anywhere}
+#multilesson-board td:nth-child(4) {max-width: 24em}
+#multilesson-board [data-readiness=blocked] {color: #ad352a}
+#multilesson-board [data-readiness=needs_confirm] {color: #865308}
+#multilesson-board [data-readiness=ready] {color: #126455}
+.skeleton-decision {border-top: 1px solid #ccd6df; margin-top: 12px; overflow-wrap: anywhere}
+.skeleton-decision .actions {display: flex; flex-wrap: wrap; gap: 6px}

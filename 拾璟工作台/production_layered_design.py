@@ -175,6 +175,14 @@ def write_authoring(store,project,lesson,folder):
     (folder/'WORK.md').write_text(f'# {lesson["name"]} · Codex 设计会话\n\n'+entry+AUTHORING+'\n'+commands+'\n',encoding='utf-8')
 
 
+def template_context(store, project):
+    from production_template_library import select_skeleton_candidates
+    policy = select_skeleton_candidates(store, project)
+    candidates = policy.pop('candidates')
+    return dict(policy, skeletons={r['id']:r for r in candidates},
+                candidate_order=[r['id'] for r in candidates])
+
+
 def write_session(store,project,lesson,folder,session):
     if session.get('contract')==CONTRACT:
         context=read_json(folder/'lesson-context.json')
@@ -187,7 +195,7 @@ def write_session(store,project,lesson,folder,session):
         session['library_digest']=library_digest(project,lesson)
         if project.get('storyboard_p1') or session.get('storyboard_job'):
             from production_storyboard_p1 import capacity_basis, FPS, visual_candidates
-            from production_template_library import project_library, public_library
+            from production_template_library import project_library
             from production_timing import rough_joins
             library=project_library(store,project['id'])
             timing=lesson_timing(lesson)
@@ -196,7 +204,7 @@ def write_session(store,project,lesson,folder,session):
                                       'visual_candidates':visual_candidates(lesson,timing),
                                       'capacity_basis':capacity_basis(library),
                                       'skin':library.get('approved_skin'),
-                                      'skeletons':{**public_library(store)['skeletons'],**library.get('approved_patterns',{})}}
+                                      **template_context(store,project)}
             session['storyboard_p1']=True
             write_json(folder/'lesson-context.json',context)
         elif session.pop('storyboard_p1',None):

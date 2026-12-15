@@ -54,7 +54,8 @@ def make_handler(workbench, port):
             attachment=download_name is not None or path.suffix.lower()=='.prproj'
             self.send_response(status);self.send_header('Content-Type','application/octet-stream' if path.suffix.lower()=='.prproj' else mimetypes.guess_type(path.name)[0] or 'application/octet-stream');self.send_header('Content-Length',str(end-begin+1));self.send_header('Accept-Ranges','bytes');self.send_header('Cache-Control','no-store' if video else 'max-age=60');self.send_header('X-Content-Type-Options','nosniff')
             if attachment:
-                name=re.sub(r'[\\/\x00-\x1f\x7f]', '－', str(download_name if download_name is not None else path.name)).strip(' .－') or path.name
+                from production_delivery_index import sanitize_download_filename
+                name=sanitize_download_filename(download_name or path.name)
                 ascii_name=re.sub(r'[^A-Za-z0-9._ -]', '_', name).strip(' .') or 'download'+path.suffix.lower()
                 self.send_header('Content-Disposition',f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(name,safe="")}')
             if status==206:self.send_header('Content-Range',f'bytes {begin}-{end}/{size}')

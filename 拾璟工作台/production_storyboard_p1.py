@@ -164,6 +164,34 @@ def image_spec(item, style):
     raise ValueError('配图来源须标明为生成、课件或实拍')
 
 
+def validate_planning(row, policy):
+    selected = row.get('skeleton_id')
+    if selected in policy['excluded_ids']:
+        raise ValueError('本项目已排除该骨架，不能选用')
+    matches = [item for item in policy['candidates'] if item.get('mode') == row['visual_mode']]
+    if not selected and matches and not policy['allow_novel']:
+        raise ValueError('本项目不允许新创版式，请选用当前模式的批准骨架')
+    first = matches[0] if matches else {}
+    reasons = {r.get('skeleton_id'):r.get('reason') for r in row.get('not_selected_reasons', [])
+               if isinstance(r, dict) and isinstance(r.get('reason'),str)}
+    skipped = []
+    source = 'novel'
+    for item in matches:
+        key = item['id']
+        if key == selected:
+            source = item['priority_tier']
+            continue
+        reason = reasons.get(key) or row.get('new_pattern_reason')
+        if not reason:
+            reason = ('缺少教学配图槽位' if row.get('images') and not (item.get('slots') or {}).get('images')
+                      else '本幕选用了其他骨架，规划未提供单独理由')
+        skipped.append(dict(skeleton_id=key, reason=reason))
+    return dict(candidate_order=[item['id'] for item in matches], recommended_id=first.get('id'),
+                recommended_reason=first.get('recommend_reason','没有匹配当前模式的批准骨架'),
+                selected_id=selected, selected_source=source, not_selected_reasons=skipped,
+                novel_reason=row.get('new_pattern_reason') if not selected else None)
+
+
 def prepare_plan(document, library, public, timing):
     """Freeze planning inputs before generated images exist."""
     if not isinstance(document, dict) or not isinstance(document.get('scenes'), list):
@@ -175,7 +203,9 @@ def prepare_plan(document, library, public, timing):
     starts = [frame_number(row.get('start_frame'), '分镜起点') for row in rows]
     if starts[0] or any(end <= start for start, end in zip(starts, starts[1:] + [duration])):
         raise ValueError('配图规划须按剪后时间从首帧连续覆盖全课')
-    approved = {**public['skeletons'], **library.get('approved_patterns', {})}
+    from production_template_library import skeleton_candidates
+    policy = skeleton_candidates(library, public)
+    approved = {r['id']:r for r in policy['candidates']}
     illustrated = any(row.get('images') for row in rows)
     style = style_identity(library.get('approved_skin')) if illustrated else None
     basis = capacity_basis(library)
@@ -187,6 +217,7 @@ def prepare_plan(document, library, public, timing):
         if mode not in {'side', 'full', 'full_presenter', 'presenter'}:
             raise ValueError('配图规划须明确画面版式')
         checked_text(row.get('reason'), '本幕是否配图的教学理由')
+        row['skeleton_decision'] = validate_planning(row, policy)
         skeleton_id = row.get('skeleton_id')
         skeleton = approved.get(checked_text(skeleton_id, '已批准骨架编号')) if skeleton_id is not None else None
         if row.get('skeleton_id'):
@@ -760,7 +791,9 @@ def check_rendered(project, scenes, raw_rows, locked, submission, video, folder,
                 views.append(snapshot)
                 pair.append(snapshot)
             pairs[frame] = (change, pair)
+        scene['plan']['skeleton_decision'] = row.get('skeleton_decision')
         checks.append({'scene_id': sid, 'skeleton_id': row.get('skeleton_id'),
+                       'skeleton_decision': row.get('skeleton_decision'),
                        'is_new_pattern': bool(row.get('is_new_pattern')), 'states': measurements, 'mid_changes': changes})
     multi = multi_decisions(locked, states, issues)
     # Always save useful capacity errors before attempting to render proof images.

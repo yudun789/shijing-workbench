@@ -1029,7 +1029,11 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None,fps_confirme
         raise ValueError(f'Premiere 母版离线兼容检查未通过：{failed}')
     plan,cases=resolve_plan(service.store,project,lesson,fps=target_fps)
     animation=(plan,cases) if plan else None
-    version=next_offline_version(project,lesson,work.parent,service.jobs())
+    version_source = lesson
+    if on_pr_ready:
+        from production_delivery_index import merged_lesson_deliveries
+        version_source = dict(lesson, artifacts=merged_lesson_deliveries(service.store, project, lesson))
+    version=next_offline_version(project,version_source,work.parent,service.jobs())
     if target_version is not None and target_version!=version:
         raise ValueError('工程版本已变化，请重新确认本次交付')
     progress('premiere_produce','准备已确认的素材、序列、轨道和课程标记')
@@ -1159,6 +1163,8 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None,fps_confirme
                   'pr_verified':{'status':'passed','at':verified_at},
                   'movie_rendered':{'status':'running','at':verified_at},
                   'movie_verified':{'status':'pending','at':verified_at}}}
+    from production_delivery_index import freeze_delivery_names
+    freeze_delivery_names(lesson.get('name') or '课节', version, artifact)
     if not on_pr_ready:
         # Standalone engineering checks may have no prepared movie media.
         main=((lesson.get('assets') or {}).get('main_video') or {}).get('path')
@@ -1173,6 +1179,8 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None,fps_confirme
         report['movie']=artifact['movie']
         write(report_path,report)
         artifact['structure_report']['sha256']=sha(report_path)
+        artifact['download_files']['structure_report']['sha256']=artifact['structure_report']['sha256']
+    freeze_delivery_names(lesson.get('name') or '课节', version, artifact)
     return artifact
 
 
@@ -1196,6 +1204,8 @@ def _render_delivery(service,project,lesson,artifact,inputs,work,progress,*,requ
         # Later merges deliberately update just movie status and receipts.
         if on_pr_ready:
             register,on_pr_ready=on_pr_ready,None
+            from production_delivery_index import freeze_delivery_names
+            freeze_delivery_names(lesson.get('name') or '课节', version, artifact)
             register(artifact)
 
     def freeze(snapshot):
@@ -1309,7 +1319,11 @@ def retry_offline_movie(service,project,lesson,artifact,progress):
     stages=artifact.setdefault('delivery_stages',{key:{'status':'passed','at':artifact['created']}
                                                   for key in ('pr_written','pr_verified')})
     stages.update(movie_rendered={'status':'running','at':now()},movie_verified={'status':'pending','at':now()})
-    _render_delivery(service,project,lesson,artifact,inputs,work,progress)
+    from production_delivery_index import freeze_delivery_names
+    try:
+        _render_delivery(service,project,lesson,artifact,inputs,work,progress)
+    finally:
+        freeze_delivery_names(lesson.get('name') or '课节', pr['version'], artifact)
     return artifact
 
 
@@ -1393,5 +1407,8 @@ def record_host_review(store,project,lesson,request):
     artifact['host_review']=record
     if artifact.get('movie'):
         artifact['delivery_status']='host_passed' if status=='passed' else 'host_failed'
+    from production_delivery_index import DeliveryStore, record_delivery
     store.save(project,'record_premiere_host_review',expected=project['revision'])
+    if not isinstance(store, DeliveryStore):
+        record_delivery(store,project,lesson,artifact)
     return record

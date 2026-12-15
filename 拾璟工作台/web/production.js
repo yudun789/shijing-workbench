@@ -81,6 +81,11 @@ function changeScope(projectId,lessonId=null){scopeVersion++;pid=projectId;lid=l
 async function act(action,extra={},reportError=null,onCommitted=null){
  const scope=scopeVersion;
  try{
+  if(action==='restore_version'){
+   const impact=await api('/api/production',{action:'preview_restore_version',project_id:pid,revision:extra.revision});
+   if(scope!==scopeVersion||!confirmRestoreImpact(impact))return null;
+   extra={...extra,expected_revision:impact.current_revision};
+  }
   const guards={};
   if(['approve_scene','lock'].includes(action))guards.expected_signature=scene()?.review_signature;
   if(action==='approve_design')guards.expected_design_signature=lesson()?.review_signature;
@@ -91,7 +96,7 @@ async function act(action,extra={},reportError=null,onCommitted=null){
   onCommitted?.();
   if(result?.memory_sync?.status==='pending')toast(result.notice||'项目已保存，复盘文件待同步');
   if(['create','import_existing'].includes(action)){changeScope(result.id);localStorage.setItem('shijing-project',pid)}
-  if(action==='edit_layer'&&extra.interactive===true)return result;
+  if(action==='edit_layer'&&extra.interactive===true||action==='promote_manual_rule'&&extra.preview===true)return result;
   await refresh();
   return result;
  }catch(e){
@@ -159,6 +164,7 @@ function render(){
  $('project-work').hidden=!d;
  if(!d)return;
  renderSaveState();
+ if(typeof renderMultilessonBoard==='function')renderMultilessonBoard(d);
  $('project-name').textContent=d.name;
  $('lesson-name').textContent=l?.name||'项目设置';
  $('lesson-state').textContent=l?`${l.scenes.length} 段设计 · ${l.scenes.filter(s=>s.review_current).length} 段已有通过记录`:'添加课节后开始制作';
@@ -185,6 +191,7 @@ function render(){
   wireQuotaGuard();
  }
  wire();
+ if(tab==='design'&&scene()&&typeof wireSkeletonDecision==='function')wireSkeletonDecision(content,scene());
 }
 function assetRows(source,list){
  return list.map(role=>{
@@ -258,6 +265,10 @@ function safeDownloadName(lessonName,version,ext,suffix=''){
  const base=String(lessonName||'课节').replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g,'－').replace(/\s+/g,' ').trim()||'课节';
  return `${base}_v${version}${suffix}.${ext}`;
 }
+function deliveryFilename(a,l,version,key,ext=key,suffix=''){
+ return a.download_files?.[key]?.filename||(a.download_basename?a.download_basename+suffix+'.'+ext:
+  safeDownloadName(a.lesson_name_at_delivery||l.name,version,ext,suffix));
+}
 function downloadHref(url,filename){return `${url}${url.includes('?')?'&':'?'}download=${encodeURIComponent(filename)}`}
 const previewLabel='离线预览成片（转场近似，正式交付以 Premiere 宿主渲染为准）';
 async function confirmPremiereDelivery(){
@@ -286,9 +297,9 @@ function premiereProjectOutput(l,current){
  const awaiting=!l.design_approval;
  return '<section class="panel"><h2>Premiere 工程与人工验收</h2>'+(awaiting?'<p class="notice">当前设计稿有未确认改动。以下历史工程仍可查看与下载；确认整课设计稿后可生成新版。</p>':'')+projects.map(a=>{
   const review=a.host_review||{},dependencies=review.dependencies||[],version=a.pr_project.version;
-  const filename=ext=>safeDownloadName(l.name,version,ext);
-  const reportName=safeDownloadName(l.name,version,'json','-工程回读');
-  const timelineName=safeDownloadName(l.name,version,'json','-已批准时间线');
+  const filename=ext=>deliveryFilename(a,l,version,ext);
+  const reportName=deliveryFilename(a,l,version,'structure_report','json','-工程回读');
+  const timelineName=deliveryFilename(a,l,version,'approved_timeline','json','-已批准时间线');
   const encoder=a.movie?.encoder;
   const differences=a.movie?.known_differences?.length?a.movie.known_differences:a.known_differences||[];
   const methods={directional_soft_wipe_fade:'平滑方向擦除与渐隐',linear_fade:'线性渐变',
@@ -299,19 +310,19 @@ function premiereProjectOutput(l,current){
    (differences.length?'<details><summary>离线预览已知差异（以 Premiere 宿主渲染为准）</summary><ul>'+
     differences.map(d=>'<li>'+esc([d.match_name,'× '+d.count,methods[d.approximation]||d.approximation,
      '分镜 '+(d.scenes||[]).join('、')].join(' · '))+'</li>').join('')+'</ul></details>':'');
-  const tag=a.id===current?'当前版本':'历史版本（对应旧版设计稿）';
+  const tag=esc(a.delivery_relation_label||(a.id===current?'当前版本':'历史版本（对应旧版设计稿）'));
   const missing=a.delivery_status==='movie_failed'||a.movie_available===false||!a.movie?.path;
   const busy=state.jobs.some(j=>j.lesson_id===l.id&&['queued','running','cancelling'].includes(j.status)&&
     (j.id===a.job_id||j.kind==='premiere_movie_retry'&&j.options?.artifact_id===a.id));
   const failure=a.delivery_stages?.movie_rendered?.error||a.delivery_stages?.movie_verified?.error;
   const retry=missing?'<p class="notice">'+esc(busy?'正在处理本版成片…':failure?'成片失败 · '+failure:'本版成片缺失')+'</p>'+
-   (busy?'':'<button type="button" data-movie-retry="'+esc(a.id)+'">仅重试渲染本版成片（V'+esc(version)+'）</button>'):'';
-  const movieReport=a.movie_failure_report||a.movie?.report, movieReportName=safeDownloadName(l.name,version,'json','-成片回读');
+   (busy||a.delivery_relation==='newer_than_restored'?'':'<button type="button" data-movie-retry="'+esc(a.id)+'">仅重试渲染本版成片（V'+esc(version)+'）</button>'):'';
+  const movieReport=a.movie_failure_report||a.movie?.report, movieReportName=deliveryFilename(a,l,version,'movie_report','json','-成片回读');
   const describe=d=>[d.category==='builtin'?'内置':d.category==='third_party'?'第三方或未知':'待核对',
    d.kind==='transition'?'转场':'效果',d.match_name,d.count?'× '+d.count:'',
    ({sample_transition:'样片转场',project_filter:'工程滤镜',animation_case:'动画案例'})[d.source]||'',
    ({fallback:'回退',borrowed:'借用'})[d.source_type]||'',d.scenes?.join('、')||d.scene_id].filter(Boolean).join(' · ');
-  const form=a.id!==current?'':'<form data-project-host-review="'+esc(a.id)+'">'+
+  const form=a.id!==current||a.delivery_relation==='newer_than_restored'?'':'<form data-project-host-review="'+esc(a.id)+'">'+
    '<fieldset><legend>人工核验</legend><p>请在 Premiere 导出有声短段放至工程同目录，不可复用离线 MP4。请逐项核对第三方插件依赖状态。</p>'+Object.entries(checks).map(([key,label])=>
    '<label class="checkline"><input type="checkbox" name="'+key+'" '+(review.checks?.[key]?'checked':'')+'> '+esc(label)+'</label>').join('')+
    dependencies.map((d,i)=>'<div class="fields"><label>'+esc(describe(d))+
@@ -339,23 +350,31 @@ function premiereOutput(l){
  const current=l.workflow?.steps.output.current_artifact_id;
  const videos=l.artifacts.filter(a=>a.kind==='premiere_video').slice().sort((a,b)=>
   (b.pr_project?.version??b.version??0)-(a.pr_project?.version??a.version??0)||(b.created??0)-(a.created??0));
- if(l.layered_design)return '<section class="panel"><h2>Premiere 工程帧率</h2><div class="fields"><label>fps<select id="premiere-fps">'+(![25,30].includes(project().output?.fps)?'<option value="" disabled selected>请选择 25 或 30 fps</option>':'')+'<option value="25" '+(project().output?.fps===25?'selected':'')+'>25 fps</option><option value="30" '+(project().output?.fps===30?'selected':'')+'>30 fps</option></select></label></div><div class="actions"><button id="save-premiere-fps">保存默认帧率</button>'+(current&&l.design_approval?'<button id="premiere-new-version">生成新版工程与成片</button>':'')+'<span>'+(project().output?.fps_confirmed?'默认 '+esc(project().output?.fps)+' fps':'待确认')+'</span></div></section>'+premiereProjectOutput(l,current)+(videos.length?'<section class="panel"><h2>历史成片与 Premiere 工程</h2>'+videos.map((a,index)=>{
+ if(l.layered_design||videos.length||l.artifacts.some(a=>a.kind==='premiere_project'))return (l.layered_design?'<section class="panel"><h2>Premiere 工程帧率</h2><div class="fields"><label>fps<select id="premiere-fps">'+(![25,30].includes(project().output?.fps)?'<option value="" disabled selected>请选择 25 或 30 fps</option>':'')+'<option value="25" '+(project().output?.fps===25?'selected':'')+'>25 fps</option><option value="30" '+(project().output?.fps===30?'selected':'')+'>30 fps</option></select></label></div><div class="actions"><button id="save-premiere-fps">保存默认帧率</button>'+(current&&l.design_approval?'<button id="premiere-new-version">生成新版工程与成片</button>':'')+'<span>'+(project().output?.fps_confirmed?'默认 '+esc(project().output?.fps)+' fps':'待确认')+'</span></div></section>':'')+premiereProjectOutput(l,current)+(videos.length?'<section class="panel"><h2>历史成片与 Premiere 工程</h2>'+videos.map((a,index)=>{
   const version=a.pr_project?.version??a.version??index+1;
-  const name=(ext,suffix='')=>safeDownloadName(l.name,version,ext,suffix);
+  const name=ext=>deliveryFilename(a,l,version,ext);
+  const reports=[['structure_report',a.structure_report,'工程回读'],['movie_report',a.movie_failure_report||a.movie?.report,'成片回读'],
+   ['approved_timeline',a.approved_timeline,'已批准时间线']].filter(([,file])=>file?.path_url).map(([key,file,label])=>{
+    const filename=deliveryFilename(a,l,version,key,'json','-'+label);
+    return '<a href="'+esc(downloadHref(file.path_url,filename))+'" download="'+esc(filename)+'">下载'+label+(key==='approved_timeline'?'':'报告')+'</a>';
+   }).join('');
   return (
   '<div class="artifact" id="workflow-artifact-'+esc(a.id)+'"><strong>'+
-  (a.id===current?'当前版本 · ':'历史版本（对应旧版设计稿） · ')+new Date(a.created*1000).toLocaleString()+
+  esc(a.delivery_relation_label||(a.id===current?'当前版本':'历史版本（对应旧版设计稿）'))+' · V'+esc(version)+' · '+new Date(a.created*1000).toLocaleString()+
   '</strong><video controls preload="none" src="'+esc(a.path_url)+'"></video><div class="actions">'+
   '<a href="'+esc(downloadHref(a.path_url,name('mp4')))+'" download="'+esc(name('mp4'))+'">下载成片</a>'+
   (a.pr_project?.path_url?'<a href="'+esc(downloadHref(a.pr_project.path_url,name('prproj')))+'" download="'+esc(name('prproj'))+'">'+(a.native_graphics?.text_layers?'下载可编辑 PR 工程':'下载 PR 工程')+'</a>':'')+
-  (a.structure_report?.path_url?'<a href="'+esc(downloadHref(a.structure_report.path_url,name('json','-工程回读')))+'" download="'+esc(name('json','-工程回读'))+'">下载工程回读报告</a>':'')+
+  reports+
   (a.subtitle_file?.path_url?'<a href="'+esc(downloadHref(a.subtitle_file.path_url,name('srt')))+'" download="'+esc(name('srt'))+'">下载字幕</a>':'')+'</div>'+
   (a.id===current&&a.native_graphics?.text_layers?'<p class="muted">在 PR 打开工程，播放头停在文字已出现的位置。按 T，在节目监视器里点文字即可编辑。</p>':'')+'</div>');
- }).join('')+'</section>'+premiereFeedbackMarkup(l,current):'');
+ }).join('')+'</section>'+(videos.some(a=>a.id===current)?premiereFeedbackMarkup(l,current):''):'');
  const packages=l.artifacts.filter(a=>a.kind==='nle_project'&&a.premiere_finishing).slice().reverse();
  return packages.length?`<section class="panel"><h2>本课 Premiere 时间线</h2>${packages.map(a=>`<div class="artifact" id="workflow-artifact-${esc(a.id)}"><strong>${new Date(a.created*1000).toLocaleString()}</strong><div class="actions"><a href="${esc(a.path_url)}" download>下载时间线包</a></div></div>`).join('')}<p class="muted">解压后在 Premiere 导入 Premiere.xml。对正机位轨应用 Ultra Key，再调整人物位置、缩放和裁切。</p></section>`:'';
 }
-function output(){const d=project(),l=lesson();if(d.workflow_version===2)return premiereOutput(l);return `<div class="notice">整条设计稿通过 → 正文开头三分钟样片 → 样片通过 → 完整成片。片头另计。局部调整只重审受影响段；更换整套风格须重走样片审核。</div><section class="panel"><h2>制作与导出</h2><details><summary>整项目批量任务</summary><div class="actions"><button data-batch="design">整个项目生成设计稿</button><button data-batch="sample">整个项目排队制作样片</button><button data-batch="full">整个项目排队制作成片</button></div></details><div class="actions">${buttons(['export','export_nle'])}<button disabled title="本机Adobe模板导出尚未跑通，暂不启用">PR原生文字编辑包 · 待完善</button></div><p class="muted">完整输出：1920×1080 · 30帧 · MP4，另附SRT。可编辑工程在本地画面编辑器中继续修改；PR可编辑文字需使用对应工程导出能力。</p><div class="fields"><label class="checkline"><input id="burn-subtitles" type="checkbox" ${d.output.burn_subtitles?'checked':''}>画面内嵌字幕（默认关闭）</label><label>字幕底边位置<input id="subtitle-y" type="number" value="${d.output.subtitle_y}"></label><label class="checkline"><input id="denoise" type="checkbox" ${d.output.denoise?'checked':''}>降噪</label><label>目标响度<input id="loudness" type="number" value="${d.output.loudness}"></label><label>背景音乐音量比例<input id="music-gain" type="number" step="0.01" value="${d.output.music_gain}"></label></div><div class="actions"><button id="save-output">保存输出设置</button></div></section><section class="panel"><h2>已有结果</h2>${l.artifacts.slice().reverse().map(a=>`<div class="artifact" id="workflow-artifact-${esc(a.id)}"><strong>${esc(kinds[a.kind]||a.kind)}</strong><small> · ${new Date(a.created*1000).toLocaleString()}</small>${a.kind==='sample'||a.kind==='full'?`<video controls preload="metadata" src="${a.path_url}"></video>`:''}<div class="actions"><a href="${a.path_url}" download>下载文件</a>${a.srt_url?`<a href="${a.srt_url}" download>下载独立字幕</a>`:''}${['chart','downloaded_image','ai_image'].includes(a.kind)&&sid?`<button data-use-figure="${a.id}">用作当前分镜配图</button>`:''}${a.editor_url?`<a href="${esc(a.editor_url)}" target="_blank" rel="noopener">打开可编辑工程</a>`:''}</div></div>`).join('')||'<p class="muted">生成完成的结果会显示在这里，每次输出保留独立版本。</p>'}</section>`}
+function output(){const d=project(),l=lesson();if(d.workflow_version===2)return premiereOutput(l);
+ const delivered=a=>['premiere_project','premiere_video'].includes(a.kind);
+ const history=l.artifacts.some(delivered)?premiereOutput({...l,artifacts:l.artifacts.filter(delivered)}):'';
+ return `${history}<div class="notice">整条设计稿通过 → 正文开头三分钟样片 → 样片通过 → 完整成片。片头另计。局部调整只重审受影响段；更换整套风格须重走样片审核。</div><section class="panel"><h2>制作与导出</h2><details><summary>整项目批量任务</summary><div class="actions"><button data-batch="design">整个项目生成设计稿</button><button data-batch="sample">整个项目排队制作样片</button><button data-batch="full">整个项目排队制作成片</button></div></details><div class="actions">${buttons(['export','export_nle'])}<button disabled title="本机Adobe模板导出尚未跑通，暂不启用">PR原生文字编辑包 · 待完善</button></div><p class="muted">完整输出：1920×1080 · 30帧 · MP4，另附SRT。可编辑工程在本地画面编辑器中继续修改；PR可编辑文字需使用对应工程导出能力。</p><div class="fields"><label class="checkline"><input id="burn-subtitles" type="checkbox" ${d.output.burn_subtitles?'checked':''}>画面内嵌字幕（默认关闭）</label><label>字幕底边位置<input id="subtitle-y" type="number" value="${d.output.subtitle_y}"></label><label class="checkline"><input id="denoise" type="checkbox" ${d.output.denoise?'checked':''}>降噪</label><label>目标响度<input id="loudness" type="number" value="${d.output.loudness}"></label><label>背景音乐音量比例<input id="music-gain" type="number" step="0.01" value="${d.output.music_gain}"></label></div><div class="actions"><button id="save-output">保存输出设置</button></div></section><section class="panel"><h2>已有结果</h2>${l.artifacts.filter(a=>!delivered(a)).reverse().map(a=>`<div class="artifact" id="workflow-artifact-${esc(a.id)}"><strong>${esc(kinds[a.kind]||a.kind)}</strong><small> · ${new Date(a.created*1000).toLocaleString()}</small>${a.kind==='sample'||a.kind==='full'?`<video controls preload="metadata" src="${a.path_url}"></video>`:''}<div class="actions"><a href="${a.path_url}" download>下载文件</a>${a.srt_url?`<a href="${a.srt_url}" download>下载独立字幕</a>`:''}${['chart','downloaded_image','ai_image'].includes(a.kind)&&sid?`<button data-use-figure="${a.id}">用作当前分镜配图</button>`:''}${a.editor_url?`<a href="${esc(a.editor_url)}" target="_blank" rel="noopener">打开可编辑工程</a>`:''}</div></div>`).join('')||'<p class="muted">生成完成的结果会显示在这里，每次输出保留独立版本。</p>'}</section>`}
 function typographyEditor(){const d=project(),typ=d.typography,measured=d.typography_measurement,shown={...measured?.roles,...typ.roles},roleNames={'title':'标题','body':'正文','label':'独立小标题','caption':'图注'};return `<details class="panel" id="project-typography-editor"><summary>校正项目字号</summary>${typographyEvidence(d,measured)}${d.workflow_version===2&&d.shared.sample?`<div class="actions"><button type="button" class="primary" id="agent-fill-fonts" ${state.jobs.some(j=>j.kind==='sample_rules'&&['queued','running'].includes(j.status))?'disabled':''}>由 ${esc(agentRouteLabel('analysis'))} 补齐字号</button></div>`:''}<p>${d.workflow_version===2?`${esc(agentRouteLabel('analysis'))} 根据项目样片填写。这里可查看结果或自行校正。`:'请按本项目样片补全各层级。'}${d.workflow_version===2?'独立小标题、图注未测到时，可留空并沿用同一版式的正文字号。':''}</p><div class="notice ${typ.confirmed?'':'warning'}">${typ.confirmed?'字号基准已确认：'+esc(typ.basis):'尚未确认字号基准。历史试排值不等于样片的精确字号，正式导出会暂停。'}</div><div class="grid-two">${['side','full'].map(mode=>`<div><h3>${mode==='side'?'侧板':'全屏'}</h3><div class="fields">${Object.entries(roleNames).map(([role,name])=>`<label>${name}字号<input data-font-role="${mode}.${role}" type="number" step="0.1" value="${shown[mode+'.'+role]??''}"></label>`).join('')}</div></div>`).join('')}</div><label>字幕字号（需要内嵌字幕时填写）<input data-font-role="subtitle" type="number" value="${shown.subtitle??''}"></label><details><summary>其他使用到的文字层级</summary><div class="fields">${[['namebar.name','人名条姓名'],['namebar.detail','人名条单位职称']].map(([r,n])=>`<label>${n}<input data-font-role="${r}" type="number" value="${shown[r]??''}"></label>`).join('')}</div></details><label>基准来源说明<input id="font-basis" value="${esc(typ.basis||measured?.basis||'')}"></label><div class="actions"><button id="confirm-fonts">保存并确认以上字号基准</button><button id="reapply-fonts">应用到当前课设计稿</button></div></details>`}
 function projectRuleTools(){const d=project();return `<details class="panel"><summary>规则包、配图与图表工具</summary><div class="panel"><h3>规则包与风格</h3><p class="muted">人工明确修改 ＞ 项目样片 ＞ 风格/课程 ＞ 通用；安全框和样片字号硬要求仍检查。</p><div class="actions"><a href="/sample/layout/排版规则审阅.html" target="_blank">查看正文排版规则</a>${buttons(['regions','bundle'])}<button id="import-bundle">导入规则包副本</button><button id="change-style">更换整套风格并重新审核</button></div>${d.artifacts.map(a=>`<p><a href="${a.path_url}" download>下载规则分享包</a></p>`).join('')}</div><section class="panel"><h2>补充配图</h2><label>找图主题<input id="image-query"></label><div class="actions"><button id="search-images">查找带来源的图片</button></div>${(lesson()?.image_search_results||[]).map((r,i)=>`<div class="artifact"><p>${esc(r.title)} · ${esc(r.license)}</p><a href="${esc(r.source)}" target="_blank" rel="noopener">查看来源与授权</a> <button data-download-image="${i}">已核对授权 下载到本地</button></div>`).join('')}</section><section class="panel"><h2>按真实数据重绘图表</h2><div class="fields"><label>图表标题<input id="chart-title"></label><label>类型<select id="chart-type"><option value="bar">柱形图</option><option value="line">折线图</option></select></label><label>标签（用逗号分隔）<input id="chart-labels"></label><label>数值（用逗号分隔）<input id="chart-values"></label></div><label>数据来源<input id="chart-source"></label><div class="actions"><button id="make-chart">生成图表</button></div></section></details>`}
 function readinessCard(report,open=false){

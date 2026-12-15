@@ -25,9 +25,23 @@ def public_file(store):
 
 def project_library(store, pid):
     path = project_file(store, pid)
-    return read(path) if path.is_file() else {'schema': VERSION, 'samples': {}, 'reviews': [],
+    library = read(path) if path.is_file() else {'schema': VERSION, 'samples': {}, 'reviews': [],
                                              'corrections': {}, 'patterns_used': {}, 'closure': None,
                                              'approved_skin': None}
+    library.setdefault('manual_promotions', [])
+    library.setdefault('allow_novel', True)
+    library.setdefault('approved_patterns', {})
+    used = library.setdefault('patterns_used', {})
+    prefs = library.setdefault('skeleton_preferences', {})
+    for key in list(used):
+        if prefs.setdefault(key, 'preferred') != 'preferred':
+            used.pop(key)
+    for key, status in prefs.items():
+        if status == 'preferred' and key not in used:
+            item = library['approved_patterns'].get(key) or public_library(store)['skeletons'].get(key)
+            if item:
+                used[key] = item['version']
+    return library
 
 
 def public_library(store):
@@ -281,7 +295,121 @@ def imported_sample_pair(store, pid, project=None):
     return result
 
 
-def overview(store, pid):
+_TIERS = {'preferred':'本项目主动加入优先', 'project_approved':'本项目已批准版式',
+          'public_approved':'公共骨架库匹配候选'}
+
+
+def skeleton_candidates(library, public, *, mode=None, content_type=None):
+    local = library.get('approved_patterns', {})
+    prefs = {**dict.fromkeys(library.get('patterns_used', {}), 'preferred'),
+             **library.get('skeleton_preferences', {})}
+    candidates = []
+    for key, row in {**public['skeletons'], **local}.items():
+        if prefs.get(key) == 'excluded' or mode and row.get('mode') != mode:
+            continue
+        if content_type and row.get('content_type') != content_type:
+            continue
+        tier = ('preferred' if prefs.get(key)=='preferred' else
+                'project_approved' if key in local else 'public_approved')
+        candidates.append(dict(row, id=key, priority_tier=tier, recommend_reason=_TIERS[tier]))
+    candidates.sort(key=lambda r: (list(_TIERS).index(r['priority_tier']), -r.get('sample_count',0),
+                                   -r.get('frame_count',0), r['id']))
+    return dict(candidates=candidates, preferred_ids=[r['id'] for r in candidates if r['priority_tier']=='preferred'],
+                excluded_ids=sorted(k for k,v in prefs.items() if v=='excluded'),
+                allow_novel=library.get('allow_novel', True))
+
+
+def select_skeleton_candidates(store, project, *, mode=None, content_type=None):
+    with store.lock:
+        return skeleton_candidates(project_library(store, project['id']), public_library(store),
+                                   mode=mode, content_type=content_type)
+
+
+def set_skeleton_policy(store, pid, *, skeleton_id=None, status=None, version=None, allow_novel=None):
+    with store.lock:
+        require_active_project(store.load(pid))
+        library = project_library(store,pid)
+        if allow_novel is not None:
+            if type(allow_novel) is not bool:
+                raise ValueError('允许新创须为布尔值')
+            library['allow_novel'] = allow_novel
+        if skeleton_id is not None or status is not None or allow_novel is None:
+            if status not in ('preferred','default','excluded'):
+                raise ValueError('骨架策略无效')
+            row = library['approved_patterns'].get(skeleton_id) or public_library(store)['skeletons'].get(skeleton_id)
+            if not row or version is not None and version != row['version']:
+                raise ValueError('骨架版本已变化，请刷新后选择')
+            preferences = library['skeleton_preferences']
+            if status == 'default':
+                preferences.pop(skeleton_id, None)
+            else:
+                preferences[skeleton_id] = status
+            if status == 'preferred':
+                library['patterns_used'][skeleton_id] = row['version']
+            else:
+                library['patterns_used'].pop(skeleton_id, None)
+        write(project_file(store,pid),library)
+        return {k:library[k] for k in ('patterns_used','skeleton_preferences','allow_novel')}
+
+
+def promote_manual_rule(store, pid, *, lesson_id, scene_id, scope, category='', summary='', note='',
+                        preview=False, confirmed=False, expected_revision=None):
+    from production_store import scene_signature, uid
+    if scope not in ('scene','lesson','project','public_proposal','ignore'):
+        raise ValueError('推广范围无效')
+    with store.lock:
+        project = store.load(pid)
+        require_active_project(project)
+        if expected_revision is not None and expected_revision != project['revision']:
+            raise ValueError('项目已有新修改，请重新预览')
+        lesson = store.lesson(project, lesson_id)
+        source = next((s for s in lesson['scenes'] if s['id']==scene_id), None)
+        if not source:
+            raise ValueError('来源画面不存在')
+        lessons = (project['lessons'] if scope=='project' else
+                   [lesson] if scope in ('lesson','scene') else [])
+        targets = [dict(lesson_id=l['id'], scene_id=s['id']) for l in lessons for s in l['scenes']
+                   if scope!='scene' or s['id']==scene_id]
+        result = dict(scope=scope, affected_lessons=[dict(lesson_id=l['id'], name=l['name']) for l in lessons],
+                      affected_scenes=targets, summary=summary, requires_confirmation=scope in ('lesson','project','public_proposal'),
+                      revision=project['revision'])
+        if preview is True:
+            return result
+        if result['requires_confirmation'] and confirmed is not True:
+            raise ValueError('请先确认推广范围')
+        if type(expected_revision) is not int:
+            raise ValueError('请核对来源项目版本')
+        library = project_library(store,pid)
+        record = dict(result, id=uid(), project_id=pid, lesson_id=lesson_id, scene_id=scene_id,
+                      source_signature=scene_signature(source), source_revision=project['revision'],
+                      input_version=lesson['input_version'],
+                      style_version=project['style_version'], category=category, note=note, at=now(),
+                      status='pending_review' if scope=='public_proposal' else 'ignored' if scope=='ignore' else 'recorded')
+        library['manual_promotions'].append(record)
+        write(project_file(store,pid), library)
+        return record
+
+
+def actual_usage(project):
+    counts = Counter()
+    total = novel = 0
+    for lesson in project['lessons']:
+        for scene in lesson.get('scenes', []):
+            total += 1
+            plan = scene['plan']
+            audit = plan.get('storyboard_p1') or {}
+            row = audit.get('planning') or audit
+            decision = plan.get('skeleton_decision') or row.get('skeleton_decision') or {}
+            key = decision.get('selected_id') or row.get('skeleton_id') or plan.get('skeleton_id')
+            if key:
+                counts[key] += 1
+            elif decision.get('selected_source') == 'novel' or row.get('is_new_pattern') or plan.get('is_new_pattern'):
+                novel += 1
+    return dict(approved_scene_count=sum(counts.values()), novel_scene_count=novel,
+                total_scenes=total, by_skeleton=dict(counts))
+
+
+def overview(store, pid, project_data=None):
     with store.lock:
         project = project_library(store,pid)
         public = public_library(store)
@@ -293,7 +421,15 @@ def overview(store, pid):
         if closure:
             shared += [_relation(row,approved) for row in closure['candidates']]
         skin = _skin(list(project['samples'].values()))
+        prefs = project['skeleton_preferences']
+        usage = actual_usage(project_data or store.load(pid))
         output = {
+            'approved_patterns': list(project['approved_patterns'].values()),
+            'skeleton_preferences':prefs, 'allow_novel':project['allow_novel'],
+            'preferred_count':list(prefs.values()).count('preferred'),
+            'excluded_count':list(prefs.values()).count('excluded'),
+            'actual_usage':usage, 'used_count':len(usage['by_skeleton']),
+            'manual_promotions':project['manual_promotions'],
             'samples':[{k:v for k,v in sample.items() if k not in ('observations','style_evidence')}
                        for sample in project['samples'].values()],
             'project_candidates': list(_reviewed(project_rows,project['corrections'],project['reviews']).values()),
@@ -407,9 +543,7 @@ def use(store, pid, key, version):
         public = public_library(store)['skeletons'].get(key)
         if not public or public['version']!=version:
             raise ValueError('公共骨架版本已变化，请刷新后选择')
-        project = project_library(store,pid)
-        project['patterns_used'][key] = version
-        write(project_file(store,pid),project)
+        set_skeleton_policy(store, pid, skeleton_id=key, status='preferred', version=version)
         return {'skeleton':public}
 
 

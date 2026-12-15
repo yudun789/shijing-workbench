@@ -238,6 +238,12 @@ function templateName(row){
 }
 
 const candidateHelp='<p class="muted">「通过」把认可的版式收入可用骨架库，供后续排版参考。「修正」适合版式可用、适用或例外说明不准的情况，改完说明后保留。「否决」需填写原因，排除后不再推荐。</p>';
+function skeletonPolicyButtons(row,library){
+ const status=library.skeleton_preferences?.[row.id]||(library.patterns_used?.[row.id]?'preferred':'default');
+ const button=(value,label)=>`<button type="button" data-skeleton="${esc(row.id)}" data-status="${value}" data-version="${row.version}">${label}</button>`;
+ return `<div class="actions">${status==='preferred'?button('default','取消优先'):button('preferred','加入优先')}
+ ${status==='excluded'?button('default','取消排除'):button('excluded','本项目排除')}</div>`;
+}
 function templateCard(row, scope){
  const status = {pending:'待审', approve:'已通过', reject:'已否决'};
  const relation = {duplicate:'已有骨架，可合并新证据', variant:'版式变体', new:'新候选'};
@@ -264,8 +270,7 @@ function templateCard(row, scope){
   ${row.status==='pending'?`${candidateHelp}<div class="actions">${[['approve','通过'],['correct','修正'],['reject','否决']].map(
   ([decision,label])=>`<button type="button" data-template-review="${esc(row.id)}" data-token="${esc(row.token)}"
    data-scope="${scope}" data-decision="${decision}">${label}</button>`).join('')}</div>`:''}
-  ${scope==='approved'?`<button type="button" data-template-use="${esc(row.id)}" data-version="${row.version}">
-   ${project().template_library.patterns_used[row.id]?'重新选择此骨架':'加入本项目'}</button>`:''}
+  ${scope==='approved'?skeletonPolicyButtons(row,project().template_library):''}
  </article>`;
 }
 
@@ -394,11 +399,18 @@ function templateLibraryMarkup(){
   <section><h2>项目候选</h2><p>从本项目样片提取的版式，仅供本项目使用。待审 ${library.project_candidates.filter(r=>r.status==='pending').length} 项。</p>${candidateHelp}${library.project_candidates.map(row=>templateCard(row,'project')).join('')||'<p>暂无候选</p>'}</section>
   <section><h2>公共候选</h2>
    <p>从已交付课节中挑选可跨项目复用的版式。待审 ${library.public_candidates.filter(r=>r.status==='pending').length} 项，需要补充时再提炼。</p>${candidateHelp}
+   ${(library.manual_promotions||[]).filter(r=>r.status==='pending_review').map(r=>
+    `<p>人工提议 · 待审核 · ${esc(r.summary)}（修订 ${esc(r.revision)} · 来源幕 ${esc(r.scene_id)}）</p>`).join('')}
    <button type="button" id="template-close">提炼已交付课节</button>
    ${library.closure?`<p>结项候选来自 ${library.closure.length} 个已批准交付。</p>`:''}
    ${library.public_candidates.map(row=>templateCard(row,'public')).join('')||'<p>暂无候选</p>'}
   </section>
-  <section><h2>已批准公共骨架</h2><p>已有 ${library.approved.length} 个通用版式。点击「加入本项目」后，本项目排版会优先参考该版式，不改动字体和配色。</p>${library.approved.map(row=>templateCard(row,'approved')).join('')||'<p>暂无批准版本</p>'}</section>
+  <section><h2>骨架选用策略</h2><p>排版时优先参考主动加入的骨架，不改动字体和配色。排除的骨架不会进入本项目候选。</p>
+   <p>主动加入优先 ${library.preferred_count||0} 个 · 本项目排除 ${library.excluded_count||0} 个</p>
+   <p>当前项目实际使用 · 已批准骨架 ${library.actual_usage?.approved_scene_count||0} 幕 / 新创 ${library.actual_usage?.novel_scene_count||0} 幕</p>
+   <label class="checkline"><input type="checkbox" id="allow-novel" ${library.allow_novel!==false?'checked':''}>允许 AI 新创版式</label>
+   <h3>本项目已批准版式</h3>${(library.approved_patterns||[]).map(row=>templateCard(row,'approved')).join('')||'<p>暂无批准版本</p>'}
+   <h3>已批准公共骨架</h3>${library.approved.map(row=>templateCard(row,'approved')).join('')||'<p>暂无批准版本</p>'}</section>
  </details>`;
 }
 
@@ -443,8 +455,10 @@ function wireTemplateLibrary(){
   }
   await act('template_review',options);
  };
- for(const button of panel.querySelectorAll('[data-template-use]'))button.onclick = () => act(
-  'template_use',{skeleton_id:button.dataset.templateUse,version:+button.dataset.version});
+ for(const button of panel.querySelectorAll('[data-skeleton]'))button.onclick=()=>act('template_skeleton_policy',
+  {skeleton_id:button.dataset.skeleton,status:button.dataset.status,version:+button.dataset.version});
+ const novel=panel.querySelector('#allow-novel');
+ if(novel)novel.onchange=async()=>{if(!await act('template_skeleton_policy',{allow_novel:novel.checked}))novel.checked=!novel.checked};
 }
 
 const templateBaseRules = projectRules;

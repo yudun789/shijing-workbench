@@ -6,7 +6,9 @@ from pathlib import Path
 from core import ROOT,within
 from decision_engine import digest,render_plan_svg
 from decision_service import write_json
-from production_store import (ProjectStore,uid,now,scene_signature,current_design_signature,validate_budget,BudgetPause,
+from production_delivery_index import (DeliveryStore, KINDS, load_index, sync_project_deliveries,
+    merged_lesson_deliveries, indexed_media_paths, delivery_keys)
+from production_store import (uid,now,scene_signature,current_design_signature,validate_budget,BudgetPause,
     PROJECT_MANAGEMENT_ACTIONS,project_status,require_active_project)
 from production_media import fingerprint
 from production_quota import check_codex_quota, quota_thresholds, QuotaGuardPaused
@@ -144,7 +146,7 @@ class ProductionService:
         self.workbench=workbench;self.decisions=decisions;self.semantics=semantics
         if directory is None and hasattr(workbench,'data'):
             directory=workbench.data/'制作项目_v1'
-        self.store=ProjectStore(directory)
+        self.store=DeliveryStore(directory)
         self.design_skill_runtime=True
         self.jobdir=self.store.directory/'jobs';self.jobdir.mkdir(exist_ok=True);self.worker=None;self.running_job=None;self.lock=threading.RLock()
         self.cut_preview_lock=threading.Lock()
@@ -289,11 +291,20 @@ class ProductionService:
             for lesson in d['lessons']:
                 lesson['readiness_preflight'] = lesson_readiness_preflight(
                     d, lesson, self.store, quota_snapshot=quota, encoder_status=encoder, disk_free_gb=free)
+            index = load_index(self.store, pid)
+            for lesson in d['lessons']:
+                history = merged_lesson_deliveries(self.store, d, lesson, index=index)
+                lesson['artifacts'] = [a for a in lesson['artifacts'] if a['kind'] not in KINDS] + history
+                if history and not lesson['workflow']['steps']['output']['open']:
+                    lesson['workflow']['steps']['output'].update(open=True, status='历史交付可下载',
+                        action=dict(kind='goto',value='output',label='查看历史交付'))
+            active = {l['id'] for l in d['lessons']}
+            d['retained_deliveries'] = [r for r in index['entries'] if r['lesson_id'] not in active]
             add_urls(d)
             if measured:d['typography_measurement']=measured
             d['sample_rules_review']=sample_review
             from production_template_library import overview as template_overview
-            d['template_library']=template_overview(self.store,pid)
+            d['template_library']=template_overview(self.store,pid,d)
         from production_design_skills import status as skill_status
         from production_ai_providers import presets
         from production_ai import signature as ai_signature
@@ -307,8 +318,11 @@ class ProductionService:
                     for artifact in lesson.get('artifacts',[]):
                         if artifact['kind']=='premiere_project':
                             artifact['movie_available']=Path((artifact.get('movie') or {}).get('path') or '').is_file()
+        board = self._board(d, jobs) if d else []
+        if d:
+            d['multilesson_board'] = board
         from production_activity import collect
-        return {'projects':self.store.list(include_inactive=True),'project':d,'jobs':jobs,
+        return {'projects':self.store.list(include_inactive=True),'project':d,'jobs':jobs,'multilesson_board':board,
                 'memory_sync':self.store.memory_sync_status(pid),
                 'session_tasks':collect(d) if d else [],'local_only_media':True,'version':'2.2-agent-layers',
                 'workflow_policy':__import__('production_agent_policy').public_policy(),
@@ -316,6 +330,104 @@ class ProductionService:
                 'design_skills':skill_status(),'ai_provider_presets':presets(),
                 'production_ai_signature':ai_signature(d) if d else None,'online_ai_revision':config['revision'],
                 'agent_settings':routes,'codex_quota':quota,'quota_guard':quota.get('thresholds')}
+    @staticmethod
+    def _board(project, jobs):
+        labels = dict(materials='素材准备', cuts='剪辑与文稿', design='待审核', design_review='待审核',
+                      confirm_design='待整课确认', premiere='Premiere 制作', completed='成片已发布')
+        rows = []
+        for lesson in project['lessons']:
+            lid, stage = lesson['id'], lesson['stage']
+            check = lesson['readiness_preflight']
+            pending = [item for g in check['groups'] for item in g['items'] if item['status'] != 'ready']
+            active = next((j for j in jobs if j.get('lesson_id')==lid and
+                           j['status'] in {'queued','running','cancelling','waiting_resource'}), None)
+            steps = lesson['workflow']['steps']
+            target = next((key for key in ('output','design','cuts') if steps[key].get('open')), 'materials')
+            action = steps[target].get('action') or {}
+            rows.append(dict(lesson_id=lid, name=lesson['name'], stage=stage, stage_label=labels.get(stage, stage),
+                             preflight_status=check['overall_status'], preflight_counts=check['counts'],
+                             pending_items=pending, next_action=dict(tab=target, **action),
+                             delivery_count=sum(a['kind'] in KINDS for a in lesson['artifacts']),
+                             active_job={k:active.get(k) for k in ('id','kind','status','message')} if active else None))
+        return rows
+
+    def _isolated_batch(self, pid, request):
+        project = self.store.load(pid)
+        kind, options = request.get('kind'), request.get('options') or {}
+        if kind not in {'design','sample','full','export','documents','inspect','premiere_produce'}:
+            raise ValueError('不支持本类批量任务')
+        lessons = {l['id']:l for l in project['lessons']}
+        ids = request.get('lesson_ids', list(lessons))
+        if not isinstance(ids,list) or not ids or not all(isinstance(i,str) for i in ids):
+            raise ValueError('请选择要处理的课节')
+        queued, skipped = [], []
+        for lid in dict.fromkeys(ids):
+            lesson = lessons.get(lid)
+            try:
+                if not lesson:
+                    raise ValueError('课节不存在')
+                if self.has_active_job(pid,lid):
+                    raise ValueError('本课已有活动任务')
+                task_kind, task_options = kind, dict(options)
+                if kind == 'design' and __import__('production_agent_policy').active(project):
+                    from production_layered_design import basis
+                    from production_storyboard_job import check_request
+                    task_kind = 'storyboard'
+                    task_options.update(basis=basis(project,lesson))
+                    check_request(project,lesson,task_options,store=self.store)
+                elif kind == 'design':
+                    from production_preflight import require_design
+                    require_design(project, lesson)
+                elif kind in {'sample','full','export','premiere_produce'}:
+                    self.check_gate(project, lesson, kind, options)
+                else:
+                    assets = lesson.get('assets', {})
+                    roles = ('script','ppt') if kind=='documents' else ('main_video','side_video','audio')
+                    files = [assets[k]['path'] for k in roles if assets.get(k)]
+                    if not files or not all(Path(file).is_file() for file in files):
+                        raise ValueError('缺少已登记文稿或 PPT' if kind=='documents' else '缺少可检查的本课音视频素材')
+                queued.append(self.queue(pid,lid,task_kind,task_options))
+            except Exception as exc:
+                reason = str(exc) or type(exc).__name__
+                status = 'needs_confirm' if any(k in reason for k in ('确认','审核','批准','通过')) else 'blocked'
+                skipped.append(dict(lesson_id=lid, lesson_name=(lesson or {}).get('name',lid), reason=reason, status=status))
+        return dict(kind=kind, queued=queued, skipped=skipped)
+
+    def _restore(self, pid, revision, preview, expected):
+        current = self.store.load(pid)
+        if expected is not None and current['revision'] != expected:
+            raise ValueError('项目已有新修改，请重新预览')
+        file = self.store.folder(pid)/'versions'/f'{revision:06d}.json'
+        if not file.is_file():
+            raise ValueError('项目版本不存在')
+        old = read_json(file)
+        if old['id'] != pid or old['revision'] != revision:
+            raise ValueError('版本不属于本项目')
+        before = {l['id']:l for l in current['lessons']}
+        after = {l['id']:l for l in old['lessons']}
+        locked = [dict(lesson_id=l['id'], name=l['name'], scene_id=s['id'])
+                  for l in before.values() for s in l['scenes'] if s.get('locked')]
+        if preview:
+            affected = []
+            for lid in dict.fromkeys([*before,*after]):
+                a, b = before.get(lid, {}), after.get(lid, {})
+                if a != b or current['style_version'] != old['style_version']:
+                    affected.append(dict(lesson_id=lid, name=a.get('name') or b['name'], target_name=b.get('name'),
+                                         change='removed' if not b else 'restored' if not a else 'modified',
+                                         current_revision=current['revision'], target_revision=revision,
+                                         current_input_version=a.get('input_version'), target_input_version=b.get('input_version')))
+            target = delivery_keys(old)
+            preserved = [{k:r[k] for k in ('lesson_id','artifact_id','lesson_name_at_delivery','kind','version','download_basename')}
+                         for r in load_index(self.store,pid)['entries'] if (r['lesson_id'],r['artifact_id']) not in target]
+            return dict(current_revision=current['revision'], target_revision=revision, locked_scenes=locked,
+                        affected_lessons=affected, preserved_deliveries=preserved)
+        if locked:
+            raise ValueError('恢复版本影响已锁定画面，请先解锁')
+        sync_project_deliveries(self.store, current)
+        for key in ('calls','providers','events','budget','production_ai'):
+            old[key] = current.get(key,{})
+        return self.store.save(old,'restore_version_'+str(revision),current['revision'])
+
     def media(self,pid,key):
         d=self.store.load(pid);paths=dict(d.get('resources',{}))
         def collect(obj):
@@ -326,6 +438,8 @@ class ProductionService:
             elif isinstance(obj,list):
                 for v in obj:collect(v)
         collect(d)
+        if key not in paths:
+            paths.update({digest(v)[:16]:v for v in indexed_media_paths(self.store,pid)})
         if key not in paths:
             from production_layered_design import packaging_images
             for lesson in d['lessons']:
@@ -521,7 +635,8 @@ class ProductionService:
                 from production_premiere_layers import resolve_project_fps
                 target_fps=resolve_project_fps(d,explicit_fps=options['fps'],require_confirmed=True,
                                                explicit_confirmed=options.get('fps_confirmed'))
-                version=next_offline_version(d,lesson,self.store.folder(pid)/'work',self.jobs())
+                delivered = merged_lesson_deliveries(self.store, d, lesson)
+                version=next_offline_version(d,dict(lesson,artifacts=delivered),self.store.folder(pid)/'work',self.jobs())
                 if options.get('target_version',version)!=version:
                     raise ValueError('工程版本已变化，请重新确认本次交付')
                 options={'fps':target_fps,'fps_confirmed':True,'target_version':version}
@@ -902,6 +1017,14 @@ class ProductionService:
                     raise ValueError('动画预览含待确认事项，不能批准')
                 return self.store.mutate(pid,action,lambda current:
                     self.store.lesson(current,lid).update(animation_plan=plan),p['expected_revision'])
+        if action == 'template_skeleton_policy':
+            from production_template_library import set_skeleton_policy
+            return set_skeleton_policy(self.store, pid, skeleton_id=p.get('skeleton_id'),
+                                       status=p.get('status'), version=p.get('version'), allow_novel=p.get('allow_novel'))
+        if action == 'promote_manual_rule':
+            from production_template_library import promote_manual_rule
+            return promote_manual_rule(self.store, pid, **{k:p[k] for k in (
+                'lesson_id','scene_id','scope','category','summary','note','preview','confirmed','expected_revision') if k in p})
         if action in {'template_review','template_use','template_prepare_closure','template_approve_skin'}:
             from production_template_library import approve_skin, prepare_closure, review, use
             if action=='template_review':return review(self.store,pid,p)
@@ -1054,14 +1177,11 @@ class ProductionService:
                     except OSError:
                         return {'id':d['id'],'revision':d['revision'],'status':'archived','summary_pending':True}
                 return {'id':d['id'],'revision':d['revision'],'status':project_status(d)}
-        if action=='restore_version':
-            current=self.store.load(pid)
-            if any(s.get('locked') for l in current['lessons'] for s in l['scenes']):raise ValueError('恢复版本影响已锁定画面，请先解锁')
-            revision=int(p['revision']);file=self.store.folder(pid)/'versions'/f'{revision:06d}.json'
-            old=json.loads(file.read_text(encoding='utf-8'))
-            if old['id']!=pid:raise ValueError('版本不属于本项目')
-            old['calls']=current['calls'];old['providers']=current['providers'];old['events']=current['events'];old['budget']=current['budget'];old['production_ai']=current.get('production_ai',{})
-            return self.store.save(old,'restore_version_'+str(revision),current['revision'])
+        if action in {'preview_restore_version', 'restore_version'}:
+            if not str(p.get('revision','')).isdecimal():
+                raise ValueError('请输入有效项目版本号')
+            with self.store.lock:
+                return self._restore(pid, int(p['revision']), action=='preview_restore_version', p.get('expected_revision'))
         if action=='import_existing':
             raise ValueError('历史素材接入入口已退役，请在当前项目登记本次提供的素材')
         if action=='add_lesson':return self.store.add_lesson(pid,p['name'])
@@ -1071,6 +1191,8 @@ class ProductionService:
                     raise ValueError('这节课还有活动任务，请先在制作队列取消任务并等待退出')
                 result=self.store.manage_lesson(pid,lid,action,p.get('expected_revision'),p.get('name'))
                 return {'lesson_id':lid,'revision':result['revision']}
+        if action=='batch' and p.get('isolate_lessons') is True:
+            return self._isolated_batch(pid, p)
         if action=='batch':
             d=self.store.load(pid);kind=p.get('kind')
             if kind not in {'design','sample','full','export','documents','inspect'}:raise ValueError('不支持本类批量任务')
