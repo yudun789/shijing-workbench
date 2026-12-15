@@ -30,7 +30,7 @@
     }
   }
 
-  open.addEventListener('click', async () => {
+  async function openSettings() {
     dialog.showModal();
     save.disabled = true;
     revision = null;
@@ -42,6 +42,10 @@
     } catch (error) {
       status.textContent = error.message;
     }
+  }
+  open.addEventListener('click', openSettings);
+  document.addEventListener('click', event => {
+    if (event.target.closest('[data-open-agent-settings]')) return openSettings();
   });
   form.querySelector('[data-close-agent-settings]').addEventListener('click', () => dialog.close());
 
@@ -66,7 +70,10 @@
     try {
       const saved=await request({routes, image_generation, expected_revision: revision});
       display(saved);
-      if(state){state.agent_settings=saved;render()}
+      if (typeof state !== 'undefined' && state) {
+        state.agent_settings = saved;
+        render();
+      }
       status.textContent = '已保存。后续 Agent 调用使用新配置。';
     } catch (error) {
       status.textContent = error.message;

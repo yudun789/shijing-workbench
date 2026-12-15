@@ -19,6 +19,12 @@ function agentRouteLabel(kind){
  if(!route?.backend||!route?.model)return kind==='analysis'?'分析 Agent':'设计 Agent';
  return `${route.backend==='antigravity'?'Antigravity':route.backend==='codex'?'Codex':route.backend}（${route.model}）`;
 }
+function agentRouteSummary(kind){
+ const settings=state?.agent_settings;
+ const route=kind==='image_generation'?settings?.image_generation:settings?.routes?.[kind];
+ if(!route?.backend||!route.model||!route.reasoning_effort)return '未配置';
+ return [route.backend,route.model,route.reasoning_effort].join(' · ');
+}
 function storyboardSkinReady(){
  const skin=project()?.template_library?.approved_skin;
  if(!skin||!['写实为主','统一插画','以现有课件或实拍为主'].includes(skin.image_style))return false;
@@ -458,19 +464,46 @@ function wireStoragePanel(){
    const groups={rebuildable_cache:'可重建缓存',orphan_temp:'孤立临时项',protected_delivery:'受保护的交付与项目资料'};
    const section=([key,label])=>{
     const rows=items.filter(row=>row.category===key);
-    return `<details><summary>${label} · ${storageSize(categories[key].bytes)}（${rows.length} 项）</summary>
+    return `<details data-storage-group="${esc(key)}"><summary>${label} · ${storageSize(categories[key].bytes)}（${rows.length} 项）</summary>
      <div style="max-height:20rem;overflow:auto;overflow-wrap:anywhere">${rows.map(row=>{
       const text=`${esc(row.rel_path)} · ${storageSize(row.bytes)}<br><small>${esc(row.reason)} ${esc(row.referenced_by.join('、'))}</small>`;
-      return row.cleanable&&!has_active_jobs?`<label class="checkline"><input type="checkbox" value="${esc(row.id)}"><span>${text}</span></label>`:`<p>${text}</p>`;
+      return key!=='protected_delivery'&&row.cleanable&&!has_active_jobs?`<label class="checkline"><input type="checkbox" data-storage-category="${esc(key)}" value="${esc(row.id)}"><span>${text}</span></label>`:`<p>${text}</p>`;
      }).join('')}</div></details>`;
    };
    output.innerHTML=(has_active_jobs?'<p class="notice">项目有活动任务，请在任务结束后重新扫描。</p>':'')+
     report.warnings.map(w=>`<p class="issues">${esc(w)}</p>`).join('')+
     Object.entries(groups).map(section).join('')+
-    '<div class="actions"><button type="button" id="clean-storage" disabled>清理所选项</button></div>';
-   const clean=$('clean-storage');
+    `<div class="actions">
+     <button type="button" id="select-rebuildable-cache" disabled>一键全选可重建缓存</button>
+     <button type="button" id="clear-storage-selection" disabled>取消全选</button>
+     <button type="button" id="clean-storage" disabled>清理所选项</button>
+    </div><p id="storage-selection" role="status"></p>`;
+   const clean=$('clean-storage'),selectCache=$('select-rebuildable-cache'),clear=$('clear-storage-selection');
+   const summary=$('storage-selection');
    const selected=()=>Array.from(output.querySelectorAll('input:checked'),box=>box.value);
-   output.onchange=()=>{clean.disabled=has_active_jobs||!selected().length};
+   const updateSelection=()=>{
+    const count=selected().length;
+    clean.disabled=has_active_jobs||!count;
+    if(clear)clear.disabled=!count;
+    if(summary)summary.textContent=`已勾选 ${count} 项。点击「清理所选项」并再次确认后才会删除。`;
+   };
+   output.onchange=updateSelection;
+   const clearSelection=()=>{
+    for(const box of output.querySelectorAll('input:checked'))box.checked=false;
+   };
+   if(selectCache){
+    const caches=output.querySelectorAll('input[type="checkbox"][data-storage-category="rebuildable_cache"]');
+    selectCache.disabled=has_active_jobs||!caches.length;
+    selectCache.onclick=()=>{
+     if(selectCache.disabled)return;
+     clearSelection();
+     for(const box of caches)box.checked=true;
+     output.querySelector('details[data-storage-group="rebuildable_cache"]').open=true;
+     updateSelection();
+    };
+   }
+   if(clear)clear.onclick=()=>{clearSelection();updateSelection()};
+   updateSelection();
    clean.onclick=async()=>{
     const item_ids=selected();
     const selectedIds=new Set(item_ids);

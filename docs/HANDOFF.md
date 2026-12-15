@@ -66,8 +66,9 @@ V2 任务书 §11 共 9 项，当前进度约 75%：
   - 批次 5A（`BUG-21, BUG-24, BUG-25` + §8，覆盖 `T18`）：新增 `production_delivery_index.py` 维护项目级只追加交付索引 `deliveries_index.json`、`preview_restore_version` 恢复前影响预览与 `current / newer_than_restored / historical` 状态标注，冻结交付下载文件名并净化 Windows 保留名（`CON/PRN/AUX/NUL/COM1-9/LPT1-9`）；`production_template_library.py` 与 `production_storyboard_p1.py` 拆分主动优先（`preferred`）/排除（`excluded`）/允许新创（`allow_novel`）与实际使用计数，规划期按策略筛选并逐幕记录 `skeleton_decision`；新增 `web/production_multilesson.js` 提供逐幕五态推广（含公共库只写 `pending_review`）、项目级「多课看板」与 `isolate_lessons=True` 按课隔离批量调度。
   - 批次 5B（§7.2 + 样片转场 1 秒变速学习方案 A）：新增 `web/production_cuts_workspace.js` 构建三栏同屏删剪工作台（句级口播/文稿差异/逐字校订 + 原片/粗剪循环对比 + 待删汇总 + 原始↔剪后双时间轴）与专业快捷键（`Space/J/K/L/←/→/I/O/Enter/Delete/Ctrl+Z/Ctrl+Enter`，输入焦点自动禁用）；`production_nle.py` 通用解析样片 `.prproj`（含相邻剃刀切分片段合并）学习 `stinger_pacing`（`confirmed=False` 默认保持原速不改时长），仅经人工确认且样片 SHA-256 匹配时预渲染带 Alpha 目标时长 `.mov` 并供 PR 顶轨与 `ApprovedTimeline['transition_overlays']` / 离线 MP4 1:1 消费。
   - 批次 5C（§10，覆盖 `T19`）：新增 `GET /api/production-summary` 轻量摘要接口与按版本号按需拉取轮询（24 课基准 `880 KB / 104.4 ms → 9.4 KB / 13.4 ms`，真实 8-4 `1.58 MB / 272.4 ms → 4.1 KB / 57.0 ms`）；新增 `production_storage.py` 只读扫描并交叉核对所有 `.prproj` / `deliveries_index.json` / 历史 `versions/*.json` 引用，严格隔离受保护交付与可重建缓存，fail-closed 且默认零删除、二次确认清理记入 `storage-cleanup.jsonl`；新增 `production_service_ops.py` 增量拆解 `production_service.py` 并保留全部既有符号兼容重导出。
-  - 在 8-4 只读隔离副本与真实样片工程完成 5A + 5B + 5C 全项实测（零 8-4 硬编码、生产库 SHA-256 零变动、8-4 不结项、离线 MP4 仍标 `offline_preview`），合并后同步运行目录供 Harris 按清单实机复核。
-- **全量测试**：796 项，795 通过，1 项按批准跳过（`test_reference_case_replay_is_calibration_not_accuracy_claim`，历史校准夹具已退役）。
+  - 在 8-4 只读隔离副本与真实样片工程完成 5A + 5B + 5C 全项实测（零 8-4 硬编码、生产库 SHA-256 零变动、8-4 不结项、离线 MP4 仍标 `offline_preview`），合并（`main` `7921882`）并同步运行目录后经 Harris 实机复核 5 项清单基本通过。
+  - **2026-12-15 阶段五实机复核 2 项收官修复**：① 保留 `#open-agent-settings` 并升级顶部显眼按钮「AI 模型 / Agent 设置」与弹窗标题「AI 模型与 Agent 后端设置」，在「队列与费用」升级「制作分工与 AI 模型」卡片展示三类任务（样片分析 / 设计审核 / 分镜配图）实时 `backend · model · reasoning_effort` 并内置直达配置按钮，保持改完即生效与 `agent_routing.provenance()` 11 字段 agent 维度留痕不变；② 存储治理面板新增「一键全选可重建缓存」与「取消全选」按钮（仅勾选 `rebuildable_cache`、自动展开分组核对、绝不勾选 `orphan_temp` 与无框受保护交付，保留默认零删除、二次确认与 `storage-cleanup.jsonl` 审计日志）。
+- **全量测试**：799 项，798 通过，1 项按批准跳过（`test_reference_case_replay_is_calibration_not_accuracy_claim`，历史校准夹具已退役）。
 - **6.6 V4**：按确认的 30 fps 离线生成，`课节-V4.prproj` SHA-256 `d8661918…`；三序列回读 30 fps；蒙版圆形/圆角/方形 4/8/4 点，声明与实长 121/233/121 字节一致，路径指纹与 V3 一致；Harris 已在 Premiere 人工核对通过（裁切、字体显示、媒体链接、有声导出）。
 
 **待办**：
@@ -88,7 +89,7 @@ V2 任务书 §11 共 9 项，当前进度约 75%：
 
 ## 5. 运行与测试命令
 
-- **全量测试**（工作台目录下）：`python -B -m unittest discover -s tests -v`（当前 796 项：795 通过，1 项跳过）。
+- **全量测试**（工作台目录下）：`python -B -m unittest discover -s tests -v`（当前 799 项：798 通过，1 项跳过）。
 - **离线生成**：本机后台生成 `.prproj`，不需要 Premiere 打开、不走 PPMCP。
 - **人工验收**：Harris 在 Premiere（26.0）里打开工程，核对媒体链接、插件/效果、轮廓与裁切、图层可编辑性，导出一段有声预览。
 - **每步规矩**：先交实施方案（范围、改动文件、数据结构、证据、自测计划）经 Harris 确认后再动手；交付报告 + 证据包后停下等审核；测试不许改断言凑绿；缺失就写缺失，标 `source: fallback`，不许写回观测或基线。

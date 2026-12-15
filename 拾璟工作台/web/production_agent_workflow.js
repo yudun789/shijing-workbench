@@ -282,7 +282,12 @@ queue=function(){
  holder.innerHTML=agentOriginalQueue();
  const jobs=holder.querySelector('#queue-jobs-panel');
  const sessions=holder.querySelector('#codex-sessions');
- return `<section class="panel"><h2>制作分工</h2><p>声音与粗剪由本地模型处理。项目样片由 ${esc(agentRouteLabel('analysis'))} 分析，设计与画面检查由 ${esc(agentRouteLabel('design'))} 完成。</p><p class="muted">Agent 失败会停止并保留进度。绿幕抠像、人物构图与成片在 Premiere 完成。</p></section>${sessions?.outerHTML??''}${jobs?.outerHTML||'<p>暂无制作任务</p>'}`;
+ return `<section class="panel"><h2>制作分工与 AI 模型</h2>
+  <p><strong>样片与公共视频分析</strong>　${esc(agentRouteSummary('analysis'))}</p>
+  <p><strong>设计稿与制作审核</strong>　${esc(agentRouteSummary('design'))}</p>
+  <p><strong>分镜配图生成</strong>　${esc(agentRouteSummary('image_generation'))}</p>
+  <button type="button" class="primary" data-open-agent-settings>配置 AI 模型 / 推理强度</button>
+  <p class="muted">声音与粗剪由本地模型处理。Agent 失败会停止并保留进度。绿幕抠像、人物构图与成片在 Premiere 完成。</p></section>${sessions?.outerHTML??''}${jobs?.outerHTML||'<p>暂无制作任务</p>'}`;
 };
 const agentOriginalNotice=productionAINotice;
 productionAINotice=function(){return agentWorkflow()?`<p class="notice">本项目使用 ${esc(agentRouteLabel('design'))} 规划分镜与排版，并对实际渲染图复核。设计完成后仍需查看画面质量。</p>`:agentOriginalNotice()};
