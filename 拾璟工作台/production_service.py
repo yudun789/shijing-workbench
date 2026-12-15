@@ -70,12 +70,17 @@ def update_cut_version(lesson):
     reset_sample(lesson)
 
 
-def apply_cut_batch(lesson,groups,duration,reason):
+def apply_cut_batch(lesson,groups,duration,reason,*,selection=None):
     from production_render import rounded_kept_spans
     before=copy.deepcopy(cut_snapshot(lesson))
     initial=rounded_kept_spans(duration,lesson['cuts'])
     batch_id=uid()
     counts=dict(added_count=0,enabled_count=0,duplicate_skipped_count=0,merged_count=0)
+    if selection is not None:
+        suggestions={c['id']:c for key in CUT_LISTS[1:] for c in lesson.get(key) or [] if not c.get('reviewed')}
+        if not isinstance(selection,list) or any(not isinstance(i,str) or i not in suggestions for i in selection):
+            raise ValueError('删剪建议已更新，请刷新后核对')
+        groups.extend([(suggestions[i]['start'],suggestions[i]['end'])] for i in dict.fromkeys(selection))
     pending=[c for key in CUT_LISTS[1:] for c in lesson.get(key) or [] if not c.get('reviewed')]
     for group in groups:
         outcomes=set()
@@ -110,6 +115,9 @@ def apply_cut_batch(lesson,groups,duration,reason):
         counts[outcome+'_count']+=1
     kept=rounded_kept_spans(duration,lesson['cuts'])
     if not kept:raise ValueError('删剪后没有可试听的内容')
+    if selection is not None:
+        for c in pending:
+            if c.get('source')!='manual' or c['id'] in selection:c['reviewed']=True
     changed=before!=cut_snapshot(lesson)
     if changed:
         update_cut_version(lesson)
@@ -197,6 +205,10 @@ class ProductionService:
         self.store.retry_pending_memory_sync(pid)
         d=self.store.load(pid) if pid else None
         if d and project_status(d)=='deleted':d=None
+        if d and d.get('stinger_pacing'):
+            from production_nle import pacing_matches_sample
+            if not pacing_matches_sample(d):
+                d['stinger_pacing'].update(confirmed=False,stale=True)
         quota = check_codex_quota(project=d, settings_dir=self.store.directory)
         config=self.store.online_ai_config()
         try:
@@ -1375,7 +1387,27 @@ class ProductionService:
                     for s in x['scenes']:s['approval']=None
                     if composition:x['composition']=None;x['source_srt']=None
                     if style:reset_sample(x)
-            if action=='workflow_start':
+            if action=='confirm_stinger_pacing':
+                from production_nle import learn_stinger_pacing,pacing_matches_sample
+                from production_background_variants import options
+                pacing=d.get('stinger_pacing')
+                if p.get('refresh') is True:
+                    sample=(d['shared'].get('sample_project') or {}).get('path')
+                    if not sample:raise ValueError('请先关联样片工程')
+                    path=self.store.owned_path(pid,sample)
+                    d['stinger_pacing']=learn_stinger_pacing(path,transition_assets=options(d,'transition'))
+                    d['stinger_pacing_analyzed']=str(path)
+                elif p.get('confirmed') is True:
+                    if (not pacing or not pacing_matches_sample(d) or pacing.get('stale')
+                            or p.get('sample_sha256',pacing['sample_sha256'])!=pacing['sample_sha256']):
+                        raise ValueError('样片已变化，请重新学习并确认转场节奏')
+                    pacing.update(confirmed=True,confirmed_at=now())
+                elif p.get('confirmed') is False:
+                    if pacing:
+                        pacing['confirmed']=False
+                        pacing.pop('confirmed_at',None)
+                else:raise ValueError('请选择重新学习、确认启用或恢复原速')
+            elif action=='workflow_start':
                 if type(p.get('expected_revision')) is not int:raise ValueError('请刷新课节后再继续')
                 if not l or not materials_ready(material_checklist(d,l)):raise ValueError('请先补齐当前课节的必选素材')
                 from production_pipeline import material_issues
@@ -1515,14 +1547,16 @@ class ProductionService:
                 l['av_offset']=offset
                 record_audio_confirmation(l)
                 l['input_version']+=1
-            elif action=='add_manual_cut':
+            elif action=='add_manual_cut' or (action=='cuts_confirm' and p.get('workspace_batch') is True):
                 if not l or not l['assets'].get('main_video'):raise ValueError('请先关联正机位原片')
                 if type(p.get('expected_revision')) is not int:raise ValueError('请刷新课节后再添加删剪')
                 from production_media import probe
                 main=self.store.owned_path(pid,l['assets']['main_video']['path'])
                 duration=probe(main)['duration']
                 ranges=p.get('ranges') if 'ranges' in p else [{'start':p.get('start'),'end':p.get('end')}]
-                if not isinstance(ranges,list) or not 1<=len(ranges)<=100 or any(not isinstance(r,dict) for r in ranges):
+                batch=action=='cuts_confirm'
+                minimum=0 if batch else 1
+                if not isinstance(ranges,list) or not minimum<=len(ranges)<=100 or any(not isinstance(r,dict) for r in ranges):
                     raise ValueError('请选择 1 至 100 段有效删剪区间')
                 for r in ranges:
                     start,end=r.get('start'),r.get('end')
@@ -1559,9 +1593,12 @@ class ProductionService:
                         groups.append([(start,end)])
                 else:raise ValueError('未知的删剪时间基准')
                 reason=('从粗剪视频标记' if p.get('preview_kind')=='video' else '从粗剪试听标记') if timebase=='rough' else '手动标记'
-                if p.get('apply_immediately') is True:
+                if batch or p.get('apply_immediately') is True:
+                    if batch and not isinstance(p.get('selected_suggestions',[]),list):
+                        raise ValueError('删剪建议已更新，请刷新后核对')
                     require_main_audio(l)
-                    apply_cut_batch(l,groups,duration,reason)
+                    apply_cut_batch(l,groups,duration,reason,selection=p.get('selected_suggestions',[]) if batch else None)
+                    if batch:l.update(cut_reviewed=True,rough_audio_required=True)
                 else:
                     rows=l.setdefault('manual_cut_suggestions',[])
                     known=[*rows,*l['cuts'],*(l.get('cut_candidates') or [])]
@@ -1938,6 +1975,10 @@ class ProductionService:
                             n=layout['image'];n.update(x=box['x']+(n['x']-old['x'])*sx,y=box['y']+(n['y']-old['y'])*sy,w=n['w']*sx,h=n['h']*sy)
                         layout['box']=box;s['plan']=typography_plan(s['plan'],d['typography'])
             else:raise ValueError('未支持的项目操作')
+            if action in ('asset','manage_asset') and d.get('stinger_pacing'):
+                from production_nle import pacing_matches_sample
+                if not pacing_matches_sample(d):
+                    d['stinger_pacing'].update(confirmed=False,stale=True)
         try:
             result=self.store.mutate(pid,action,mutate,p.get('expected_revision'))
         except ValueError as error:

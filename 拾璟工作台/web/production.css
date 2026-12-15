@@ -43,3 +43,54 @@
 #multilesson-board [data-readiness=ready] {color: #126455}
 .skeleton-decision {border-top: 1px solid #ccd6df; margin-top: 12px; overflow-wrap: anywhere}
 .skeleton-decision .actions {display: flex; flex-wrap: wrap; gap: 6px}
+
+/* Keep the waveform and both clocks in view while long transcripts scroll. */
+#cuts-workspace{min-width:0;padding:14px;font-variant-numeric:tabular-nums}
+#cuts-workspace [hidden]{display:none!important}
+#cuts-workspace .cut-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+#cuts-workspace :is(h2,h3){margin:0 auto 8px 0}
+.cut-columns{display:grid;grid-template-columns:minmax(185px,1fr) minmax(320px,2fr) minmax(235px,1.25fr);gap:12px}
+.cut-column{min-width:0;max-height:clamp(416px,62vh,760px);overflow:auto;overscroll-behavior:contain;padding:8px}
+.cut-column:not(.cut-monitor){background:#f5f8fc;border:1px solid #dce4ef;border-radius:10px}
+#cuts-workspace button{font-size:13px}
+#cuts-workspace button[aria-pressed=true]{background:#16489c;color:white;border-color:#16489c}
+#cuts-workspace .cut-line{display:block;width:100%;height:auto;white-space:normal;text-align:left;border:none;border-bottom:1px solid #dce4ef;border-radius:0;line-height:1.6;padding:9px 6px;overflow-wrap:anywhere}
+#cuts-workspace .cut-line:hover{background:#e4eefc}
+.cut-line time{color:#2455a5;margin-right:10px}
+.cut-summary{position:sticky;top:-8px;background:#f5f8fc;padding:8px 0;border-bottom:1px solid #dce4ef;z-index:3}
+.cut-summary output{display:block;font-size:14px;font-weight:600;line-height:1.7;margin-bottom:6px}
+.cut-summary details{max-height:100px;overflow:auto;font-weight:400}
+.cut-decisions .table-scroll{overflow:visible}
+#cut-review-list :is(table,tbody,td){display:block;min-width:0;width:auto;white-space:normal;padding:2px;border:none}
+#cut-review-list thead{display:none}
+#cut-review-list tr{display:grid;grid-template-columns:auto 1fr;align-items:center;padding:8px 0;border-bottom:1px solid #ced9e8}
+#cut-review-list td:nth-child(n+3){grid-column:1/-1}
+#cut-review-list td button{margin:3px}
+#cuts-workspace .cut-editor-preview{min-height:0}
+#cuts-workspace video,#cuts-workspace #cut-source-video{max-height:30vh;width:100%;margin:0;object-fit:contain;background:#111827}
+#cuts-workspace .cut-editor-main{gap:4px}
+#cuts-workspace .cut-mark-actions{padding:6px;gap:4px}
+#cuts-workspace .cut-monitor p{margin:4px 0}
+#cuts-workspace .rough-track-shell{--rough-track-height:62px}
+#cut-clock{display:block;text-align:center;font-weight:650;color:#174d96}
+.cut-pending{position:absolute;inset-block:0;background:#df313488;outline:1px solid #c5222d;pointer-events:none}
+.cut-projected-track{position:relative;height:28px;margin:5px 0;background:#d6e8e7;border-radius:4px;cursor:pointer;overflow:hidden}
+#cuts-workspace .cut-projected-track button{position:absolute;top:0;bottom:0;width:3px;min-width:0;padding:0;border:none;border-radius:0;background:#116963}
+.cut-projected-track button span{position:absolute;top:4px;left:5px;color:#174744;font-size:12px}
+#cut-projected-head{position:absolute;inset-block:0;width:2px;background:#12243f;pointer-events:none}
+@media(max-width:1060px){.cut-columns{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.cut-monitor{grid-column:1/-1;grid-row:1}.cut-column:not(.cut-monitor){max-height:300px}}
+@media(max-width:640px){.cut-columns{grid-template-columns:minmax(0,1fr)}}
+
+#cuts-workspace .cut-seek,#cuts-workspace .cut-seek label{display:flex;align-items:center;gap:6px;margin:3px 0}
+#cuts-workspace .cut-seek :is(button,input),#cuts-workspace .cut-toolbar button,#cuts-workspace .cut-mark-actions button{min-height:30px;padding:4px 8px}
+#cuts-workspace .cut-timeline{margin:4px 0;padding:4px 0}
+#cuts-workspace .cut-timeline p:empty{display:none}
+#cuts-workspace .cut-axis-label{margin:0 0 5px}
+#cuts-workspace .cut-dual{position:relative;padding-top:8px}
+#cuts-workspace .cut-dual .cut-timeline{display:grid;grid-template-columns:1fr auto;align-items:center;gap:2px 12px}
+#cuts-workspace .cut-dual .cut-seek{grid-column:2;grid-row:1;margin:0}
+#cuts-workspace .cut-dual .source-track,#cuts-workspace [data-cut-timeline-status=source]{grid-column:1/-1;margin:3px 10px}
+#cuts-workspace .cut-projected-track{margin:5px 10px}
+#cuts-workspace .cut-monitor .cut-editor-controls{flex-wrap:wrap}
+#cuts-workspace .cut-monitor .cut-editor-controls label{display:flex;align-items:center;gap:8px}
+@media(max-width:700px){#cuts-workspace .cut-dual .cut-timeline{display:block}}

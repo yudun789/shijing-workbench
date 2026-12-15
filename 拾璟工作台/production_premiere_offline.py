@@ -1142,6 +1142,10 @@ def produce_offline(service,project,lesson,work,progress,*,fps=None,fps_confirme
     animations=report['timeline_animations']
     transition_overlays=extract_transition_overlays(final_root,final_objects,timeline,target_fps)
     report['transition_overlays']=transition_overlays
+    applied=[dict(row['stinger_pacing'],start=row['start'],end=row['end'])
+             for track in timeline['video'] for row in track['clips'] if row.get('stinger_pacing')]
+    report['stinger_pacing']={'applied':bool(applied),'clips':applied,
+                              'confirmed':(project.get('stinger_pacing') or {}).get('confirmed') is True}
     preview=dict(timeline,transitions=transitions,animations=animations,layer_windows=report['layer_windows'],
                  transition_overlays=transition_overlays,
                  known_differences=summarize_known_differences(transitions,animations))

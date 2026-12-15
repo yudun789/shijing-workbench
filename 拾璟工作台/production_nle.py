@@ -80,7 +80,118 @@ def layered_art(service,project,scenes,work,progress):
     return assets
 
 
-def motion_packaging(service,project,layer,work,seconds,*,fps=30):
+def learn_stinger_pacing(sample_project_path, *, transition_assets=None):
+    """Read native clip links, keeping observations isolated by video track."""
+    import gzip, hashlib
+    from statistics import median
+    from xml.etree import ElementTree as ET
+    from production_premiere_layers import SECOND, index, ref
+
+    from pathlib import PureWindowsPath
+    import zlib
+
+    try:
+        raw=Path(sample_project_path).read_bytes()
+        root=ET.fromstring(gzip.decompress(raw))
+    except (OSError,EOFError,zlib.error,ET.ParseError) as exc:
+        raise ValueError('无法读取样片 Premiere 工程，请核对 .prproj 文件') from exc
+    objects=index(root)
+    def resolve(link):
+        if link is None:return None
+        return objects.get(ref(link),link)
+
+    def names(asset):
+        if isinstance(asset,dict):return [asset.get(k) for k in ('path','display_name','name')]
+        return [asset]
+    candidates={PureWindowsPath(name).name.casefold() for asset in transition_assets or []
+                for name in names(asset) if name}
+    def timebase(node,default):
+        value=node.findtext('.//Timebase') or node.findtext('.//FrameRate')
+        if not value or not value.isdigit() or not int(value):return default
+        return SECOND/int(value) if int(value)<1000 else int(value)
+
+    tracks={}
+    default_step=timebase(root,SECOND//30)
+    for sequence in root.iter('Sequence'):
+        for group in sequence.findall('TrackGroups/TrackGroup/Second'):
+            group=resolve(group)
+            if group.tag!='VideoTrackGroup':continue
+            step=timebase(group,timebase(sequence,SECOND//30))
+            for track in group.findall('.//Track'):
+                tracks[resolve(track)]=step
+    for track in root.iter():
+        if track.tag in ('VideoClipTrack','VideoTrack') and len(track):
+            tracks.setdefault(track,timebase(track,default_step))
+
+    def read_clip(node):
+        item=node.find('ClipTrackItem')
+        if item is None:item=node
+        if item.findtext('IsMuted')=='true' or item.findtext('TrackItem/Enabled')=='false':return
+        sub=resolve(item.find('SubClip'))
+        clip=resolve((sub if sub is not None else item).find('Clip'))
+        if clip is None:clip=node.find('.//Clip')
+        if clip is None:return
+        if clip.find('Clip') is not None:clip=clip.find('Clip')
+        source=resolve(clip.find('Source'))
+        media=resolve(source.find('.//Media')) if source is not None else None
+        path=(media.findtext('FilePath') if media is not None else None) or node.findtext('.//FilePath')
+        if not path or (candidates and PureWindowsPath(path).name.casefold() not in candidates):return
+        try:
+            a,b=int(item.findtext('TrackItem/Start','0')),int(item.findtext('TrackItem/End'))
+            i,o=int(clip.findtext('InPoint','0')),int(clip.findtext('OutPoint'))
+        except (ValueError,TypeError):return
+        if b>a and o>i:return (a,b,i,o,path,node.get('ObjectID') or node.get('ObjectUID'))
+
+    observations=[]
+    def observe(parts):
+        if not parts:return
+        path=parts[0][4]
+        tl=sum(b-a for a,b,*_ in parts)/SECOND
+        src=sum(o-i for _,_,i,o,*_ in parts)/SECOND
+        if src<=tl*1.01:return
+        if not candidates and (tl>6 or (src<=tl*1.05 and not any(
+                word in path.casefold() for word in ('转场','遮罩','过渡','stinger','transition')))):return
+        pre=(parts[0][1]-parts[0][0])/SECOND/tl if len(parts)==2 else .5
+        observations.append(dict(media_name=PureWindowsPath(path).name,clip_ids=[p[-1] for p in parts],
+                                 tl_sec=tl,src_sec=src,speed_ratio=src/tl,pre_cut_ratio=pre))
+
+    if not tracks:tracks[root]=default_step
+    for track,step in tracks.items():
+        nodes=dict.fromkeys(resolve(link) for link in track.iter() if link.tag in ('TrackItem','VideoClipTrackItem'))
+        rows=[read_clip(n) for n in nodes if n.tag=='VideoClipTrackItem']
+        parts=[]
+        for row in sorted(filter(None,rows),key=lambda r:r[0]):
+            if parts:
+                prev=parts[-1]
+                if (prev[4].casefold()!=row[4].casefold() or abs(row[0]-prev[1])>step
+                        or abs(row[2]-prev[3])>2*step):
+                    observe(parts)
+                    parts=[]
+            parts.append(row)
+        observe(parts)
+    if not observations:return None
+    def middle(key):return round(median(row[key] for row in observations),3)
+    return dict(source='sample_project',sample_path=str(sample_project_path),
+                sample_sha256=hashlib.sha256(raw).hexdigest(),media_name=observations[0]['media_name'],
+                observation_count=len(observations),source_duration_sec=middle('src_sec'),
+                target_duration_sec=middle('tl_sec'),speed_ratio=middle('speed_ratio'),
+                pre_cut_ratio=middle('pre_cut_ratio'),observations=observations,confirmed=False)
+
+
+def pacing_matches_sample(project):
+    from production_media import sha
+    pacing=project.get('stinger_pacing') or {}
+    path=((project.get('shared') or {}).get('sample_project') or {}).get('path')
+    if not pacing.get('sample_sha256'):return False
+    if not path:return not pacing.get('sample_path')
+    try:
+        return (pacing.get('sample_path',str(path))==str(path)
+                and pacing.get('sample_sha256')==sha(path))
+    except OSError:
+        return False
+
+
+def motion_packaging(service,project,layer,work,seconds,*,fps=30,speed_ratio=1.0,target_duration=None):
     from production_namebars import input_args
 
     motion=layer['moving_asset']
@@ -93,17 +204,24 @@ def motion_packaging(service,project,layer,work,seconds,*,fps=30):
         raise ValueError('动态包装缺少可用的视频轨')
     duration=float(info['duration'] if stream.get('duration') in (None,'N/A') else stream['duration'])
     frames=min(round(seconds*fps),max(1,int(duration*fps))) if motion['once'] else round(seconds*fps)
+    retime=speed_ratio>1.01 or target_duration is not None
+    if retime:
+        frames=max(1,min(round(seconds*fps),round((target_duration or duration/speed_ratio)*fps)))
+    effective_speed=duration/(frames/fps) if retime else 1.0
     if frames<=0:
         raise ValueError('动态包装时长过短')
     x,y,w,h=(layer[k] for k in ('x','y','w','h'))
     source_alpha=stream.get('pix_fmt') or ''
-    opaque=layer.get('opacity',1)==1 and (x,y,w,h)==(0,0,1920,1080) and not source_alpha.startswith(('yuva','gbrap','argb','rgba','bgra'))
-    key=digest([motion['fingerprint'],frames,x,y,w,h,layer.get('opacity',1),fps])[:16]
+    opaque=not retime and layer.get('opacity',1)==1 and (x,y,w,h)==(0,0,1920,1080) and not source_alpha.startswith(('yuva','gbrap','argb','rgba','bgra'))
+    key=digest([motion['fingerprint'],frames,x,y,w,h,layer.get('opacity',1),round(effective_speed,4),fps])[:16]
     output=work/('包装-'+key+('.mp4' if opaque else '.mov'))
     if not output.is_file():
         codec=['-c:v','libx264','-preset','fast','-crf','20','-pix_fmt','yuv420p'] if opaque else [
             '-c:v','prores_ks','-profile:v','4','-pix_fmt','yuva444p10le']
-        graph=(f'[1:v]fps={fps},format=rgba,scale={round(w)}:{round(h)}:force_original_aspect_ratio=decrease,'
+        pts=f'setpts=PTS/{effective_speed:.6f},' if retime else ''
+        # The fps filter can round the final timestamp down. Pad only to the frame limit.
+        pad='tpad=stop_mode=clone:stop=-1,' if retime else ''
+        graph=(f'[1:v]{pts}fps={fps},{pad}format=rgba,scale={round(w)}:{round(h)}:force_original_aspect_ratio=decrease,'
                f'colorchannelmixer=aa={layer.get("opacity",1)}[layer];[0:v][layer]overlay='
                f'x={x}+({w}-overlay_w)/2:y={y}+({h}-overlay_h)/2:shortest=1:format=auto[out]')
         canvas=f'color=black@0.0:size=1920x1080:rate={fps},format=rgba'
@@ -362,6 +480,9 @@ def production_transition_track(service,project,lesson,work,offset,media,clip,*,
         return any(name in candidate['display_name'] for name in names)
 
     scenes=sorted(lesson['scenes'],key=lambda s:s['plan']['scene']['start'])
+    pacing=project.get('stinger_pacing') or {}
+    use_pacing=(pacing.get('confirmed') is True and pacing.get('target_duration_sec',0)>0
+                and pacing.get('speed_ratio',1)>1.01 and pacing_matches_sample(project))
     pinned={row['scene_id']:row for row in lesson.get('premiere_transitions',[])}
     registered={}
     clips=[]
@@ -396,7 +517,8 @@ def production_transition_track(service,project,lesson,work,offset,media,clip,*,
         moving=motion(source)
         if moving:
             transform={'x':0,'y':0,'w':1920,'h':1080,'moving_asset':{'path':str(source),'fingerprint':stamp,'once':True}}
-            path,visible,alpha=motion_packaging(service,project,transform,work,available,fps=fps)
+            timing=dict(speed_ratio=pacing['speed_ratio'],target_duration=pacing['target_duration_sec']) if use_pacing else {}
+            path,visible,alpha=motion_packaging(service,project,transform,work,available,fps=fps,**timing)
         else:
             path,visible,alpha=source,min(.6,available),True
             # Package a 1920×1080 image so every transition imports with the same canvas geometry.
@@ -410,7 +532,14 @@ def production_transition_track(service,project,lesson,work,offset,media,clip,*,
                 canvas.save(path)
         if path not in registered:
             registered[path]=media(path,still=not moving,alpha=alpha)
-        row=clip(registered[path],'转场素材 · '+chosen['display_name'],offset+(at if manual else seam-visible/2),visible)
+        if moving and use_pacing:
+            at=seam-visible*pacing.get('pre_cut_ratio',.5)
+        elif not manual:
+            at=seam-visible/2
+        row=clip(registered[path],'转场素材 · '+chosen['display_name'],offset+at,visible)
+        if moving and use_pacing:
+            row['stinger_pacing']={**timing,'sample_sha256':pacing.get('sample_sha256'),
+                                   'pre_cut_ratio':pacing.get('pre_cut_ratio',.5),'frames':round(visible*fps)}
         clips.append({**row,'production_transition':True,'motion_asset':moving})
     return {'name':'出片转场素材','enabled':True,'clips':clips} if clips else None
 
