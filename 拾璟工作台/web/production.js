@@ -109,6 +109,12 @@ async function act(action,extra={},reportError=null,onCommitted=null){
 }
 async function ask(title,value=''){const d=$('text-dialog');$('dialog-title').textContent=title;$('dialog-value').value=value;d.returnValue='';d.showModal();return new Promise(resolve=>d.addEventListener('close',()=>resolve(d.returnValue==='ok'?$('dialog-value').value:null),{once:true}))}
 function projectState(id){return api('/api/production-state'+(id?'?project='+encodeURIComponent(id):''))}
+function projectSummary(id,lessonId){
+ const params=new URLSearchParams();
+ if(id)params.set('project',id);
+ if(lessonId)params.set('lesson',lessonId);
+ return api('/api/production-summary?'+params);
+}
 function syncLessonSelection(){
  const d=project();
  if(d&&!d.lessons.some(l=>l.id===lid)){
@@ -188,6 +194,8 @@ function render(){
   // The layered workflow keeps only sessions and jobs from the original queue markup.
   content.insertAdjacentHTML('afterbegin',quotaPanel(state.codex_quota,state.quota_guard));
   if(!$('call-details'))content.insertAdjacentHTML('beforeend',callDetails(d,l,d.cost_summary));
+  content.insertAdjacentHTML('beforeend',storagePanel());
+  wireStoragePanel();
   wireQuotaGuard();
  }
  wire();
@@ -422,6 +430,66 @@ function wireQuotaGuard(){
  };
 }
 
+function storagePanel(){
+ return `<section class="panel" id="storage-panel">
+  <h2>存储占用与缓存治理</h2>
+  <p>先扫描查看正式交付和可重建缓存各占多少空间。扫描不会删除文件。只有勾选并再次确认后，才会清理所选项目。</p>
+  <div class="actions"><button type="button" id="scan-storage">扫描占用</button><span id="storage-status" role="status"></span></div>
+  <div id="storage-report"></div>
+ </section>`;
+}
+function storageSize(bytes){
+ let value=bytes,unit=0;
+ while(value>=1024&&unit<3){value/=1024;unit++}
+ return value.toLocaleString(undefined,{maximumFractionDigits:2})+' '+['B','KiB','MiB','GiB'][unit];
+}
+function wireStoragePanel(){
+ const scan=$('scan-storage'),output=$('storage-report'),status=$('storage-status'),projectId=pid;
+ const request=(action,fields={})=>api('/api/production',{action,project_id:projectId,...fields});
+ scan.onclick=async()=>{
+  scan.disabled=true;
+  output.replaceChildren();
+  status.textContent='正在核对项目、历史工程与交付引用…';
+  try{
+   const report=await request('scan_storage');
+   if(!scan.isConnected||pid!==projectId)return;
+   const {totals,categories,items,has_active_jobs}=report;
+   status.textContent=totals.file_count+' 个文件，共 '+storageSize(totals.total_bytes)+'，可清理 '+storageSize(totals.reclaimable_bytes);
+   const groups={rebuildable_cache:'可重建缓存',orphan_temp:'孤立临时项',protected_delivery:'受保护的交付与项目资料'};
+   const section=([key,label])=>{
+    const rows=items.filter(row=>row.category===key);
+    return `<details><summary>${label} · ${storageSize(categories[key].bytes)}（${rows.length} 项）</summary>
+     <div style="max-height:20rem;overflow:auto;overflow-wrap:anywhere">${rows.map(row=>{
+      const text=`${esc(row.rel_path)} · ${storageSize(row.bytes)}<br><small>${esc(row.reason)} ${esc(row.referenced_by.join('、'))}</small>`;
+      return row.cleanable&&!has_active_jobs?`<label class="checkline"><input type="checkbox" value="${esc(row.id)}"><span>${text}</span></label>`:`<p>${text}</p>`;
+     }).join('')}</div></details>`;
+   };
+   output.innerHTML=(has_active_jobs?'<p class="notice">项目有活动任务，请在任务结束后重新扫描。</p>':'')+
+    report.warnings.map(w=>`<p class="issues">${esc(w)}</p>`).join('')+
+    Object.entries(groups).map(section).join('')+
+    '<div class="actions"><button type="button" id="clean-storage" disabled>清理所选项</button></div>';
+   const clean=$('clean-storage');
+   const selected=()=>Array.from(output.querySelectorAll('input:checked'),box=>box.value);
+   output.onchange=()=>{clean.disabled=has_active_jobs||!selected().length};
+   clean.onclick=async()=>{
+    const item_ids=selected();
+    const selectedIds=new Set(item_ids);
+    const bytes=items.filter(i=>selectedIds.has(i.id)).reduce((n,i)=>n+i.bytes,0);
+    if(!item_ids.length||!confirm(`确认永久删除所选 ${item_ids.length} 项（${storageSize(bytes)}）？此操作无法撤销。`))return;
+    scan.disabled=true;
+    output.replaceChildren();
+    status.textContent='正在重新核对引用与扫描结果…';
+    try{
+     const result=await request('clean_storage',{scan_token:report.scan_token,item_ids,confirmed:true});
+     status.textContent=`已清理 ${result.deleted_count} 项，释放 ${storageSize(result.freed_bytes)}。`;
+    }catch(error){status.textContent=error.message}
+    finally{scan.disabled=false}
+   };
+  }catch(error){status.textContent=error.message}
+  finally{scan.disabled=false}
+ };
+}
+
 function imageCallStatus(call){
  const outcomes={generated:'首次生成',reused:'缓存复用',retried:'重试生成',quota_paused:'额度暂停',failed:'失败'};
  return outcomes[call.outcome]?`${outcomes[call.outcome]} · ${call.cache_hit?'缓存命中':'未命中'}`:null;
@@ -445,6 +513,10 @@ function queueJobFailure(j){
 }
 function callDetails(d,l,cost){return `<section class="panel" id="call-details"><h2>调用费用明细</h2><p class="muted">金额统一为人民币；使用接口返回用量和你填写的单价记录，核对账单后可以修正。${l?.duration&&cost[lid]?.actual?'本课当前平均 '+(cost[lid].actual/(l.duration/60)).toFixed(3)+' 元/分钟。':'尚无可统计的实际每分钟费用。'}</p><div class="table-scroll"><table><tr><th>课节</th><th>调用</th><th>预计最高</th><th>已记录</th><th>状态</th><th></th></tr>${d.calls.map(c=>`<tr><td>${esc(d.lessons.find(l=>l.id===c.lesson_id)?.name||'项目')}</td><td>${esc(c.purpose)}${c.source_model?'<br><small>'+esc(c.source_model)+'</small>':''}${c.billing?.basis==='deepseek_peak_upper_bound'?'<br><small>高峰单价记录 · 待账单核对</small>':''}</td><td>${c.reserved.toFixed(4)}</td><td>${c.actual==null?'待核对':c.actual.toFixed(4)}</td><td>${esc(imageCallStatus(c)||{reserved:'已预留',sent:'请求中',unknown:'费用待核',usage_recorded:'按用量记录',reconciled:'账单已核对'}[c.status]||c.status)}</td><td><button ${c.step==='generate_images'?'hidden':''} data-reconcile="${c.id}" ${c.status==='sent'?'disabled':''}>核对实际费用</button></td></tr>`).join('')}</table></div></section>`}
 function queue(){const d=project(),l=lesson(),cost=d.cost_summary;return `${codexSessionQueue()}<div id="queue-settings-root" data-queue-scope="${esc(queueSettingsScope())}"></div><div class="grid-three"><section class="panel"><p class="muted">项目已记录费用</p><div class="value">${cost.project.actual.toFixed(2)} <small>元</small></div><p class="muted">保留/待结算 ${cost.project.reserved_or_unsettled.toFixed(2)} 元</p></section><section class="panel"><p class="muted">本课已记录费用</p><div class="value">${(cost[lid]?.actual||0).toFixed(2)} <small>元</small></div><p class="muted">本地处理不计API费用</p></section><section class="panel"><label>项目额度<input id="project-budget" type="number" step="0.01" value="${d.budget??''}"></label><label>本课额度<input id="lesson-budget" type="number" step="0.01" value="${l?.budget??''}"></label><div class="actions"><button id="save-budgets">保存额度</button></div></section></div>${productionAISettings()}<details id="provider-details" open><summary>工作台共用 API · 查看与修改</summary><section class="panel"><p class="muted">仅向你配置的兼容接口发送文字。原视频、原音频不上传。密钥在本机加密保存，不放进分享包。</p><div class="fields"><label>服务类型<select id="provider-kind"><option value="text">文字</option><option value="image">生图</option></select></label><label>模型名<input id="provider-model"></label><label>HTTPS完整请求地址<input id="provider-endpoint"></label><label>API密钥<input id="provider-key" type="password" autocomplete="off"></label><label>输入价格（元/百万Token）<input id="price-in" type="number" step="0.001" value="0"></label><label>输出价格（元/百万Token）<input id="price-out" type="number" step="0.001" value="0"></label><label>生图价格（元/张，1536×1024）<input id="price-image" type="number" step="0.001" value="0"></label></div><div class="actions"><button id="save-provider">保存共用 API</button></div><label>文字请求/图片描述<textarea id="online-prompt" rows="3"></textarea></label><label>本次预计最高费用（元）<input id="online-cap" type="number" step="0.01"></label><div class="actions"><button id="run-online">按额度排队调用</button></div><p class="muted">超时不会自动重发；费用未知时继续保留额度，核对账单后处理。</p></section></details>${callDetails(d,l,cost)}<section class="panel" id="queue-jobs-panel"><h2>制作队列</h2>${queueActiveOverview()}<div class="actions"><button id="restore-version">恢复历史项目版本</button></div><p class="muted">视频重处理串行执行。暂停在当前可恢复步骤后生效；技术失败可继续。等待审核和费用暂停不会自动通过。</p>${visibleQueueJobs().map(j=>`<div class="queue-row"><div><strong>${esc(kinds[j.kind]||j.kind)}</strong><p>${esc(statuses[j.status]||j.status)}</p><small>${new Date(j.created*1000).toLocaleString()}</small></div><div>${queueTaskContext(j)}${storyboardJobSummary(j)}${j.kind==='storyboard'&&['failed','blocked','interrupted','budget_paused','needs_fallback_confirm'].includes(j.status)?'':j.message&&j.message!==j.error?`<p>${esc(j.message)}</p>`:''}${j.status!=='done'?queueTaskProgress(j):''}${j.kind==='storyboard'?queueJobFailure(j):j.error&&j.status!=='needs_fallback_confirm'&&!(j.fallback_reason&&!j.allow_fallback)?`<p class="issues">${esc(j.error)}</p>`:''}${j.kind==='voice_instruction'&&j.result?`<p>识别文字：${esc(j.result.text)}</p><button data-use-voice="${j.id}">放入修改描述框</button>`:''}</div><div class="actions">${['queued','running'].includes(j.status)?`<button data-job="${j.id}" data-op="pause">暂停</button>`:''}${['failed','blocked','paused','interrupted','budget_paused'].includes(j.status)&&!(j.fallback_reason&&!j.allow_fallback)?`<button data-job="${j.id}" data-op="resume">继续</button>`:''}${!['done','cancelled','cancelling','superseded'].includes(j.status)?`<button data-job="${j.id}" data-op="cancel">取消</button>`:''}${(j.status==='needs_fallback_confirm'||(j.fallback_reason&&!j.allow_fallback&&['failed','blocked'].includes(j.status)))?`<div class="fallback-confirm"><p class="notice">${esc(j.fallback_prompt||j.message||'本机 Agent 未能完成任务，是否改用在线 DeepSeek 和本机 Qwen？')}</p><button type="button" data-fallback-job="${j.id}" data-fallback-decision="allow">使用回退</button><button type="button" data-fallback-job="${j.id}" data-fallback-decision="decline" ${j.fallback_declined?'disabled':''}>暂不</button></div>`:''}</div></div>`).join('')||'<p class="muted">尚无任务</p>'}</section>${supersededQueueHistory()}`}
+function wireQueueActions(){
+ document.querySelectorAll('[data-job]').forEach(b=>b.onclick=()=>{const j=state.jobs.find(row=>row.id===b.dataset.job);if(j)act('job',{job_id:j.id,operation:b.dataset.op,run_id:j.run_id,state_version:j.state_version})});
+ document.querySelectorAll('[data-fallback-job]').forEach(b=>b.onclick=()=>act('confirm_agent_fallback',{job_id:b.dataset.fallbackJob,decision:b.dataset.fallbackDecision}));
+}
 function wire(){
  wireSessionQueue();wireProjectKnowledge();wireGuidanceLinks();
  document.querySelectorAll('[data-movie-retry]').forEach(button=>button.onclick=()=>{
@@ -488,7 +560,7 @@ function wire(){
    }finally{button.disabled=false}
   };
  }
- document.querySelectorAll('[data-reconcile]').forEach(b=>b.onclick=async()=>{const v=await ask('按账单核对本次实际费用（人民币元，可为0）');if(v!==null&&v!=='')act('reconcile_call',{call_id:b.dataset.reconcile,actual:v})});document.querySelectorAll('[data-defect]').forEach(b=>b.onclick=()=>act('defect_review',{candidate_id:b.dataset.defect,choice:b.dataset.choice}));document.querySelectorAll('[data-library-figure]').forEach(b=>b.onclick=()=>act('set_figure',{scene_id:sid,path:lesson().media_library[+b.dataset.libraryFigure].path,expected_revision:project().revision}));document.querySelectorAll('[data-word-index]').forEach(b=>b.onclick=async()=>{const index=+b.dataset.wordIndex,w=lesson().words[index],value=await ask('校订此处识别文字（'+w.start.toFixed(2)+'秒）',w.display||w.text);if(value)act('edit_word',{word_index:index,value,expected_revision:project().revision})});document.querySelectorAll('[data-batch]').forEach(b=>b.onclick=()=>act('batch',{kind:b.dataset.batch}));document.querySelectorAll('[data-task]').forEach(b=>b.onclick=()=>act('task',{kind:b.dataset.task,options:b.dataset.task==='design'?{according_to_ppt:!!document.getElementById('according-to-ppt')?.checked}:{}}));document.querySelectorAll('[data-select-track]').forEach(b=>b.onclick=()=>{const a=lesson().auditions[+b.dataset.selectTrack];act(a.recording_id?'recording_audio':'audio',{recording_id:a.recording_id,path:a.source,stream_index:a.stream_index,channel:a.channel})});document.querySelectorAll('[data-cut]').forEach(b=>b.onchange=()=>act('cut',{cut_id:b.dataset.cut,enabled:b.checked}));document.querySelectorAll('[data-adopt-cut]').forEach(b=>b.onclick=()=>act('adopt_cut',{cut_id:b.dataset.adoptCut}));document.querySelectorAll('[data-job]').forEach(b=>b.onclick=()=>{const j=state.jobs.find(row=>row.id===b.dataset.job);if(j)act('job',{job_id:j.id,operation:b.dataset.op,run_id:j.run_id,state_version:j.state_version})});document.querySelectorAll('[data-fallback-job]').forEach(b=>b.onclick=()=>act('confirm_agent_fallback',{job_id:b.dataset.fallbackJob,decision:b.dataset.fallbackDecision}));document.querySelectorAll('[data-scene]').forEach(b=>b.onclick=()=>{sid=b.dataset.scene;selected=null;render()});document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>act('edit',{scene_id:sid,patch:{mode:b.dataset.mode},expected_revision:project().revision}));document.querySelectorAll('[data-save-region]').forEach(b=>b.onclick=()=>{const role=b.dataset.saveRegion;const numbers=['x','y','w','h'].map(k=>Number($('region-'+role+'-'+k).value));if(numbers.some(n=>!Number.isFinite(n)))return toast('文字区域请填写有效数字');let [x,y,w,h]=numbers.map(n=>Math.round(n));const minSize=30;x=Math.min(Math.max(0,x),1920-minSize);y=Math.min(Math.max(0,y),1080-minSize);w=Math.min(Math.max(minSize,w),1920-x);h=Math.min(Math.max(minSize,h),1080-y);const box={x,y,w,h};for(const key of ['x','y','w','h'])$('region-'+role+'-'+key).value=box[key];act('region',{role,box})});
+ document.querySelectorAll('[data-reconcile]').forEach(b=>b.onclick=async()=>{const v=await ask('按账单核对本次实际费用（人民币元，可为0）');if(v!==null&&v!=='')act('reconcile_call',{call_id:b.dataset.reconcile,actual:v})});document.querySelectorAll('[data-defect]').forEach(b=>b.onclick=()=>act('defect_review',{candidate_id:b.dataset.defect,choice:b.dataset.choice}));document.querySelectorAll('[data-library-figure]').forEach(b=>b.onclick=()=>act('set_figure',{scene_id:sid,path:lesson().media_library[+b.dataset.libraryFigure].path,expected_revision:project().revision}));document.querySelectorAll('[data-word-index]').forEach(b=>b.onclick=async()=>{const index=+b.dataset.wordIndex,w=lesson().words[index],value=await ask('校订此处识别文字（'+w.start.toFixed(2)+'秒）',w.display||w.text);if(value)act('edit_word',{word_index:index,value,expected_revision:project().revision})});document.querySelectorAll('[data-batch]').forEach(b=>b.onclick=()=>act('batch',{kind:b.dataset.batch}));document.querySelectorAll('[data-task]').forEach(b=>b.onclick=()=>act('task',{kind:b.dataset.task,options:b.dataset.task==='design'?{according_to_ppt:!!document.getElementById('according-to-ppt')?.checked}:{}}));document.querySelectorAll('[data-select-track]').forEach(b=>b.onclick=()=>{const a=lesson().auditions[+b.dataset.selectTrack];act(a.recording_id?'recording_audio':'audio',{recording_id:a.recording_id,path:a.source,stream_index:a.stream_index,channel:a.channel})});document.querySelectorAll('[data-cut]').forEach(b=>b.onchange=()=>act('cut',{cut_id:b.dataset.cut,enabled:b.checked}));document.querySelectorAll('[data-adopt-cut]').forEach(b=>b.onclick=()=>act('adopt_cut',{cut_id:b.dataset.adoptCut}));wireQueueActions();document.querySelectorAll('[data-scene]').forEach(b=>b.onclick=()=>{sid=b.dataset.scene;selected=null;render()});document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>act('edit',{scene_id:sid,patch:{mode:b.dataset.mode},expected_revision:project().revision}));document.querySelectorAll('[data-save-region]').forEach(b=>b.onclick=()=>{const role=b.dataset.saveRegion;const numbers=['x','y','w','h'].map(k=>Number($('region-'+role+'-'+k).value));if(numbers.some(n=>!Number.isFinite(n)))return toast('文字区域请填写有效数字');let [x,y,w,h]=numbers.map(n=>Math.round(n));const minSize=30;x=Math.min(Math.max(0,x),1920-minSize);y=Math.min(Math.max(0,y),1080-minSize);w=Math.min(Math.max(minSize,w),1920-x);h=Math.min(Math.max(minSize,h),1080-y);const box={x,y,w,h};for(const key of ['x','y','w','h'])$('region-'+role+'-'+key).value=box[key];act('region',{role,box})});
  document.querySelectorAll('[data-use-figure]').forEach(b=>b.onclick=()=>{const a=lesson().artifacts.find(a=>a.id===b.dataset.useFigure);act('set_figure',{scene_id:sid,path:a.path})});document.querySelectorAll('[data-download-image]').forEach(b=>b.onclick=()=>{const r=lesson().image_search_results[+b.dataset.downloadImage];act('task',{kind:'image_download',options:{...r,usage_confirmed:true}})});
  document.querySelectorAll('[data-recording-sync]').forEach(b=>b.onclick=()=>act('recording_sync',{recording_id:b.dataset.recordingSync,offset:+$('recording-offset-'+b.dataset.recordingSync).value}));
  const bind=(id,fn)=>{if($(id))$(id).onclick=fn};bind('add-recording',async()=>{const main=await ask('本段正机位完整路径');if(!main)return;const side=await ask('本段侧机位完整路径，没有可留空');if(side===null)return;act('recording',{main,side})});bind('search-images',()=>act('task',{kind:'image_search',options:{query:$('image-query').value}}));bind('save-provider',()=>act('provider',{kind:$('provider-kind').value,model:$('provider-model').value,endpoint:$('provider-endpoint').value,api_key:$('provider-key').value,input_per_million:+$('price-in').value,output_per_million:+$('price-out').value,per_image:+$('price-image').value}));bind('run-online',()=>act('task',{kind:'online',options:{provider_kind:$('provider-kind').value,prompt:$('online-prompt').value,max_cost:$('online-cap').value}}));bind('save-teacher',saveInstructor);bind('save-sample-font-check',saveSampleFontCheck);bind('regenerate-scene',()=>act('task',{kind:'design',options:{scene_ids:[sid]}}));bind('confirm-content',()=>act('confirm_content',{scene_id:sid}));bind('restore-version',async()=>{const v=await ask('恢复哪个项目版本（恢复形成新版本，费用记录保留）');if(v)act('restore_version',{revision:+v})});bind('confirm-sync',()=>act('sync_confirm',{offset:+$('av-offset').value}));bind('prepare-editing',flowRun);bind('confirm-cuts',submitCutWorkspace);bind('approve-scene',()=>act('approve_scene',{scene_id:sid}));bind('approve-sample',()=>act('approve_sample'));bind('undo-scene',()=>act('undo',{scene_id:sid}));bind('lock-scene',()=>act(scene().locked?'unlock':'lock',{scene_id:sid}));bind('apply-instruction',()=>act('natural',{scene_id:sid,instruction:$('instruction').value,selected_ids:selectedTextNodes().map(n=>n.id),expected_revision:project().revision}));bind('change-style',()=>act('style'));bind('save-budgets',()=>act('settings',{budget:$('project-budget').value,lesson_budget:$('lesson-budget').value}));bind('save-premiere-fps',()=>{const raw=$('premiere-fps').value;act('settings',{fps:raw?Number(raw):null})});bind('save-output',()=>act('settings',{burn_subtitles:$('burn-subtitles').checked,subtitle_y:+$('subtitle-y').value,denoise:$('denoise').checked,loudness:+$('loudness').value,music_gain:+$('music-gain').value}));bind('agent-fill-fonts',async()=>{if(await act('task',{kind:'sample_rules',options:{typography_only:true}}))flowFocus('project-typography-editor')});bind('confirm-fonts',()=>{const fonts=Object.fromEntries([...document.querySelectorAll('[data-font-role]')].filter(i=>i.value!=='').map(i=>[i.dataset.fontRole,+i.value]));act('typography',{roles:fonts,confirmed:true,basis:$('font-basis').value,measurement_source:project().typography_measurement?.source})});bind('reapply-fonts',()=>act('reapply_typography'));bind('import-bundle',async()=>{let path=await ask('规则包完整路径（.zip）');if(path)act('import_bundle',{path})});bind('make-chart',()=>act('task',{kind:'chart',options:{title:$('chart-title').value,type:$('chart-type').value,labels:$('chart-labels').value.split(/[,，]/),values:$('chart-values').value.split(/[,，]/).map(Number),source:$('chart-source').value}}));bind('save-keying',()=>act('keying',{color:$('key-color').value,similarity:+$('key-similarity').value,blend:+$('key-blend').value,x:+$('key-x').value,y:+$('key-y').value,scale:+$('key-scale').value,method:$('key-method').value,crop:$('key-crop').value.trim()?$('key-crop').value.trim().split(/[,，\s]+/).map(Number):null}));bind('apply-object',saveObject);wireCanvas();wireParagraphEditor();wireVoiceInstruction();wireProjectRules();wireDesignSkills();wireProductionAI();restoreQueueSettings();wireAssetImport();wireAssetManager();wireBackgroundVariants();wireTeacher();wireSource();wireManualCut();wireCutPreviews();wireRoughAudioAndRegions();wireCutWorkspace()}
@@ -507,58 +579,97 @@ function layerEditorBusy(){
   typeof isEditingLayerFields==='function'&&isEditingLayerFields()||
   typeof hasUnsavedLayerDrafts==='function'&&hasUnsavedLayerDrafts(sid));
 }
+function productionEditing(){
+ return layerEditorBusy()||drag||document.activeElement?.matches('input,textarea,select,[contenteditable]')||
+  $('quota-guard')?.dataset.dirty==='yes'||(typeof hasQueueSettingsDraft==='function'&&hasQueueSettingsDraft())||
+  (tab==='materials'&&typeof assetImportBusy==='function'&&assetImportBusy());
+}
 function applyPendingLayerState(){
- if(!pendingState||layerEditorBusy()||pendingState.project?.id!==pid)return;
+ if(!pendingState||productionEditing()||pendingState.project?.id!==pid)return;
  state=pendingState;
  pendingState=null;
  syncLessonSelection();
  render();
 }
+function updatePollFields(fresh){
+ const different=(a,b)=>JSON.stringify(a)!==JSON.stringify(b);
+ const projectsChanged=different(state.projects,fresh.projects);
+ const jobsChanged=different(state.jobs,fresh.jobs);
+ const quotaChanged=different(state.codex_quota,fresh.codex_quota)||different(state.quota_guard,fresh.quota_guard);
+ const syncChanged=state.memory_sync?.status!==fresh.memory_sync?.status;
+ for(const key of ['projects','jobs','memory_sync','codex_quota','quota_guard']){
+  if(key in fresh){
+   state[key]=fresh[key];
+  }
+ }
+ if(projectsChanged&&typeof renderProjectNavigation==='function')renderProjectNavigation(project());
+ if(jobsChanged){
+  if($('rough-job-status')&&lesson())$('rough-job-status').textContent=roughJobStatus(lesson());
+  if(typeof refreshWorkflowPanel==='function')refreshWorkflowPanel();
+  if(tab==='queue'&&$('queue-jobs-panel')){
+   refreshQueueTasksWhileEditing();
+   wireQueueActions();
+   wireVoiceInstruction();
+  }
+ }
+ const quota=$('quota-guard');
+ if(quotaChanged&&quota&&quota.dataset.dirty!=='yes'&&!quota.contains(document.activeElement)){
+  quota.outerHTML=quotaPanel(state.codex_quota,state.quota_guard);
+  wireQuotaGuard();
+ }
+ const report=fresh.current_lesson_preflight??fresh.project.lessons?.find(row=>row.id===lid)?.readiness_preflight;
+ if(report&&lesson()){
+  const card=$('readiness-preflight');
+  if(card?.contains(document.activeElement))card.dataset.refreshPending="yes";
+  else if(card&&(card.dataset?.refreshPending||different(lesson().readiness_preflight,report))){
+   card.outerHTML=readinessCard(report,card.open);
+   wireGuidanceLinks($('readiness-preflight'));
+  }
+  lesson().readiness_preflight=report;
+ }
+ if(syncChanged||$('save-state')?.textContent?.startsWith('刷新失败'))renderSaveState();
+}
 async function pollProductionState(){
- if(!state||drag||!project())return;
+ if(!state||drag||!project()||pollProductionState.running)return;
  const scope=scopeVersion,ticket=refreshTicket;
+ const active=()=>scope===scopeVersion&&ticket===refreshTicket;
+ const stale=f=>f.project?.id!==pid||f.project.revision<Math.max(state.project.revision,pendingState?.project?.revision||0);
+ const differs=(a,b)=>a.project.revision!==b.project.revision||a.online_ai_revision!==b.online_ai_revision||
+  a.agent_settings?.revision!==b.agent_settings?.revision;
+ pollProductionState.running=true;
  try{
-  const fresh=await projectState(pid);
-  if(scope!==scopeVersion||ticket!==refreshTicket)return;
-  if(!fresh.project){await refresh();return}
-  if(fresh.project.id!==pid||fresh.project.revision<Math.max(state.project.revision,pendingState?.project?.revision||0))return;
-  const changed=fresh.project.revision!==state.project.revision||fresh.online_ai_revision!==state.online_ai_revision||
-   fresh.agent_settings?.revision!==state.agent_settings?.revision;
-  const syncChanged=fresh.memory_sync?.status!==state.memory_sync?.status;
-  state.memory_sync=fresh.memory_sync;
-  if(layerEditorBusy()){
-   if(changed||pendingState){
-    pendingState=fresh;
-    renderSaveState('后台有更新，结束编辑后刷新');
-   }else if(syncChanged)renderSaveState();
+  const fresh=typeof projectSummary === 'function' ? await projectSummary(pid, lid) : await projectState(pid);
+  if(!active())return;
+  if(!fresh.project){
+   if(productionEditing())renderSaveState('项目已变化，结束编辑后刷新');
+   else await refresh();
    return;
   }
-  if(syncChanged)renderSaveState();
-  state.projects=fresh.projects;
-  renderProjectNavigation(project());
-  const sessionChanged=JSON.stringify(fresh.session_tasks)!==JSON.stringify(state.session_tasks);
-  state.session_tasks=fresh.session_tasks;
-  state.jobs=fresh.jobs;
-  if($('rough-job-status')&&lesson())$('rough-job-status').textContent=roughJobStatus(lesson());
-  state.agent_settings=fresh.agent_settings;
-  state.codex_quota=fresh.codex_quota;
-  state.quota_guard=fresh.quota_guard;
-  const card=$('readiness-preflight'),report=fresh.project.lessons.find(row=>row.id===lid)?.readiness_preflight;
-  if(card&&report&&!changed&&lesson()){
-   lesson().readiness_preflight=report;
-   if(tab!=='queue'&&!card.contains(document.activeElement)){
-    const next=readinessCard(report,card.open);
-    if(next){card.outerHTML=next;wireGuidanceLinks($('readiness-preflight'))}
+  if(stale(fresh))return;
+  if(differs(fresh,pendingState||state)){
+   const full=typeof projectSummary==='function'?await projectState(pid):fresh;
+   if(!active()||stale(full)||full.project.revision<fresh.project.revision)return;
+   pendingState=full;
+  }else if(pendingState){
+   // Keep live status current while the editor holds a previously fetched version.
+   for(const key of ['projects','jobs','memory_sync','codex_quota','quota_guard']){
+    if(key in fresh)pendingState[key]=fresh[key];
    }
+   const current=pendingState.project.lessons?.find(row=>row.id===lid);
+   if(current&&fresh.current_lesson_preflight)current.readiness_preflight=fresh.current_lesson_preflight;
   }
-  refreshWorkflowPanel();
-  const editing=document.activeElement?.matches('input,textarea,select,[contenteditable]')||$('quota-guard')?.dataset.dirty==='yes'||hasQueueSettingsDraft()||(tab==='materials'&&assetImportBusy());
-  if(tab==='queue'&&editing)refreshQueueTasksWhileEditing();
-  if(changed||pendingState){
-   if(!editing){state=fresh;pendingState=null;syncLessonSelection();render()}
-   else{pendingState=fresh;renderSaveState('后台有新设置或项目版本 · 点击刷新');$('save-state').onclick=()=>refresh()}
-  }else if((tab==='queue'||sessionChanged&&tab==='knowledge')&&!editing)render();
- }catch{}
+  if(pendingState){
+   if(productionEditing()){
+    renderSaveState('后台有更新，结束编辑后刷新');
+    return;
+   }
+   applyPendingLayerState();
+   return;
+  }
+  updatePollFields(fresh);
+ }catch{
+  if(active())renderSaveState('刷新失败，已保留本地改动');
+ }finally{pollProductionState.running=false}
 }
 setInterval(pollProductionState,4000);
 

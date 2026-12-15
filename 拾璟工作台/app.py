@@ -78,6 +78,8 @@ def make_handler(workbench, port):
             url=urlparse(self.path);path=unquote(url.path);params=parse_qs(url.query)
             try:
                 if path=='/api/state':return self.reply(workbench.snapshot())
+                if path=='/api/production-summary':
+                    return self.reply(production.summary(params.get('project',[None])[0],params.get('lesson',[None])[0]))
                 if path=='/api/production-state':return self.reply(production.state(params.get('project',[None])[0]))
                 if path=='/api/production-rough-waveform':
                     args=[params.get(key,[''])[0] for key in ('project','lesson','signature')]
